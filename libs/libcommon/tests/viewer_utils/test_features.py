@@ -39,6 +39,7 @@ from libcommon.viewer_utils.features import (
     to_features_list,
 )
 from libcommon.viewer_utils.usd import (
+    download_usd_layers,
     load_usd_scene,
 )
 
@@ -542,6 +543,31 @@ class LocalHubFileSystem:
 
     def get_file(self, rpath: str, lpath: str) -> None:
         Path(lpath).write_bytes(self._local_path(rpath).read_bytes())
+
+
+@pytest.mark.parametrize("root_path", ["assets/../../../tmp/escaped.usda", "/tmp/escaped.usda", "./tower.usda"])
+def test_download_usd_layers_refuses_a_path_out_of_the_local_dir(root_path: str, tmp_path: Path) -> None:
+    """The root file is written at its path in the repository: a path with ".." would be written anywhere."""
+
+    class AnyFileSystem:
+        """Serves any path: the Hub refuses these paths today, but the local directory must not rely on it."""
+
+        def size(self, path: str) -> int:
+            return len(USD_TOWER)
+
+        def get_file(self, rpath: str, lpath: str) -> None:
+            Path(lpath).write_text(USD_TOWER)
+
+    local_dir = tmp_path / "local"
+    with pytest.raises(ValueError, match="invalid path"):
+        download_usd_layers(
+            AnyFileSystem(),  # type: ignore[arg-type]
+            repo_prefix=f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/",
+            root_path=root_path,
+            local_dir=str(local_dir),
+            max_total_size=10_000,
+        )
+    assert not list(tmp_path.rglob("escaped.usda"))
 
 
 def test_get_mesh_cell_value_with_usd_hf_path_and_composed_files(

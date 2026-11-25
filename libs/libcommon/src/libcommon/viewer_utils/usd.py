@@ -47,6 +47,9 @@ def download_usd_layers(
     in total.
     """
     path = repo_prefix + root_path
+    # the files are written to local_dir at their path in the repository: it must not lead out of it
+    if posixpath.normpath(root_path) != root_path or root_path.startswith(("/", "../")):
+        raise ValueError(f"invalid path: {path}")
     to_download, downloaded, total_size = [root_path], set[str](), 0
     while to_download:
         repo_path = to_download.pop()
