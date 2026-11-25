@@ -491,6 +491,50 @@ def test_get_mesh_cell_value_with_usd_bytes_composing_a_local_file(
         get_mesh_cell_value({"path": "scene.usda", "bytes": usd.encode()}, storage_client_with_url_preparator)
 
 
+def doubling_chain(levels: int, in_variants: bool = False) -> str:
+    """Prims which reference the next one twice: 2^levels prims from a few kilobytes."""
+    prims = []
+    for level in range(levels):
+        children = "\n".join(f'    def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
+        if in_variants:
+            prims.append(
+                f'def Xform "L{level}" (\n    variants = {{\n        string v = "x"\n    }}\n'
+                f'    prepend variantSets = "v"\n)\n{{\n    variantSet "v" = {{\n        "x" {{\n{children}\n'
+                "        }\n    }\n}"
+            )
+        else:
+            prims.append(f'def Xform "L{level}"\n{{\n{children}\n}}')
+    return "#usda 1.0\n" + "\n".join(prims) + f'\ndef Mesh "L{levels}" {{}}\n'
+
+
+@pytest.mark.parametrize("attack", ["references", "variants", "sublayer", "clips"])
+def test_load_usd_scene_refuses_what_composes_too_much(attack: str, tmp_path: Path) -> None:
+    """A few kilobytes can compose billions of prims, or clip files: they're refused before composing the stage."""
+    path = tmp_path / "attack.usda"
+    if attack in ("references", "variants"):
+        path.write_text(doubling_chain(40, in_variants=attack == "variants"))
+    elif attack == "sublayer":
+        # the arcs are in a sublayer, and target the prims of the layer which composes it
+        overs = "\n".join(
+            f'over "L{level}"\n{{\n'
+            + "\n".join(f'    def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
+            + "\n}"
+            for level in range(40)
+        )
+        (tmp_path / "overs.usda").write_text(f"#usda 1.0\n{overs}\n")
+        prims = "\n".join(f'def Xform "L{level}" {{}}' for level in range(41))
+        path.write_text(f"#usda 1.0\n(\n    subLayers = [@./overs.usda@]\n)\n{prims}\n")
+    else:
+        path.write_text(
+            '#usda 1.0\ndef Xform "root" (\n    clips = {\n        dictionary default = {\n'
+            '            string templateAssetPath = "./clip.#.usda"\n            double templateStartTime = 0\n'
+            "            double templateEndTime = 1000000000\n            double templateStride = 1\n"
+            "        }\n    }\n)\n{\n}\n"
+        )
+    with pytest.raises(ValueError, match="composes more than|value clips"):
+        load_usd_scene(str(path), local_dir=str(tmp_path))
+
+
 def test_load_usd_scene_shares_the_meshes_of_instances(tmp_path: Path) -> None:
     """The instances of a prototype are nodes of a single geometry: the thumbnail doesn't render a copy each."""
     path = tmp_path / "towers.usda"

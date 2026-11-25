@@ -30,8 +30,10 @@ USD_DEFAULT_COLOR = (0.7, 0.7, 0.7)
 # A USD file can compose other USD files (sublayers, references, payloads): a SimReady asset is a small root
 # file with its geometry in a payload. These limits bound the downloads of the files of a single cell.
 USD_MAX_LAYERS = 64
-# A few kilobytes of references can compose an exponential number of prims: these limits bound the conversion
-USD_MAX_PRIMS = 1_000_000
+# A few kilobytes of references can compose an exponential number of prims, before any of them can be counted on
+# the stage: their number is bounded from the layers before composing them (see _check_composed_prims). A composed
+# prim takes about 3.5 KB: 100k prims are about 350 MB, and Sandflow's largest files compose about 6k of them.
+USD_MAX_PRIMS = 100_000
 USD_MAX_TRIANGLES = 20_000_000
 
 
@@ -104,7 +106,9 @@ def load_usd_scene(path: str, local_dir: str) -> "trimesh.Scene":
     import trimesh
     from pxr import Usd, UsdGeom, UsdShade
 
+    checked_layers = _check_composed_prims(path, local_dir)
     stage = Usd.Stage.Open(path)
+    del checked_layers
     if stage is None:
         raise ValueError("The USD file cannot be opened.")
     local_root = os.path.join(os.path.realpath(local_dir), "")
@@ -125,9 +129,7 @@ def load_usd_scene(path: str, local_dir: str) -> "trimesh.Scene":
     # scene with the transform of each instance. An instance can inherit another material from its ancestors.
     meshes_of_prims: dict[str, list[trimesh.Trimesh]] = {}
     total_triangles = 0
-    for prim_count, prim in enumerate(stage.Traverse(Usd.TraverseInstanceProxies())):
-        if prim_count >= USD_MAX_PRIMS:
-            raise ValueError(f"The USD file contains more than {USD_MAX_PRIMS} prims.")
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if not prim.IsA(UsdGeom.Mesh) or not _is_rendered(UsdGeom.Imageable(prim), time):
             continue
         material = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
@@ -149,6 +151,117 @@ def load_usd_scene(path: str, local_dir: str) -> "trimesh.Scene":
     if scene.is_empty:
         raise ValueError("The USD file doesn't contain any visible mesh.")
     return scene
+
+
+def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
+    """Raise a ValueError if the stage of a USD file can compose more than USD_MAX_PRIMS prims.
+
+    Composing the stage takes memory for every prim it composes, and a few kilobytes of layers where each prim
+    references the next one twice compose billions of them: the stage would run out of memory before any of
+    them can be counted. The number is bounded from the layers instead, which only takes the memory of their
+    specs: every prim spec, plus everything its arcs (references, payloads, inherits, specializes, in all its
+    variants) can bring. An arc to a prim of another layer counts the layer stack of that layer, and an arc to
+    a prim of the same layer stack counts every layer of the cell: it's more than USD composes, never less. The
+    counts of the specs are shared between the arcs that target them, so it doesn't take exponential time.
+
+    The layers out of local_dir are not read: load_usd_scene refuses them once the stage is composed. It
+    returns the layers it opened: the stage reuses them if they're still open, instead of parsing them again.
+    """
+    from pxr import Sdf
+
+    local_root = os.path.join(os.path.realpath(local_dir), "")
+    layers: dict[str, Optional[Sdf.Layer]] = {}
+
+    def open_layer(anchor: Optional[Sdf.Layer], asset_path: str) -> Optional[Sdf.Layer]:
+        layer_path = anchor.ComputeAbsolutePath(asset_path) if anchor is not None else asset_path
+        if layer_path not in layers:
+            in_local_dir = os.path.realpath(layer_path.split("[", 1)[0]).startswith(local_root)
+            layers[layer_path] = Sdf.Layer.FindOrOpen(layer_path) if in_local_dir else None
+        return layers[layer_path]
+
+    root = open_layer(None, path)
+    if root is None:
+        raise ValueError("The USD file cannot be opened.")
+    # every layer the stage can compose, before counting anything
+    all_layers, to_visit = {root.identifier: root}, [root]
+    while to_visit:
+        layer = to_visit.pop()
+        for asset_path in layer.GetCompositionAssetDependencies():
+            dependency = open_layer(layer, asset_path) if asset_path else None
+            if dependency is not None and dependency.identifier not in all_layers:
+                all_layers[dependency.identifier] = dependency
+                to_visit.append(dependency)
+
+    def layer_stack(layer: Sdf.Layer, seen: frozenset[str] = frozenset()) -> list[Sdf.Layer]:
+        stack = [layer]
+        for sublayer_path in layer.subLayerPaths:
+            sublayer = open_layer(layer, sublayer_path) if sublayer_path else None
+            if sublayer is not None and sublayer.identifier not in seen | {layer.identifier}:
+                stack += layer_stack(sublayer, seen | {layer.identifier})
+        return stack
+
+    counts: dict[tuple[str, str], int] = {}
+
+    def count_arc(layer: Sdf.Layer, asset_path: str, prim_path: Sdf.Path) -> int:
+        if not asset_path:
+            return _bounded(sum(count_spec(any_layer, prim_path) for any_layer in all_layers.values()))
+        target = open_layer(layer, asset_path)
+        if target is None:
+            return 0
+        if prim_path.isEmpty:
+            if not target.defaultPrim:
+                return 0
+            prim_path = Sdf.Path.absoluteRootPath.AppendChild(target.defaultPrim)
+        return _bounded(sum(count_spec(stack_layer, prim_path) for stack_layer in layer_stack(target)))
+
+    def count_spec(layer: Sdf.Layer, prim_path: Sdf.Path) -> int:
+        key = (layer.identifier, str(prim_path))
+        if key not in counts:
+            # a cycle of arcs adds nothing: USD doesn't compose it either
+            counts[key] = 0
+            spec = None if prim_path.isEmpty else layer.GetPrimAtPath(prim_path)
+            counts[key] = 0 if spec is None else _bounded(1 + count_contents(layer, spec))
+        return counts[key]
+
+    def count_contents(layer: Sdf.Layer, spec: Sdf.PrimSpec) -> int:
+        # a clip template can make the stage generate the paths of billions of clip files: a thumbnail doesn't
+        # need the values that clips animate
+        if spec.HasInfo("clips") or spec.HasInfo("clipSets"):
+            raise ValueError("The USD file has value clips, which are not supported.")
+        total = sum(count_spec(layer, child.path) for child in spec.nameChildren)
+        for field in ("references", "payload"):
+            for arc in _list_op_items(spec, field):
+                total += count_arc(layer, arc.assetPath, arc.primPath)
+        for field in ("inheritPaths", "specializes"):
+            for arc_path in _list_op_items(spec, field):
+                total += count_arc(layer, "", arc_path)
+        for variant_set in spec.variantSets.values():
+            for variant in variant_set.variants.values():
+                total += count_contents(layer, variant.primSpec)
+        return _bounded(total)
+
+    try:
+        _bounded(sum(count_spec(layer, prim.path) for layer in layer_stack(root) for prim in layer.rootPrims))
+    except RecursionError as err:
+        raise ValueError("The USD file nests its prims too deeply.") from err
+    return list(all_layers.values())
+
+
+def _bounded(count: int) -> int:
+    if count > USD_MAX_PRIMS:
+        raise ValueError(f"The USD file composes more than {USD_MAX_PRIMS} prims.")
+    return count
+
+
+def _list_op_items(spec: Any, field: str) -> list[Any]:
+    """The items a list op field of a prim spec (e.g its references) can add, whatever its operations.
+
+    The field is only read if it's authored: reading it builds a proxy, which is slow for the prims without arcs.
+    """
+    if not spec.HasInfo(field):
+        return []
+    list_op = spec.GetInfo(field)
+    return [*list_op.explicitItems, *list_op.prependedItems, *list_op.appendedItems, *list_op.addedItems]
 
 
 def _prototype_path(prim: Any) -> str:
