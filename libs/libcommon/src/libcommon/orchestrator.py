@@ -672,7 +672,12 @@ class AfterJobPlan(Plan):
                     "split": split,
                     "revision": self.revision,
                 },
-                "priority": self.priority,
+                # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+                "priority": Priority.NORMAL
+                if self.priority == Priority.HIGH
+                and self.job_info["type"] in PREVIEW_JOB_TYPES
+                and (parent_kind, job_type) not in PREVIEW_PATH
+                else self.priority,
                 "difficulty": difficulty,
                 "started_at": None,
                 "first_job_created_at": self.job_info.get("first_job_created_at"),
@@ -1512,22 +1517,16 @@ def has_pending_ancestor_jobs(
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
 
 
-def promote_preview_jobs(dataset: str) -> int:
+def promote_preview_jobs(dataset: str) -> None:
     """
-    Set the HIGH priority on the waiting jobs of the preview path (PREVIEW_JOB_TYPES) of the current revision of the
-        dataset, so that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job
-        are created with the HIGH priority, so the rest of the preview path follows.
+    Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
+        that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
+        path are created HIGH, so the rest of the preview path follows (see AfterJobPlan).
 
     Args:
         dataset (`str`): The name of the dataset.
-
-    Returns:
-        `int`: The number of promoted jobs.
     """
-    revision = get_revision(dataset=dataset)
-    if revision is None:
-        return 0
-    return Queue().promote_waiting_jobs(dataset=dataset, revision=revision, job_types=PREVIEW_JOB_TYPES)
+    Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
 def get_revision(dataset: str) -> Optional[str]:

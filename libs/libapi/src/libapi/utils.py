@@ -116,29 +116,24 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
     return all(is_non_empty_string(s) for s in parameters)
 
 
-# Each API process promotes the preview jobs of a dataset at most once in this time, so that a client that retries
-# does not send an update to the queue at every request.
-PREVIEW_PROMOTION_TTL_SECONDS = 600
-# HIGH jobs are started before all the others: each API process promotes at most this number of datasets per minute,
-# so that a client that asks for many datasets cannot push all their jobs to the front of the queue.
+# HIGH jobs are started before all the others: in each one-minute window, each API process promotes at most this
+# number of datasets, and each dataset once, so that a client that retries or asks for many datasets cannot push all
+# their jobs to the front of the queue.
 MAX_PREVIEW_PROMOTIONS_PER_MINUTE = 20
-_preview_promoted_at: dict[str, float] = {}
+_promotion_window_start = 0.0
+_promoted_datasets: set[str] = set()
 
 
 def promote_preview_jobs_on_demand(dataset: str) -> None:
-    """Promote the waiting preview jobs of a dataset to the HIGH priority, within the rate limits of the process."""
+    """Promote the preview jobs of a dataset to the HIGH priority, within the rate limit of the process."""
+    global _promotion_window_start
     now = time.monotonic()
-    for promoted_dataset, promoted_at in list(_preview_promoted_at.items()):
-        if now - promoted_at >= PREVIEW_PROMOTION_TTL_SECONDS:
-            del _preview_promoted_at[promoted_dataset]
-    if dataset in _preview_promoted_at:
+    if now - _promotion_window_start >= 60:
+        _promotion_window_start = now
+        _promoted_datasets.clear()
+    if dataset in _promoted_datasets or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE:
         return
-    if (
-        sum(now - promoted_at < 60 for promoted_at in _preview_promoted_at.values())
-        >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE
-    ):
-        return
-    _preview_promoted_at[dataset] = now
+    _promoted_datasets.add(dataset)
     try:
         promote_preview_jobs(dataset=dataset)
     except Exception:

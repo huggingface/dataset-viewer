@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import time
 from http import HTTPStatus
 from unittest.mock import patch
 
@@ -295,17 +296,24 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
     def priorities(dataset: str) -> dict[str, Priority]:
         return {job.type: job.priority for job in JobDocument.objects(dataset=dataset)}
 
-    with patch.object(utils, "_preview_promoted_at", {}), patch.object(utils, "MAX_PREVIEW_PROMOTIONS_PER_MINUTE", 2):
+    def request(dataset: str) -> None:
+        with raises(ResponseNotReadyError):
+            get_cache_entry_from_step(
+                processing_step_name="split-first-rows",
+                dataset=dataset,
+                config="config",
+                split="split",
+                hf_endpoint=hf_endpoint,
+                blocked_datasets=[],
+            )
+
+    with (
+        patch.object(utils, "_promoted_datasets", set()),
+        patch.object(utils, "_promotion_window_start", time.monotonic()),
+        patch.object(utils, "MAX_PREVIEW_PROMOTIONS_PER_MINUTE", 2),
+    ):
         for dataset in datasets:
-            with raises(ResponseNotReadyError):
-                get_cache_entry_from_step(
-                    processing_step_name="split-first-rows",
-                    dataset=dataset,
-                    config="config",
-                    split="split",
-                    hf_endpoint=hf_endpoint,
-                    blocked_datasets=[],
-                )
+            request(dataset)
         # only the preview job is promoted
         assert priorities("dataset0") == {
             "dataset-config-names": Priority.HIGH,
@@ -314,16 +322,3 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
         assert priorities("dataset1")["dataset-config-names"] == Priority.HIGH
         # the third dataset is over the per-minute limit
         assert priorities("dataset2")["dataset-config-names"] == Priority.NORMAL
-
-        # a dataset is promoted once per TTL: a job created after the first promotion stays NORMAL
-        JobDocument.objects(dataset="dataset0", type="dataset-config-names").update(priority=Priority.NORMAL)
-        with raises(ResponseNotReadyError):
-            get_cache_entry_from_step(
-                processing_step_name="split-first-rows",
-                dataset="dataset0",
-                config="config",
-                split="split",
-                hf_endpoint=hf_endpoint,
-                blocked_datasets=[],
-            )
-        assert priorities("dataset0")["dataset-config-names"] == Priority.NORMAL

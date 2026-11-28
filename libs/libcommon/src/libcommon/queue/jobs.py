@@ -56,7 +56,7 @@ U = TypeVar("U", bound=Document)
 T = TypeVar("T")
 
 NEXT_WAITING_JOB_BY_NAMESPACE_INDEX = "priority_1_status_1_worker_size_1_namespace_1_created_at_1_dataset_1"
-PROMOTE_WAITING_JOBS_INDEX = "type_1_dataset_1_status_1"
+PROMOTE_JOBS_INDEX = "type_1_dataset_1_status_1"
 # For this long, a namespace that got a started job is still a candidate, and a new namespace is not one yet: the start
 # itself is atomic, and the started job unicity index rejects a second one.
 FAIRNESS_CACHE_TTL_SECONDS = 5.0
@@ -524,35 +524,33 @@ class Queue:
                 )
         return job
 
-    def promote_waiting_jobs(self, dataset: str, revision: str, job_types: list[str]) -> int:
-        """Set the HIGH priority on the NORMAL and LOW waiting jobs of a dataset revision, for the given job types.
+    def promote_jobs(self, dataset: str, job_types: list[str]) -> int:
+        """Set the HIGH priority on the NORMAL and LOW waiting and started jobs of a dataset, for the given job types.
 
+        A new revision deletes the waiting jobs of the other revisions, so the waiting jobs are the ones of the current
+        revision. A started job is promoted too: finish_job reads its priority again, so its children are created HIGH.
         The metrics do not depend on the priority, so they are left untouched.
 
         Args:
             dataset (`str`): the dataset name
-            revision (`str`): the dataset git revision
             job_types (`list[str]`): the job types to promote
 
         Returns:
             `int`: the number of promoted jobs
         """
-        if not job_types:
-            return 0
         # mongoengine's update() drops the hint, so the update goes through pymongo
         result = JobDocument._get_collection().update_many(
             {
                 "type": {"$in": job_types},
                 "dataset": dataset,
-                "status": Status.WAITING.value,
-                "revision": revision,
+                "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
                 "priority": {"$in": [Priority.NORMAL.value, Priority.LOW.value]},
             },
             {"$set": {"priority": Priority.HIGH.value}},
-            hint=PROMOTE_WAITING_JOBS_INDEX,
+            hint=PROMOTE_JOBS_INDEX,
         )
         if result.modified_count:
-            logging.info(f"Promoted {result.modified_count} waiting jobs of {dataset} to the HIGH priority")
+            logging.info(f"Promoted {result.modified_count} jobs of {dataset} to the HIGH priority")
         return result.modified_count
 
     def delete_job(self, job_id: str) -> JobDocument:
