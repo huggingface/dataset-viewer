@@ -35,7 +35,6 @@ from libcommon.constants import (
     CACHE_MIN_DIFFICULTY_INDEX_FILTER,
     CACHE_MIN_DIFFICULTY_INDEX_NAME,
     CACHE_MONGOENGINE_ALIAS,
-    DATASET_CONFIG_NAMES_KIND,
     ERROR_CODES_TO_RETRY,
 )
 from libcommon.dtos import JobParams
@@ -407,14 +406,14 @@ def upsert_response_params(
     )
 
 
-def claim_first_preview(dataset: str, revision: str, first_job_created_at: datetime) -> bool:
-    """Returns True for only one successful split-first-rows of a dataset revision: the first one.
+def claim_first_preview(kind: str, dataset: str, revision: str, first_job_created_at: datetime) -> bool:
+    """Returns True for only one call per dataset revision: the first one.
 
-    The claim is an atomic update of the dataset-config-names entry of the revision. Its first_job_created_at must be
-    the one of the split-first-rows job, so that a job planned later (eg. by the backfill) is not measured."""
+    The claim is an atomic update of the dataset-level entry of the kind for the revision. Its first_job_created_at must
+    be the one of the caller's job, so that a job planned later (eg. by the backfill) is not measured."""
     return bool(
         CachedResponseDocument.objects(
-            kind=DATASET_CONFIG_NAMES_KIND,
+            kind=kind,
             dataset=dataset,
             config=None,
             split=None,

@@ -1432,7 +1432,10 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
         and output["http_status"] == HTTPStatus.OK
         and first_job_created_at is not None
         and claim_first_preview(
-            dataset=params["dataset"], revision=params["revision"], first_job_created_at=first_job_created_at
+            kind=DATASET_CONFIG_NAMES_KIND,
+            dataset=params["dataset"],
+            revision=params["revision"],
+            first_job_created_at=first_job_created_at,
         )
     ):
         TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
