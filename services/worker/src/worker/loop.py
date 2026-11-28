@@ -12,6 +12,7 @@ import signal
 import threading
 import time
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from multiprocessing.connection import Connection, Pipe
@@ -21,7 +22,8 @@ import orjson
 import pyarrow as pa
 from filelock import FileLock
 from huggingface_hub import HfFileSystem
-from libcommon.dtos import JobInfo, JobResult
+from libcommon.dtos import CachedJob, JobInfo, JobResult, Priority
+from libcommon.orchestrator import PREVIEW_PATH
 from libcommon.prometheus import START_JOB_NO_JOB_TOTAL, LongStepProfiler, StepProfiler
 from libcommon.queue.jobs import (
     FAIRNESS_CACHE_TTL_SECONDS,
@@ -58,6 +60,23 @@ JOB_CHILD_MAX_JOBS = 200
 # When another worker started the job first, the loop asks for another job without sleeping, up to this many times in a
 # row: a persistent error must not make every worker call start_job in a loop.
 MAX_START_JOB_RETRIES_WITHOUT_SLEEP = 3
+
+
+def get_next_preview_job_types(job_type: str, shortcut_job_types: Iterable[str]) -> list[str]:
+    """The types of the next steps on the path to a first preview, after a job and the shortcut jobs it computed."""
+    done = {job_type, *shortcut_job_types}
+    return sorted({child for parent, child in PREVIEW_PATH if parent in done} - done)
+
+
+@dataclass
+class NextPreviewJobs:
+    """The next steps of a finished job on the path to a first preview, that the loop starts before the queue's next
+    job."""
+
+    job_types: list[str]
+    dataset: str
+    revision: str
+    priority: Priority
 
 
 def free_memory() -> None:
@@ -146,6 +165,7 @@ class Loop:
         self.blocked_by_pod_memory_deadline = 0.0
         self.current_job_info: Optional[JobInfo] = None
         self.current_job_started_at = 0.0
+        self.next_preview_jobs: Optional[NextPreviewJobs] = None
         self.job_child: Optional[JobChild] = None
         # the children that are replaced exit on their own: the loop reaps them later, instead of waiting for them
         self.exiting_job_children: set[int] = set()
@@ -377,10 +397,7 @@ class Loop:
 
         with StepProfiler("loop", "start_job"):
             try:
-                job_info = self.queue.start_job(
-                    difficulty_min=self.app_config.worker.difficulty_min,
-                    difficulty_max=self.app_config.worker.difficulty_max,
-                )
+                job_info = self.start_job()
                 self.start_job_retries_without_sleep = 0
                 self.set_worker_state(current_job_info=job_info)
                 logging.debug(f"job assigned: {job_info}")
@@ -412,6 +429,7 @@ class Loop:
         with StepProfiler("loop", "finish_job"):
             if job_results is not None:
                 job_manager.finish()
+                self.set_next_preview_jobs(job_info, shortcut_jobs=job_manager.shortcut_jobs_by_key.values())
             self.set_worker_state(current_job_info=None)
 
         # the memory of a job run in a child process goes back to the OS when the loop replaces the child
@@ -421,6 +439,42 @@ class Loop:
             with StepProfiler("loop", "free_memory"):
                 free_memory()
         return True
+
+    def start_job(self) -> JobInfo:
+        """Start the next preview step of the previous job if it's waiting, else the next job of the queue.
+
+        The previous job created its next steps when it finished: this worker starts one at once, while in the queue
+        it would wait for a worker to pick its namespace at random.
+        """
+        next_preview_jobs, self.next_preview_jobs = self.next_preview_jobs, None
+        if next_preview_jobs is not None:
+            try:
+                return self.queue.start_job_of_revision(
+                    job_types=next_preview_jobs.job_types,
+                    dataset=next_preview_jobs.dataset,
+                    revision=next_preview_jobs.revision,
+                    priority=next_preview_jobs.priority,
+                    difficulty_min=self.app_config.worker.difficulty_min,
+                    difficulty_max=self.app_config.worker.difficulty_max,
+                )
+            except (EmptyQueueError, AlreadyStartedJobError, NoWaitingJobError) as err:
+                logging.debug(f"no next preview step to start: {err}")
+        return self.queue.start_job(
+            difficulty_min=self.app_config.worker.difficulty_min,
+            difficulty_max=self.app_config.worker.difficulty_max,
+        )
+
+    def set_next_preview_jobs(self, job_info: JobInfo, shortcut_jobs: Iterable[CachedJob]) -> None:
+        # the backfill jobs (low priority) don't go before the jobs of higher priority of the queue
+        job_types = get_next_preview_job_types(job_info["type"], [job["kind"] for job in shortcut_jobs])
+        if job_types and job_info["priority"] != Priority.LOW:
+            params = job_info["params"]
+            self.next_preview_jobs = NextPreviewJobs(
+                job_types=job_types,
+                dataset=params["dataset"],
+                revision=params["revision"],
+                priority=job_info["priority"],
+            )
 
     def run_job_in_child_process(self, job_manager: JobManager) -> Optional[list[JobResult]]:
         """Compute the job in the child process of the loop, and return its results.

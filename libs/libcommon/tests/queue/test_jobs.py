@@ -1155,3 +1155,58 @@ def test_start_job_without_the_started_job_unicity_index() -> None:
     with pytest.raises(NoWaitingJobError):
         queue._start_newest_job_and_delete_others(job=selected_job)
     assert JobDocument.objects(status=Status.STARTED).count() == 1
+
+
+def test_start_job_of_revision_starts_the_oldest_matching_job() -> None:
+    queue = Queue()
+
+    def add_job(
+        job_type: str,
+        config: str,
+        revision: str = "revision",
+        priority: Priority = Priority.NORMAL,
+        difficulty: int = 50,
+    ) -> JobDocument:
+        return queue.add_job(
+            job_type=job_type,
+            dataset="dataset",
+            revision=revision,
+            difficulty=difficulty,
+            config=config,
+            priority=priority,
+        )
+
+    add_job("other_type", config="other type")
+    add_job("next_type", config="other revision", revision="other_revision")
+    add_job("next_type", config="low priority", priority=Priority.LOW)
+    add_job("next_type", config="heavy", difficulty=80)
+    newer_job = add_job("next_type", config="newer")
+    older_job = add_job("next_type", config="older")
+    older_job.update(created_at=get_datetime() - timedelta(minutes=1))
+
+    def start() -> JobInfo:
+        return queue.start_job_of_revision(
+            job_types=["next_type"],
+            dataset="dataset",
+            revision="revision",
+            priority=Priority.NORMAL,
+            difficulty_min=40,
+            difficulty_max=70,
+        )
+
+    assert start()["job_id"] == str(older_job.pk)
+    assert start()["job_id"] == str(newer_job.pk)
+    with pytest.raises(EmptyQueueError):
+        start()
+    assert_metric_jobs_per_type(job_type="next_type", status=Status.STARTED, total=2)
+
+
+def test_start_job_of_revision_skips_a_blocked_dataset() -> None:
+    queue = Queue()
+    queue.add_job(job_type="next_type", dataset="dataset", revision="revision", difficulty=50)
+    block_dataset("dataset")
+
+    with pytest.raises(EmptyQueueError):
+        queue.start_job_of_revision(
+            job_types=["next_type"], dataset="dataset", revision="revision", priority=Priority.LOW
+        )

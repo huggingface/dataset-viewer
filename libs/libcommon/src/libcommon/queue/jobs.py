@@ -865,6 +865,62 @@ class Queue:
         started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
         return started_job.info()
 
+    def start_job_of_revision(
+        self,
+        job_types: list[str],
+        dataset: str,
+        revision: str,
+        priority: Priority,
+        difficulty_min: Optional[int] = None,
+        difficulty_max: Optional[int] = None,
+    ) -> JobInfo:
+        """Start the oldest waiting job of these types for a dataset revision, outside of the namespace fairness.
+
+        The worker that finished a job on the path to a first preview starts the next step itself: else the next step
+        waits for a worker that picks its namespace at random, which takes ~10s when all the workers are busy.
+
+        Args:
+            job_types (`list[str]`): the types of the job to start.
+            dataset (`str`): the dataset.
+            revision (`str`): the revision of the dataset.
+            priority (`Priority`): the priority of the job to start.
+            difficulty_min: if not None, only jobs with a difficulty greater than this value are considered.
+            difficulty_max: if not None, only jobs with a difficulty lower or equal to this value are considered.
+
+        Raises:
+            [`EmptyQueueError`]: if there is no such waiting job, or if the dataset is blocked
+            [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id
+            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime
+
+        Returns:
+            `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
+        """
+        if dataset in self._cached(("blocked_datasets",), get_blocked_datasets):
+            raise EmptyQueueError(f"the dataset {dataset} is blocked")
+        filters: JobQueryFilters = {}
+        if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
+            filters["difficulty__gt"] = difficulty_min
+        if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
+            filters["difficulty__lte"] = difficulty_max
+        with StepProfiler("queue.start_job_of_revision", "next_waiting_job"):
+            next_waiting_job = (
+                JobDocument.objects(
+                    type__in=job_types,
+                    dataset=dataset,
+                    status=Status.WAITING,
+                    revision=revision,
+                    priority=priority,
+                    **filters,
+                )
+                .order_by("+created_at")
+                .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                .no_cache()
+                .first()
+            )
+        if next_waiting_job is None:
+            raise EmptyQueueError(f"no waiting job of types {job_types} for {dataset} at {revision}")
+        return self._start_newest_job_and_delete_others(job=next_waiting_job).info()
+
     def get_job_with_id(self, job_id: str) -> JobDocument:
         """Get the job for a given job id.
 
