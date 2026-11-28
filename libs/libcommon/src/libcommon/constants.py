@@ -114,5 +114,22 @@ LONG_DURATION_PROMETHEUS_HISTOGRAM_BUCKETS = (
     5000.0,
     float("inf"),
 )
+TIME_TO_FIRST_PREVIEW_PROMETHEUS_HISTOGRAM_BUCKETS = (
+    10.0,
+    30.0,
+    60.0,
+    90.0,
+    120.0,
+    180.0,
+    300.0,
+    600.0,
+    900.0,
+    1800.0,
+    3600.0,
+    7200.0,
+    21600.0,
+    86400.0,
+    float("inf"),
+)
 
 YAML_FIELDS_TO_CHECK = ["dataset_info", "configs", "viewer", "language"]
