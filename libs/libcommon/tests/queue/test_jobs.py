@@ -275,6 +275,50 @@ def test_update_job_priority() -> None:
     assert queue.start_job()["job_id"] == job_id
 
 
+def test_promote_waiting_jobs() -> None:
+    queue = Queue()
+    preview_type, other_type = "preview_type", "other_type"
+    dataset, revision = "dataset", "revision"
+
+    def add_job(job_type: str, dataset: str, revision: str, priority: Priority, config: str) -> str:
+        job = queue.add_job(
+            job_type=job_type,
+            dataset=dataset,
+            revision=revision,
+            config=config,
+            split=None,
+            difficulty=50,
+            priority=priority,
+        )
+        return job.info()["job_id"]
+
+    older_normal = add_job(preview_type, "other_dataset", revision, Priority.NORMAL, "config")
+    older_other_type = add_job(other_type, dataset, revision, Priority.NORMAL, "config")
+    older_other_revision = add_job(preview_type, dataset, "old_revision", Priority.NORMAL, "config")
+    started = add_job(preview_type, dataset, revision, Priority.NORMAL, "started")
+    JobDocument.objects(pk=started).update(status=Status.STARTED)
+    normal = add_job(preview_type, dataset, revision, Priority.NORMAL, "normal")
+    low = add_job(preview_type, dataset, revision, Priority.LOW, "low")
+    metrics_before = get_metrics_per_worker()
+
+    assert queue.promote_waiting_jobs(dataset=dataset, revision=revision, job_types=[preview_type]) == 2
+
+    priorities = {str(job.pk): job.priority for job in JobDocument.objects()}
+    assert priorities == {
+        older_normal: Priority.NORMAL,
+        older_other_type: Priority.NORMAL,
+        older_other_revision: Priority.NORMAL,
+        started: Priority.NORMAL,
+        normal: Priority.HIGH,
+        low: Priority.HIGH,
+    }
+    assert get_metrics_per_worker() == metrics_before
+    # the promoted jobs are started before the older NORMAL jobs
+    assert {queue.start_job()["job_id"], queue.start_job()["job_id"]} == {normal, low}
+    # nothing left to promote
+    assert queue.promote_waiting_jobs(dataset=dataset, revision=revision, job_types=[preview_type]) == 0
+
+
 def test_update_job_difficulty() -> None:
     test_type = "test_type"
     queue = Queue()
