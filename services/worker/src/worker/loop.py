@@ -466,8 +466,10 @@ class Loop:
 
     def set_next_preview_jobs(self, job_info: JobInfo, shortcut_jobs: Iterable[CachedJob]) -> None:
         # the backfill jobs (low priority) don't go before the jobs of higher priority of the queue
+        if job_info["priority"] == Priority.LOW:
+            return
         job_types = get_next_preview_job_types(job_info["type"], [job["kind"] for job in shortcut_jobs])
-        if job_types and job_info["priority"] != Priority.LOW:
+        if job_types:
             params = job_info["params"]
             self.next_preview_jobs = NextPreviewJobs(
                 job_types=job_types,

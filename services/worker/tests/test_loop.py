@@ -139,7 +139,7 @@ class SplitNamesJobRunner(DummyJobRunner):
         return "config-split-names"
 
 
-@pytest.mark.parametrize("priority,starts_the_next_preview_step", [(Priority.NORMAL, True), (Priority.LOW, False)])
+@pytest.mark.parametrize("priority,dataset_left_waiting", [(Priority.NORMAL, "other"), (Priority.LOW, "dataset")])
 def test_the_loop_starts_the_next_preview_step_of_its_previous_job_first(
     app_config: AppConfig,
     libraries_resource: LibrariesResource,
@@ -147,7 +147,7 @@ def test_the_loop_starts_the_next_preview_step_of_its_previous_job_first(
     queue_mongo_resource: QueueMongoResource,
     worker_state_file_path: str,
     priority: Priority,
-    starts_the_next_preview_step: bool,
+    dataset_left_waiting: str,
 ) -> None:
     loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
     loop.job_runner_factory._create_job_runner = lambda job_info: (  # type: ignore[method-assign]
@@ -171,18 +171,13 @@ def test_the_loop_starts_the_next_preview_step_of_its_previous_job_first(
 
     assert loop.process_next_job()
 
-    assert (
-        loop.queue.is_job_in_process(
-            job_type="config-split-names", dataset="other", revision="revision", config="config"
+    assert [
+        dataset
+        for dataset in ["dataset", "other"]
+        if loop.queue.is_job_in_process(
+            job_type="config-split-names", dataset=dataset, revision="revision", config="config"
         )
-        == starts_the_next_preview_step
-    )
-    assert (
-        loop.queue.is_job_in_process(
-            job_type="config-split-names", dataset="dataset", revision="revision", config="config"
-        )
-        != starts_the_next_preview_step
-    )
+    ] == [dataset_left_waiting]
 
 
 def make_loop(

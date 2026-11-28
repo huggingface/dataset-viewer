@@ -318,6 +318,15 @@ def _worker_size_for_difficulty_range(
     return None
 
 
+def _get_difficulty_filters(difficulty_min: Optional[int], difficulty_max: Optional[int]) -> JobQueryFilters:
+    filters: JobQueryFilters = {}
+    if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
+        filters["difficulty__gt"] = difficulty_min
+    if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
+        filters["difficulty__lte"] = difficulty_max
+    return filters
+
+
 class Queue:
     """A queue manages jobs.
 
@@ -622,10 +631,7 @@ class Queue:
             filters["worker_size"] = worker_size
             index_hint = NEXT_WAITING_JOB_BY_NAMESPACE_INDEX
         else:
-            if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
-                filters["difficulty__gt"] = difficulty_min
-            if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
-                filters["difficulty__lte"] = difficulty_max
+            filters.update(_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max))
             index_hint = "priority_1_status_1_created_at_1_difficulty_1_dataset_1_namespace_1"
         if blocked_datasets:
             filters["dataset__nin"] = blocked_datasets
@@ -897,11 +903,7 @@ class Queue:
         """
         if dataset in self._cached(("blocked_datasets",), get_blocked_datasets):
             raise EmptyQueueError(f"the dataset {dataset} is blocked")
-        filters: JobQueryFilters = {}
-        if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
-            filters["difficulty__gt"] = difficulty_min
-        if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
-            filters["difficulty__lte"] = difficulty_max
+        filters = _get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max)
         with StepProfiler("queue.start_job_of_revision", "next_waiting_job"):
             next_waiting_job = (
                 JobDocument.objects(
@@ -914,6 +916,7 @@ class Queue:
                 )
                 .order_by("+created_at")
                 .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                .hint("type_1_dataset_1_status_1")
                 .no_cache()
                 .first()
             )
