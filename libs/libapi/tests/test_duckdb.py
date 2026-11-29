@@ -173,6 +173,49 @@ async def test_shared_index_cache(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_stalled_copies_from_the_shared_cache_give_their_slot_back(tmp_path: Path) -> None:
+    built: list[str] = []
+    local, shared = tmp_path / "local", tmp_path / "shared"
+    release = threading.Event()
+
+    def build_index_file(name: str) -> bool:
+        built.append(name)
+        Path(local / name / "index.duckdb").write_bytes(f"index of {name}".encode())
+        return False
+
+    def copy_file_atomically(source: str, destination: str, on_progress: Any) -> None:
+        on_progress()
+        release.wait()  # a read of the shared cache that hf-mount never answers
+
+    async def get_index(name: str) -> bytes:
+        index = local / name / "index.duckdb"
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.with_suffix(".duckdb.requested").touch()
+        await duckdb._build_index_file_once(str(index), str(shared / name / "index.duckdb"), name)
+        return index.read_bytes()
+
+    with (
+        patch.object(duckdb, "build_index_file", build_index_file),
+        patch.object(duckdb, "_copy_file_atomically", copy_file_atomically),
+        patch.object(duckdb, "SHARED_INDEX_COPY_STALL_SECONDS", 0.1),
+        patch.object(duckdb, "_shared_cache_stalled_at", 0.0),
+    ):
+        # more stalled copies than the limiter takes: each one gives its slot back, and its index is built instead
+        with anyio.fail_after(5):
+            indexes = await asyncio.gather(
+                *(get_index(str(i)) for i in range(int(duckdb._shared_cache_limiter.total_tokens) + 1))
+            )
+        assert indexes == [f"index of {i}".encode() for i in range(len(indexes))]
+        assert duckdb._shared_cache_limiter.borrowed_tokens == 0
+        # right after a stall, the next index is built without waiting for the shared cache
+        with anyio.fail_after(0.1):
+            assert await get_index("next") == b"index of next"
+        release.set()
+
+    assert sorted(built) == sorted([*map(str, range(len(indexes))), "next"])
+
+
+@pytest.mark.anyio
 async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
     index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
     index.parent.mkdir(parents=True)
