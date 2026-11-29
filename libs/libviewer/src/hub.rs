@@ -20,14 +20,16 @@ const RETRY_MIN_DELAY: Duration = Duration::from_millis(500);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
 
 // one client for all the datasets, to reuse the connections across the queries
-static HUB_TRANSPORT: LazyLock<HttpTransporter> = LazyLock::new(|| {
+static HUB_TRANSPORT: LazyLock<HttpTransporter> = LazyLock::new(|| hub_transport(READ_TIMEOUT));
+
+fn hub_transport(read_timeout: Duration) -> HttpTransporter {
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
+        .read_timeout(read_timeout)
         .build()
         .expect("the reqwest client must build with these options");
     HttpTransporter::new(ReqwestTransport::new(client))
-});
+}
 
 fn retry_layer() -> RetryLayer {
     RetryLayer::new()
@@ -39,13 +41,21 @@ fn retry_layer() -> RetryLayer {
 
 /// The operator that reads the files of a repository on the Hub, with the timeouts and the retries above.
 pub fn hub_operator(builder: Huggingface) -> opendal::Result<Operator> {
-    Ok(with_hub_transport(Operator::new(builder)?))
+    Ok(with_transport_and_retries(
+        Operator::new(builder)?,
+        HUB_TRANSPORT.clone(),
+        retry_layer(),
+    ))
 }
 
-fn with_hub_transport(operator: Operator) -> Operator {
+fn with_transport_and_retries(
+    operator: Operator,
+    transport: HttpTransporter,
+    retry: RetryLayer,
+) -> Operator {
     operator
-        .with_context(OperationContext::new().with_http_transport(HUB_TRANSPORT.clone()))
-        .layer(retry_layer())
+        .with_context(OperationContext::new().with_http_transport(transport))
+        .layer(retry)
 }
 
 /// The message of an error and of all its sources: the top message of a failed read, such as "error sending
@@ -117,22 +127,13 @@ mod tests {
             .repo_type("dataset")
             .repo_id("user/dataset")
             .endpoint(endpoint);
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(read_timeout)
-            .build()
-            .unwrap();
-        Operator::new(builder)
-            .unwrap()
-            .with_context(
-                OperationContext::new()
-                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client))),
-            )
-            .layer(
-                retry_layer()
-                    .with_min_delay(Duration::from_millis(10))
-                    .with_max_delay(Duration::from_millis(20)),
-            )
+        with_transport_and_retries(
+            Operator::new(builder).unwrap(),
+            hub_transport(read_timeout),
+            retry_layer()
+                .with_min_delay(Duration::from_millis(10))
+                .with_max_delay(Duration::from_millis(20)),
+        )
     }
 
     #[tokio::test]

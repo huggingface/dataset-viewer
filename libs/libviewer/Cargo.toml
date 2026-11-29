@@ -29,4 +29,4 @@ tokio = "1.45"
 url = "2.5.4"
 
 [dev-dependencies]
-tokio = { version = "1.45", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1.45", features = ["io-util", "macros", "net", "rt", "time"] }
