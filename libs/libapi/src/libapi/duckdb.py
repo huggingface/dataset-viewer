@@ -109,6 +109,11 @@ def create_task(awaitable: Coroutine[None, None, T]) -> asyncio.Task[T]:
     return task
 
 
+def _remove_tmp_index_file(tmp_index_file_location: str) -> None:
+    for path in (tmp_index_file_location, f"{tmp_index_file_location}.wal"):
+        Path(path).unlink(missing_ok=True)
+
+
 def build_index_file(
     cache_folder: StrPath,
     index_folder: StrPath,
@@ -180,8 +185,7 @@ def build_index_file(
     tmp_index_file_location = f"{index_file_location}.tmp"
     # A build killed with its uvicorn worker leaves its temporary file, with the tables it had created. The build
     # holds the index lock, so no other build writes this file: start over from an empty one.
-    for path in (tmp_index_file_location, f"{tmp_index_file_location}.wal"):
-        Path(path).unlink(missing_ok=True)
+    _remove_tmp_index_file(tmp_index_file_location)
 
     try:
         with duckdb_connect(
@@ -229,7 +233,7 @@ def build_index_file(
             logging.info(f"Done indexing {dataset} ({config=}, {split=})")
         os.replace(tmp_index_file_location, index_file_location)
     except Exception:
-        Path(tmp_index_file_location).unlink(missing_ok=True)
+        _remove_tmp_index_file(tmp_index_file_location)
         raise
     return complete
 

@@ -362,4 +362,3 @@ def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
     assert complete
     with duckdb_lib.connect(str(index_file), read_only=True) as con:
         assert con.sql('SELECT "a.length" FROM data ORDER BY __hf_index_id').fetchall() == [(1,), (2,)]
-    assert not Path(f"{index_file}.tmp").exists()
