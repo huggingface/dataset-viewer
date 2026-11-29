@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -72,7 +73,7 @@ SHARED_INDEX_COPY_STALL_SECONDS = 120
 # a mount that stalls a copy stalls the next ones the same way: they are skipped for this long
 SHARED_INDEX_COPY_STALL_RETRY_SECONDS = 600
 SHARED_INDEX_COPY_CHUNK_BYTES = 16 * 1024 * 1024
-_shared_cache_stalled_at = 0.0
+_shared_cache_skipped_until = 0.0
 # bump when the build changes the content of an index: indexes shared by older builds are then ignored
 SHARED_INDEX_FORMAT_VERSION = 1
 # Reading an index changes nothing in the bucket, and the pods read it from their local copy: they rewrite this file
@@ -237,7 +238,7 @@ def build_index_file(
     return complete
 
 
-def _copy_file_atomically(source: str, destination: str, on_progress: Callable[[], None] = lambda: None) -> None:
+def _copy_file_atomically(source: str, destination: str, on_progress: Callable[[], None]) -> None:
     # readers only look for the final name: a pod that reads the shared cache never sees a partial copy. Each copy has
     # its own temporary file, as an abandoned copy can resume writing to it later.
     on_progress()
@@ -245,71 +246,56 @@ def _copy_file_atomically(source: str, destination: str, on_progress: Callable[[
     tmp_destination = f"{destination}.{socket.gethostname()}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(source, "rb") as source_file, open(tmp_destination, "wb") as tmp_file:
-            while chunk := source_file.read(SHARED_INDEX_COPY_CHUNK_BYTES):
-                tmp_file.write(chunk)
+            offset = 0
+            # sendfile, as shutil.copyfile does, in chunks to report the progress
+            while sent := os.sendfile(tmp_file.fileno(), source_file.fileno(), offset, SHARED_INDEX_COPY_CHUNK_BYTES):
+                offset += sent
                 on_progress()
         os.replace(tmp_destination, destination)
     finally:
         Path(tmp_destination).unlink(missing_ok=True)
 
 
-def _copy_from_shared_cache(
-    shared_index_file_location: str, index_file_location: str, on_progress: Callable[[], None]
-) -> bool:
-    try:
-        _copy_file_atomically(shared_index_file_location, index_file_location, on_progress)
-    except FileNotFoundError:
-        return False
-    except OSError as err:
-        logging.warning(f"failed to copy {shared_index_file_location} from the shared index cache: {err}")
-        return False
-    logging.info(f"copied {index_file_location} from the shared index cache")
-    return True
-
-
-def _copy_to_shared_cache(
-    index_file_location: str, shared_index_file_location: str, on_progress: Callable[[], None]
-) -> bool:
-    try:
-        _copy_file_atomically(index_file_location, shared_index_file_location, on_progress)
-    except OSError as err:
-        logging.warning(f"failed to copy {index_file_location} to the shared index cache: {err}")
-        return False
-    return True
-
-
-async def _copy_with_shared_cache_unless_stalled(
-    copy_file: Callable[[str, str, Callable[[], None]], bool], source: str, destination: str
-) -> bool:
+async def _copy_with_shared_cache_unless_stalled(source: str, destination: str) -> bool:
     """Returns False when the copy failed, stalled, or was skipped because a recent copy stalled."""
-    global _shared_cache_stalled_at
-    if time.time() - _shared_cache_stalled_at < SHARED_INDEX_COPY_STALL_RETRY_SECONDS:
+    global _shared_cache_skipped_until
+    if time.time() < _shared_cache_skipped_until:
         return False
-    # the time of the last chunk: empty while the copy waits for a slot
-    progressed_at: list[float] = []
+    # the time of the last chunk: infinite while the copy waits for a slot
+    progressed_at = math.inf
 
     def on_progress() -> None:
-        progressed_at[:] = [time.monotonic()]
+        nonlocal progressed_at
+        progressed_at = time.monotonic()
 
     copy = asyncio.ensure_future(
         anyio.to_thread.run_sync(
-            copy_file, source, destination, on_progress, abandon_on_cancel=True, limiter=_shared_cache_limiter
+            _copy_file_atomically,
+            source,
+            destination,
+            on_progress,
+            abandon_on_cancel=True,
+            limiter=_shared_cache_limiter,
         )
     )
     while not copy.done():
-        await asyncio.wait([copy], timeout=SHARED_INDEX_COPY_STALL_SECONDS)
-        if (
-            not copy.done()
-            and progressed_at
-            and time.monotonic() - progressed_at[0] >= SHARED_INDEX_COPY_STALL_SECONDS
-        ):
+        stall_in = SHARED_INDEX_COPY_STALL_SECONDS - (time.monotonic() - progressed_at)
+        if stall_in <= 0:
             copy.cancel()
-            _shared_cache_stalled_at = time.time()
+            _shared_cache_skipped_until = time.time() + SHARED_INDEX_COPY_STALL_RETRY_SECONDS
             logging.warning(
                 f"abandoned the copy of {source} to {destination}: nothing copied in {SHARED_INDEX_COPY_STALL_SECONDS}s"
             )
             return False
-    return copy.result()
+        await asyncio.wait([copy], timeout=min(stall_in, SHARED_INDEX_COPY_STALL_SECONDS))
+    try:
+        copy.result()
+    except FileNotFoundError:
+        return False
+    except OSError as err:
+        logging.warning(f"failed to copy {source} to {destination}: {err}")
+        return False
+    return True
 
 
 def _mark_shared_index_used(shared_index_file_location: str) -> None:
@@ -344,21 +330,17 @@ async def _build_index_file_once(
     async with AsyncFileLock(index_file_location + ".lock"):
         if await anyio.Path(index_file_location).is_file():
             return
-        if shared_index_file_location:
-            if await _copy_with_shared_cache_unless_stalled(
-                _copy_from_shared_cache, shared_index_file_location, index_file_location
-            ):
-                return
+        if shared_index_file_location and await _copy_with_shared_cache_unless_stalled(
+            shared_index_file_location, index_file_location
+        ):
+            logging.info(f"copied {index_file_location} from the shared index cache")
+            return
         built = await anyio.to_thread.run_sync(
             _build_index_file_unless_stale, index_file_location, *build_args, limiter=_index_build_limiter
         )
     if built and shared_index_file_location:
         # after the lock: the requests are served from the local index while it is copied for the other pods
-        create_task(
-            _copy_with_shared_cache_unless_stalled(
-                _copy_to_shared_cache, index_file_location, shared_index_file_location
-            )
-        )
+        create_task(_copy_with_shared_cache_unless_stalled(index_file_location, shared_index_file_location))
 
 
 def _end_index_build(index_file_location: str, build: asyncio.Task[None]) -> None:
