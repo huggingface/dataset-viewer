@@ -5,10 +5,12 @@ from collections.abc import Iterator
 from dataclasses import replace
 from typing import Optional
 
+import orjson
 import pytest
 from huggingface_hub import HfFileSystem
 from libcommon.dtos import JobInfo
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, NoWaitingJobError
+from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import get_response
 from pytest import LogCaptureFixture, MonkeyPatch
@@ -117,12 +119,18 @@ def make_loop(
     max_seconds_blocked_by_pod_memory: float,
     sleep_seconds: float = 0,
     kill_job_memory_pct: int = 0,
+    max_job_duration_seconds: Optional[float] = None,
 ) -> Loop:
     worker = replace(
         app_config.worker,
         max_seconds_blocked_by_pod_memory=max_seconds_blocked_by_pod_memory,
         sleep_seconds=sleep_seconds,
         kill_job_memory_pct=kill_job_memory_pct,
+        max_job_duration_seconds=(
+            app_config.worker.max_job_duration_seconds
+            if max_job_duration_seconds is None
+            else max_job_duration_seconds
+        ),
     )
     config = replace(app_config, worker=worker)
     return Loop(
@@ -233,6 +241,15 @@ class SlowJobRunner(DummyJobRunner):
         yield from super().compute()
 
 
+class LockingSlowJobRunner(DummyJobRunner):
+    def compute(self) -> Iterator[CompleteJobResult]:
+        lock.git_branch(
+            dataset=self.job_info["params"]["dataset"], branch="refs/convert/parquet", owner=self.job_info["job_id"]
+        ).acquire()
+        time.sleep(10)  # the loop kills it before
+        yield from super().compute()
+
+
 class CrashingJobRunner(DummyJobRunner):
     def compute(self) -> Iterator[CompleteJobResult]:
         os._exit(3)
@@ -336,5 +353,43 @@ def test_a_job_after_a_killed_one_runs_in_a_new_child_process(
         loop.queue.add_job(job_type=JOB_TYPE, dataset="small2", revision="revision", difficulty=60)
         assert loop.process_next_job()
         assert get_response(kind=JOB_TYPE, dataset="small2")["content"]["pid"] not in (first_pid, os.getpid())
+    finally:
+        loop.stop_job_children()
+
+
+def test_a_job_over_the_maximum_duration_is_killed_and_the_loop_runs_the_next_job(
+    app_config: AppConfig,
+    libraries_resource: LibrariesResource,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+) -> None:
+    loop = make_loop(
+        app_config,
+        worker_state_file_path,
+        max_seconds_blocked_by_pod_memory=60,
+        kill_job_memory_pct=90,
+        max_job_duration_seconds=1,
+    )
+    loop.job_runner_factory._create_job_runner = lambda job_info: (  # type: ignore[method-assign]
+        LockingSlowJobRunner if job_info["params"]["dataset"] == "long" else PidJobRunner
+    )(job_info=job_info, app_config=loop.app_config)
+    loop._get_pod_memory_limit_bytes = lambda: 10 * 1024**3  # type: ignore[method-assign]
+    loop.pod_unreclaimable_memory_ratio = lambda: None  # type: ignore[method-assign]
+    try:
+        loop.queue.add_job(job_type=JOB_TYPE, dataset="long", revision="revision", difficulty=60)
+        started_at = time.monotonic()
+        assert loop.process_next_job()
+        assert time.monotonic() - started_at < 5
+        assert get_response(kind=JOB_TYPE, dataset="long")["error_code"] == "JobManagerExceededMaximumDurationError"
+        assert not loop.queue.is_job_in_process(job_type=JOB_TYPE, dataset="long", revision="revision")
+        assert Lock.objects(owner__ne=None).count() == 0
+        with open(worker_state_file_path, "rb") as worker_state_f:
+            assert orjson.loads(worker_state_f.read())["current_job_info"] is None
+        loop.queue.delete_dataset_waiting_jobs("long")
+
+        loop.queue.add_job(job_type=JOB_TYPE, dataset="next", revision="revision", difficulty=60)
+        assert loop.process_next_job()
+        assert get_response(kind=JOB_TYPE, dataset="next")["content"]["pid"] != os.getpid()
     finally:
         loop.stop_job_children()

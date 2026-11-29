@@ -23,7 +23,7 @@ from worker import start_web_app, start_worker_loop
 from worker.config import AppConfig, UvicornConfig
 from worker.job_manager import JobManager
 from worker.job_runner_factory import JobRunnerFactory
-from worker.loop import WorkerState
+from worker.loop import WorkerState, get_max_job_duration_seconds
 
 START_WORKER_LOOP_PATH = start_worker_loop.__file__
 START_WEB_APP_PATH = start_web_app.__file__
@@ -32,6 +32,9 @@ START_WEB_APP_PATH = start_web_app.__file__
 # CPU-throttled worker, where the imports alone can take tens of seconds: timing out here
 # exits the container, so a value that is too low turns a slow start into a crash loop.
 WEB_APP_STARTUP_TIMEOUT_SECONDS = 60
+# When the jobs run in a child process, the loop kills a long job itself and goes on with the next one. The executor
+# stops the whole loop only if the job is still running after this margin: the loop is stuck.
+STUCK_LOOP_MARGIN_SECONDS = 10 * 60
 
 
 async def every(
@@ -242,8 +245,10 @@ class WorkerExecutor:
         if worker_state and worker_state["current_job_info"]:
             long_job = worker_state["current_job_info"]
             last_updated = worker_state["last_updated"]
-            coefficient = 10 if long_job["params"]["dataset"] == "cerebras/SlimPajama-627B" else 1
-            if last_updated + timedelta(seconds=coefficient * self.max_job_duration_seconds) <= get_datetime():
+            max_duration_seconds = get_max_job_duration_seconds(long_job, self.max_job_duration_seconds)
+            if self.app_config.worker.kill_job_memory_pct > 0:
+                max_duration_seconds += STUCK_LOOP_MARGIN_SECONDS
+            if last_updated + timedelta(seconds=max_duration_seconds) <= get_datetime():
                 _duration_seconds = int(get_duration(last_updated))
                 logging.warning(
                     f"Job {long_job} exceeded maximum duration of"

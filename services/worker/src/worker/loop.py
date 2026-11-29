@@ -30,6 +30,7 @@ from libcommon.queue.jobs import (
     NoWaitingJobError,
     Queue,
 )
+from libcommon.queue.lock import release_locks
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_datetime
 from psutil import cpu_count, getloadavg, swap_memory, virtual_memory
@@ -58,6 +59,12 @@ JOB_CHILD_MAX_JOBS = 200
 # When another worker started the job first, the loop asks for another job without sleeping, up to this many times in a
 # row: a persistent error must not make every worker call start_job in a loop.
 MAX_START_JOB_RETRIES_WITHOUT_SLEEP = 3
+# the jobs of these datasets get this many times the maximum duration
+MAX_JOB_DURATION_COEFFICIENTS = {"cerebras/SlimPajama-627B": 10}
+
+
+def get_max_job_duration_seconds(job_info: JobInfo, max_job_duration_seconds: float) -> float:
+    return MAX_JOB_DURATION_COEFFICIENTS.get(job_info["params"]["dataset"], 1) * max_job_duration_seconds
 
 
 def free_memory() -> None:
@@ -426,6 +433,7 @@ class Loop:
         """Compute the job in the child process of the loop, and return its results.
 
         When the pod memory gets close to its limit, the loop kills the child before the kernel kills the whole pod.
+        When the job exceeds its maximum duration, the loop kills the child too, and goes on with the next job.
 
         Returns:
             `list[JobResult]`, *optional*: the results of the job, or None if the child didn't compute them: the job has
@@ -449,6 +457,10 @@ class Loop:
             child.connection.send(job)
         child.jobs += 1
         kill_ratio = self.app_config.worker.kill_job_memory_pct / 100
+        job_info = job_manager.job_info
+        max_duration_seconds = get_max_job_duration_seconds(job_info, self.app_config.worker.max_job_duration_seconds)
+        deadline = time.monotonic() + max_duration_seconds
+        exceeded_maximum_duration = False
         try:
             while True:
                 if child.connection.poll(JOB_MEMORY_CHECK_INTERVAL_SECONDS):
@@ -466,6 +478,14 @@ class Loop:
                         " its limit"
                     )
                     break
+                if time.monotonic() >= deadline:
+                    os.kill(child.pid, signal.SIGKILL)
+                    exceeded_maximum_duration = True
+                    logging.warning(
+                        f"Job {job_info} exceeded maximum duration of {max_duration_seconds:.0f} seconds: killed the"
+                        " running job"
+                    )
+                    break
         except (EOFError, OSError):
             # the child died: the kernel killed it, or it crashed
             pass
@@ -473,9 +493,15 @@ class Loop:
         _, status = os.waitpid(child.pid, 0)
         _remove_prometheus_files(child.pid)
         exit_code = os.waitstatus_to_exitcode(status)
-        # the child didn't run the post_compute hook, which removes the cache directory of the job
+        # the child didn't release the locks of the job (the parquet branch), nor run the post_compute hook, which
+        # removes the cache directory of the job
+        release_locks(owner=job_info["job_id"])
         job_manager.job_runner.post_compute()
-        if exit_code == -signal.SIGKILL:
+        if exceeded_maximum_duration:
+            job_manager.set_exceeded_maximum_duration(
+                message="Job manager was killed while running this job (job exceeded maximum duration)."
+            )
+        elif exit_code == -signal.SIGKILL:
             # killed by the loop, or by the kernel between two checks. The retryable errors backfill retries the job,
             # and its next jobs go to a bigger worker
             job_manager.set_exceeded_maximum_memory()
