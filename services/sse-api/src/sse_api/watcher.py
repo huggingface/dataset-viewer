@@ -11,14 +11,12 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo.errors import OperationFailure, PyMongoError
+from pymongo.errors import PyMongoError
 from pymongo.read_preferences import ReadPreference
 
 from sse_api.constants import HUB_CACHE_KIND
 
 DatasetHubCacheResponse = Mapping[str, Any]
-# returned when a change stream resumes after an invalidate event (the collection was dropped or renamed)
-INVALID_RESUME_TOKEN_ERROR_CODE = 260
 
 
 class ChangeStreamInitError(Exception):
@@ -203,35 +201,37 @@ class HubCacheWatcher:
                 async with stream:
                     if not stream_opened.done():
                         stream_opened.set_result(None)
-                    async for change in stream:
+                    try:
+                        async for change in stream:
+                            operation = change["operationType"]
+                            if operation == "delete":
+                                before = change.get("fullDocumentBeforeChange")
+                                if before and before.get("kind") == HUB_CACHE_KIND:
+                                    dataset = before["dataset"]
+                                    self._publisher._notify_change(dataset=dataset, hub_cache=None)
+                                continue
+
+                            full_document = change.get("fullDocument")
+                            if not full_document or full_document.get("kind") != HUB_CACHE_KIND:
+                                continue
+
+                            updated_fields = (change.get("updateDescription") or {}).get("updatedFields") or {}
+                            if operation == "update" and not any(
+                                field in updated_fields for field in ["content", "http_status"]
+                            ):
+                                # ^ no change, skip
+                                continue
+
+                            self._publisher._notify_change(
+                                dataset=full_document["dataset"],
+                                hub_cache=(
+                                    full_document["content"] if full_document["http_status"] == HTTPStatus.OK else None
+                                ),
+                            )
+                    finally:
+                        # also after an invalidate event (the collection was dropped or renamed), which ends the stream
+                        # or makes the resume done by pymongo fail: start_after accepts that token
                         resume_token = stream.resume_token
-                        operation = change["operationType"]
-                        if operation == "delete":
-                            before = change.get("fullDocumentBeforeChange")
-                            if before and before.get("kind") == HUB_CACHE_KIND:
-                                dataset = before["dataset"]
-                                self._publisher._notify_change(dataset=dataset, hub_cache=None)
-                            continue
-
-                        full_document = change.get("fullDocument")
-                        if not full_document or full_document.get("kind") != HUB_CACHE_KIND:
-                            continue
-
-                        updated_fields = (change.get("updateDescription") or {}).get("updatedFields") or {}
-                        if operation == "update" and not any(
-                            field in updated_fields for field in ["content", "http_status"]
-                        ):
-                            # ^ no change, skip
-                            continue
-
-                        self._publisher._notify_change(
-                            dataset=full_document["dataset"],
-                            hub_cache=(
-                                full_document["content"] if full_document["http_status"] == HTTPStatus.OK else None
-                            ),
-                        )
-                # the stream ended on an invalidate event, even if it had no change: its token is the invalidate event
-                resume_token = stream.resume_token
             except PyMongoError as exc:
                 logging.warning(
                     "hub-cache change stream PyMongoError (resume_token_set=%s): %s",
@@ -241,9 +241,4 @@ class HubCacheWatcher:
                 )
                 if not stream_opened.done():
                     raise ChangeStreamInitError() from exc
-                if isinstance(exc, OperationFailure) and exc.code == INVALID_RESUME_TOKEN_ERROR_CODE:
-                    # pymongo resumes the stream itself with resumeAfter after an invalidate event (the collection was
-                    # dropped when the stream opened), which the server refuses: start_after accepts the same token, and
-                    # does not lose the changes made until the next stream opens
-                    resume_token = stream.resume_token
                 await asyncio.sleep(2.0)
