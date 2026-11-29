@@ -339,6 +339,7 @@ def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
     index_file = index_folder / "default/train/index.duckdb"
     # a uvicorn worker killed during the build leaves its temporary file, with the tables it had created
     index_file.parent.mkdir(parents=True)
+    duckdb_lib.execute("INSTALL 'fts';")
     with duckdb_lib.connect(f"{index_file}.tmp") as con:
         con.sql("CREATE TABLE transformed_df_table AS SELECT 1 AS a;")
 
