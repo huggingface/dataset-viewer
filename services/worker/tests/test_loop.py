@@ -16,7 +16,7 @@ from libcommon.simple_cache import get_response
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from worker import loop as loop_module
-from worker.config import AppConfig
+from worker.config import WORKER_MAX_JOB_DURATION_SECONDS, AppConfig
 from worker.dtos import CompleteJobResult
 from worker.job_runner import JobRunner
 from worker.job_runner_factory import BaseJobRunnerFactory
@@ -119,18 +119,14 @@ def make_loop(
     max_seconds_blocked_by_pod_memory: float,
     sleep_seconds: float = 0,
     kill_job_memory_pct: int = 0,
-    max_job_duration_seconds: Optional[float] = None,
+    max_job_duration_seconds: float = WORKER_MAX_JOB_DURATION_SECONDS,
 ) -> Loop:
     worker = replace(
         app_config.worker,
         max_seconds_blocked_by_pod_memory=max_seconds_blocked_by_pod_memory,
         sleep_seconds=sleep_seconds,
         kill_job_memory_pct=kill_job_memory_pct,
-        max_job_duration_seconds=(
-            app_config.worker.max_job_duration_seconds
-            if max_job_duration_seconds is None
-            else max_job_duration_seconds
-        ),
+        max_job_duration_seconds=max_job_duration_seconds,
     )
     config = replace(app_config, worker=worker)
     return Loop(
@@ -241,12 +237,11 @@ class SlowJobRunner(DummyJobRunner):
         yield from super().compute()
 
 
-class LockingSlowJobRunner(DummyJobRunner):
+class LockingSlowJobRunner(SlowJobRunner):
     def compute(self) -> Iterator[CompleteJobResult]:
         lock.git_branch(
             dataset=self.job_info["params"]["dataset"], branch="refs/convert/parquet", owner=self.job_info["job_id"]
         ).acquire()
-        time.sleep(10)  # the loop kills it before
         yield from super().compute()
 
 

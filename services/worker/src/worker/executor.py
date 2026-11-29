@@ -252,7 +252,7 @@ class WorkerExecutor:
                 _duration_seconds = int(get_duration(last_updated))
                 logging.warning(
                     f"Job {long_job} exceeded maximum duration of"
-                    f" {self.max_job_duration_seconds} seconds ({_duration_seconds} seconds)."
+                    f" {max_duration_seconds} seconds ({_duration_seconds} seconds)."
                 )
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
@@ -260,8 +260,7 @@ class WorkerExecutor:
                     logging.info(f"Killing a long job. Job info = {long_job}")
                     job_runner = self.job_runner_factory.create_job_runner(long_job)
                     job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
-                    message = "Job manager was killed while running this job (job exceeded maximum duration)."
-                    job_manager.set_exceeded_maximum_duration(message=message)
+                    job_manager.set_exceeded_maximum_duration()
 
     def _is_executor_alive(self, executor: Union[OutputExecutor, TCPExecutor], name: str) -> bool:
         """raise an error if the executor crashed"""

@@ -444,8 +444,9 @@ class Loop:
         self.job_child = None
         # the child runs the job in the cache directory of the loop's job runner: the loop removes it if the child dies
         job_runner = job_manager.job_runner
+        job_info = job_manager.job_info
         job = (
-            job_manager.job_info,
+            job_info,
             job_runner.planned_cache_subdirectory if isinstance(job_runner, JobRunnerWithCache) else None,
         )
         try:
@@ -457,7 +458,6 @@ class Loop:
             child.connection.send(job)
         child.jobs += 1
         kill_ratio = self.app_config.worker.kill_job_memory_pct / 100
-        job_info = job_manager.job_info
         max_duration_seconds = get_max_job_duration_seconds(job_info, self.app_config.worker.max_job_duration_seconds)
         deadline = time.monotonic() + max_duration_seconds
         exceeded_maximum_duration = False
@@ -498,9 +498,7 @@ class Loop:
         release_locks(owner=job_info["job_id"])
         job_manager.job_runner.post_compute()
         if exceeded_maximum_duration:
-            job_manager.set_exceeded_maximum_duration(
-                message="Job manager was killed while running this job (job exceeded maximum duration)."
-            )
+            job_manager.set_exceeded_maximum_duration()
         elif exit_code == -signal.SIGKILL:
             # killed by the loop, or by the kernel between two checks. The retryable errors backfill retries the job,
             # and its next jobs go to a bigger worker
