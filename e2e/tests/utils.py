@@ -179,7 +179,7 @@ def poll_until_ready_and_assert(
         response = get(relative_url=relative_url, headers=headers, url=url)
         print(response.headers.get("X-Error-Code"))
         should_retry = response.headers.get("X-Error-Code") in should_retry_x_error_codes
-    if retries == 0 or response is None:
+    if should_retry or response is None:
         raise RuntimeError("Poll timeout")
     assert response.status_code == expected_status_code, log(response, url, relative_url, dataset)
     assert response.headers.get("X-Error-Code") == expected_error_code, log(response, url, relative_url)
