@@ -7,6 +7,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 import anyio
+import duckdb as duckdb_lib
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -315,3 +316,50 @@ async def test_markers_do_not_delay_the_copies_from_the_shared_cache(tmp_path: P
         await asyncio.gather(*markers)
 
     assert not scope.cancelled_caught  # a copy got a slot while the markers waited
+
+
+def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    parquet_file = parquet_metadata_directory / "ds/default/train/0000.parquet"
+    pq.write_table(pa.table({"a": [[1], [2, 3]]}), parquet_file)
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 2,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    index_folder = tmp_path / "index"
+    index_file = index_folder / "default/train/index.duckdb"
+    # a uvicorn worker killed during the build leaves its temporary file, with the tables it had created
+    index_file.parent.mkdir(parents=True)
+    with duckdb_lib.connect(f"{index_file}.tmp") as con:
+        con.sql("CREATE TABLE transformed_df_table AS SELECT 1 AS a;")
+
+    with patch.object(duckdb, "download_file_from_hub", lambda **_: str(parquet_file)):
+        complete = duckdb.build_index_file(
+            tmp_path / "cache",
+            index_folder,
+            "ds",
+            "revision",
+            "default",
+            "train",
+            "default/train/index.duckdb",
+            None,
+            10**9,
+            None,
+            parquet_metadata_directory,
+            split_parquet_files,
+            {"a": {"feature": {"dtype": "int64", "_type": "Value"}, "_type": "List"}},
+        )
+
+    assert complete
+    with duckdb_lib.connect(str(index_file), read_only=True) as con:
+        assert con.sql('SELECT "a.length" FROM data ORDER BY __hf_index_id').fetchall() == [(1,), (2,)]
+    assert not Path(f"{index_file}.tmp").exists()
