@@ -5,10 +5,12 @@ import logging
 import os
 import re
 import time
+from contextlib import AbstractContextManager, nullcontext
 from stat import S_ISREG
 
 import anyio
 from filelock import FileLock, Timeout
+from libcommon.duckdb_utils import DUCKDB_DEFAULT_INDEX_FILENAME, DUCKDB_DEFAULT_PARTIAL_INDEX_FILENAME
 from libcommon.storage import StrPath
 
 CLEAN_INDEX_CACHE_INTERVAL_SECONDS = 60
@@ -16,7 +18,11 @@ CLEAN_INDEX_CACHE_INTERVAL_SECONDS = 60
 # started (the longest builds took ~8 min): the files used this recently are kept.
 MIN_IDLE_SECONDS = 600
 # the files of an index (its temporary file, its spill directory...) start with its path
-INDEX_PATH = re.compile(r"^(.*?/(?:partial-)?index\.duckdb)(?=[./]|$)")
+INDEX_PATH = re.compile(
+    rf"^(.*?/(?:{re.escape(DUCKDB_DEFAULT_INDEX_FILENAME)}|{re.escape(DUCKDB_DEFAULT_PARTIAL_INDEX_FILENAME)}))(?=[./]|$)"
+)
+# the walk and the deletions must not take the threads of the requests
+_cleaning_limiter = anyio.CapacityLimiter(1)
 
 
 def _last_used(stat: os.stat_result) -> float:
@@ -24,26 +30,20 @@ def _last_used(stat: os.stat_result) -> float:
 
 
 def _remove_if_idle(path: str, idle_since: float) -> bool:
+    match = INDEX_PATH.match(path)
+    # holding the lock of the index while removing: no build or copy of the index starts in between
+    lock: AbstractContextManager[object] = FileLock(f"{match[1]}.lock", timeout=0) if match else nullcontext()
     try:
-        # a request may have used the file since the directory was listed
-        if _last_used(os.stat(path)) > idle_since:
-            return False
-        os.remove(path)
+        with lock:
+            # a request may have used the file since the directory was listed
+            if _last_used(os.stat(path)) > idle_since:
+                return False
+            os.remove(path)
+    except Timeout:
+        return False  # the index is being built, or copied from the shared index cache
     except FileNotFoundError:
         return False  # the other uvicorn worker, or a build, removed it
     return True
-
-
-def _remove_unless_index_is_locked(path: str, idle_since: float) -> bool:
-    match = INDEX_PATH.match(path)
-    if match is None:
-        return _remove_if_idle(path, idle_since)
-    try:
-        # holding the lock while removing: no build or copy of the index starts in between
-        with FileLock(f"{match[1]}.lock", timeout=0):
-            return _remove_if_idle(path, idle_since)
-    except Timeout:
-        return False  # the index is being built, or copied from the shared index cache
 
 
 def clean_index_cache(directory: StrPath, max_bytes: int) -> None:
@@ -79,7 +79,7 @@ def _clean_index_cache(directory: StrPath, max_bytes: int) -> None:
     for last_used, size, path in sorted(files):
         if total_bytes <= max_bytes or last_used > idle_since:
             break
-        if _remove_unless_index_is_locked(path, idle_since):
+        if _remove_if_idle(path, idle_since):
             removed_files += 1
             total_bytes -= size
     logging.info(
@@ -90,7 +90,7 @@ def _clean_index_cache(directory: StrPath, max_bytes: int) -> None:
 async def clean_index_cache_regularly(directory: StrPath, max_bytes: int) -> None:
     while True:
         try:
-            await anyio.to_thread.run_sync(clean_index_cache, directory, max_bytes)
+            await anyio.to_thread.run_sync(clean_index_cache, directory, max_bytes, limiter=_cleaning_limiter)
         except Exception:
             logging.exception(f"failed to clean the index cache {directory}")
         await anyio.sleep(CLEAN_INDEX_CACHE_INTERVAL_SECONDS)
