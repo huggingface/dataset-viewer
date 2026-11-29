@@ -44,6 +44,8 @@
     value: {{ .Values.search.cleanCacheProba | quote }}
   - name: DUCKDB_INDEX_CACHE_EXPIRED_TIME_INTERVAL_SECONDS
     value: {{ .Values.search.expiredTimeIntervalSeconds | quote }}
+  - name: DUCKDB_INDEX_CACHE_MAX_BYTES
+    value: {{ .Values.search.indexCacheMaxBytes | quote }}
   - name: DUCKDB_INDEX_EXTENSIONS_DIRECTORY
     value: "/tmp/duckdb-extensions"
   {{- if .Values.search.sharedIndexCache.bucket }}

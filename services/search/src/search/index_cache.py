@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The HuggingFace Authors.
+
+import logging
+import os
+import re
+import time
+from stat import S_ISREG
+
+import anyio
+from filelock import FileLock, Timeout
+from libcommon.storage import StrPath
+
+CLEAN_INDEX_CACHE_INTERVAL_SECONDS = 60
+# A request opens the index right after it touches it, and a build reads the parquet files it downloaded before it
+# started (the longest builds took ~8 min): the files used this recently are kept.
+MIN_IDLE_SECONDS = 600
+# the files of an index (its temporary file, its spill directory...) start with its path
+INDEX_PATH = re.compile(r"^(.*?/(?:partial-)?index\.duckdb)(?=[./]|$)")
+
+
+def _last_used(stat: os.stat_result) -> float:
+    return max(stat.st_atime, stat.st_mtime)
+
+
+def _remove_if_idle(path: str, idle_since: float) -> bool:
+    try:
+        # a request may have used the file since the directory was listed
+        if _last_used(os.stat(path)) > idle_since:
+            return False
+        os.remove(path)
+    except FileNotFoundError:
+        return False  # the other uvicorn worker, or a build, removed it
+    return True
+
+
+def _remove_unless_index_is_locked(path: str, idle_since: float) -> bool:
+    match = INDEX_PATH.match(path)
+    if match is None:
+        return _remove_if_idle(path, idle_since)
+    try:
+        # holding the lock while removing: no build or copy of the index starts in between
+        with FileLock(f"{match[1]}.lock", timeout=0):
+            return _remove_if_idle(path, idle_since)
+    except Timeout:
+        return False  # the index is being built, or copied from the shared index cache
+
+
+def clean_index_cache(directory: StrPath, max_bytes: int) -> None:
+    """Delete the least recently used files until the directory takes at most max_bytes on the disk.
+
+    The files used in the last MIN_IDLE_SECONDS are kept, and so are the files of an index whose lock is held.
+    """
+    try:
+        # every uvicorn worker of the pod runs the cleaning: one at a time, or they remove the same excess twice
+        with FileLock(os.path.join(directory, "clean.lock"), timeout=0):
+            _clean_index_cache(directory, max_bytes)
+    except Timeout:
+        pass
+
+
+def _clean_index_cache(directory: StrPath, max_bytes: int) -> None:
+    files: list[tuple[float, int, str]] = []
+    for root, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                stat = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            # removing a lock file would let a second build of the index start
+            if S_ISREG(stat.st_mode) and not name.endswith(".lock"):
+                files.append((_last_used(stat), stat.st_blocks * 512, path))
+    total_bytes = sum(size for _, size, _ in files)
+    if total_bytes <= max_bytes:
+        return
+    removed_files = 0
+    idle_since = time.time() - MIN_IDLE_SECONDS
+    for last_used, size, path in sorted(files):
+        if total_bytes <= max_bytes or last_used > idle_since:
+            break
+        if _remove_unless_index_is_locked(path, idle_since):
+            removed_files += 1
+            total_bytes -= size
+    logging.info(
+        f"removed {removed_files} files from the index cache {directory}: it takes {total_bytes} bytes of {max_bytes}"
+    )
+
+
+async def clean_index_cache_regularly(directory: StrPath, max_bytes: int) -> None:
+    while True:
+        try:
+            await anyio.to_thread.run_sync(clean_index_cache, directory, max_bytes)
+        except Exception:
+            logging.exception(f"failed to clean the index cache {directory}")
+        await anyio.sleep(CLEAN_INDEX_CACHE_INTERVAL_SECONDS)

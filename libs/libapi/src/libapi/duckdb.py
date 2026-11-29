@@ -409,8 +409,9 @@ async def get_index_file_location_and_build_if_missing(
                 except asyncio.TimeoutError:
                     _msg = "this can take a minute" if len(_all_tasks) < 20 else "this may take longer than usual"
                     raise ResponseNotReadyError("the dataset index is loading, " + _msg)
-        # Update its modification time
-        await index_path.touch()
+        # Update its modification time. Not with touch(), that would create an empty index if the cache cleaning has
+        # just removed it.
+        await anyio.to_thread.run_sync(os.utime, index_file_location)
         if shared_index_file_location:
             marked_at = _shared_index_marked_at.get(shared_index_file_location, 0)
             if time.time() - marked_at > SHARED_INDEX_USED_INTERVAL_SECONDS:
