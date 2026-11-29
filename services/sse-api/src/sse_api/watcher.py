@@ -96,8 +96,16 @@ class HubCacheWatcher:
     def run_initialization(self, suscriber: str) -> asyncio.Task[Any]:
         return asyncio.create_task(self._init_loop(suscriber=suscriber))
 
-    def start_watching(self) -> None:
-        self._watch_task = asyncio.create_task(self._watch_loop())
+    async def start_watching(self) -> None:
+        """
+        Start publishing the changes, and return once the change stream is open: every change made after that is
+        published.
+
+        Raises:
+            [`ChangeStreamInitError`]: if the change stream could not be opened.
+        """
+        stream_opened: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._watch_task = asyncio.create_task(self._watch_loop(stream_opened=stream_opened))
 
         def _log_watch_task_result(task: asyncio.Task[None]) -> None:
             if task.cancelled():
@@ -107,6 +115,9 @@ class HubCacheWatcher:
                 logging.error("hub-cache watch task ended unexpectedly", exc_info=exc)
 
         self._watch_task.add_done_callback(_log_watch_task_result)
+        await asyncio.wait([stream_opened, self._watch_task], return_when=asyncio.FIRST_COMPLETED)
+        if not stream_opened.done():
+            self._watch_task.result()
 
     async def stop_watching(self) -> None:
         self._watch_task.cancel()
@@ -154,7 +165,7 @@ class HubCacheWatcher:
                 hub_cache=(document["content"] if document["http_status"] == HTTPStatus.OK else None),
             )
 
-    async def _watch_loop(self) -> None:
+    async def _watch_loop(self, stream_opened: asyncio.Future[None]) -> None:
         """
         publish a new event, on every change in a dataset-hub-cache cache entry.
         """
@@ -177,20 +188,21 @@ class HubCacheWatcher:
                 },
             },
         ]
-        resume_token = None
-        stream_opened = False
+        resume_token: Optional[Mapping[str, Any]] = None
         while True:
+            stream = self._collection.watch(
+                pipeline,
+                # unlike resume_after, start_after also resumes after an invalidate event (the collection was
+                # dropped or renamed), which ends the stream
+                start_after=resume_token,
+                full_document="updateLookup",
+                full_document_before_change="whenAvailable",
+                max_await_time_ms=30_000,
+            )
             try:
-                async with self._collection.watch(
-                    pipeline,
-                    # unlike resume_after, start_after also resumes after an invalidate event (the collection was
-                    # dropped or renamed), which ends the stream
-                    start_after=resume_token,
-                    full_document="updateLookup",
-                    full_document_before_change="whenAvailable",
-                    max_await_time_ms=30_000,
-                ) as stream:
-                    stream_opened = True
+                async with stream:
+                    if not stream_opened.done():
+                        stream_opened.set_result(None)
                     async for change in stream:
                         resume_token = stream.resume_token
                         operation = change["operationType"]
@@ -218,6 +230,8 @@ class HubCacheWatcher:
                                 full_document["content"] if full_document["http_status"] == HTTPStatus.OK else None
                             ),
                         )
+                # the stream ended on an invalidate event, even if it had no change: its token is the invalidate event
+                resume_token = stream.resume_token
             except PyMongoError as exc:
                 logging.warning(
                     "hub-cache change stream PyMongoError (resume_token_set=%s): %s",
@@ -225,10 +239,11 @@ class HubCacheWatcher:
                     exc,
                     exc_info=True,
                 )
-                if not stream_opened:
+                if not stream_opened.done():
                     raise ChangeStreamInitError() from exc
                 if isinstance(exc, OperationFailure) and exc.code == INVALID_RESUME_TOKEN_ERROR_CODE:
-                    # pymongo resumes the stream itself with resumeAfter, even before the first change: no token can
-                    # resume after an invalidate event, so the next stream starts from now
-                    resume_token = None
+                    # pymongo resumes the stream itself with resumeAfter after an invalidate event (the collection was
+                    # dropped when the stream opened), which the server refuses: start_after accepts the same token, and
+                    # does not lose the changes made until the next stream opens
+                    resume_token = stream.resume_token
                 await asyncio.sleep(2.0)
