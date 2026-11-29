@@ -9,11 +9,11 @@ use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
 use object_store_opendal::OpendalStore;
 use opendal::services::Huggingface;
-use opendal::Operator;
 use thiserror::Error;
 use tokio::task;
 use url::Url;
 
+use crate::hub::hub_operator;
 use crate::parquet::{
     read_batch_stream, read_metadata, scan_size, scan_size_exceeded, write_metadata,
 };
@@ -136,7 +136,7 @@ impl Dataset {
         if let Some(endpoint) = hf_endpoint {
             builder = builder.endpoint(endpoint);
         }
-        let operator = Operator::new(builder)?;
+        let operator = hub_operator(builder)?;
         let data_store = Arc::new(OpendalStore::new(operator));
 
         // Initialize the metadata store from the given URI, usually a local directory
