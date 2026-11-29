@@ -10,7 +10,16 @@ from typing import Any, Optional
 import pyarrow as pa
 from datasets import Features
 from libcommon.dtos import Priority, RowItem
-from libcommon.exceptions import CustomError
+from libcommon.exceptions import (
+    ConfigNamesError,
+    CustomError,
+    DataFilesNotFoundError,
+    DatasetGenerationCastError,
+    DatasetGenerationError,
+    EmptyDatasetError,
+    FileFormatMismatchBetweenSplitsError,
+    PreviousStepStillProcessingError,
+)
 from libcommon.operations import update_dataset
 from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
 from libcommon.simple_cache import (
@@ -77,15 +86,21 @@ def get_json_ok_response(
 
 
 # The cache entries written before these errors got their own status still store 500: serve them with the status
-# the error has now, so that they need no recompute. It must match the status of the libcommon exception.
+# the error has now, so that they need no recompute.
 STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
-    "ConfigNamesError": HTTPStatus.NOT_IMPLEMENTED,
-    "DataFilesNotFoundError": HTTPStatus.NOT_IMPLEMENTED,
-    "DatasetGenerationCastError": HTTPStatus.NOT_IMPLEMENTED,
-    "DatasetGenerationError": HTTPStatus.NOT_IMPLEMENTED,
-    "EmptyDatasetError": HTTPStatus.NOT_IMPLEMENTED,
-    "FileFormatMismatchBetweenSplitsError": HTTPStatus.NOT_IMPLEMENTED,
-    "PreviousStepStillProcessingError": HTTPStatus.SERVICE_UNAVAILABLE,
+    error.code: error.status_code
+    for error in (
+        error_class("")
+        for error_class in (
+            ConfigNamesError,
+            DataFilesNotFoundError,
+            DatasetGenerationCastError,
+            DatasetGenerationError,
+            EmptyDatasetError,
+            FileFormatMismatchBetweenSplitsError,
+            PreviousStepStillProcessingError,
+        )
+    )
 }
 
 

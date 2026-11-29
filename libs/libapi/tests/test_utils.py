@@ -10,17 +10,10 @@ import pytest
 from huggingface_hub.hf_api import DatasetInfo
 from libcommon.dtos import Priority
 from libcommon.exceptions import (
-    ConfigNamesError,
-    DataFilesNotFoundError,
-    DatasetGenerationCastError,
-    DatasetGenerationError,
     DatasetInBlockListError,
-    EmptyDatasetError,
-    FileFormatMismatchBetweenSplitsError,
     NotSupportedDisabledRepositoryError,
     NotSupportedDisabledViewerError,
     NotSupportedPrivateRepositoryError,
-    PreviousStepStillProcessingError,
 )
 from libcommon.operations import EntityInfo
 from libcommon.queue.jobs import JobDocument, Queue
@@ -30,7 +23,6 @@ from pytest import raises
 from libapi import utils
 from libapi.exceptions import ResponseNotReadyError
 from libapi.utils import (
-    STATUS_BY_CACHED_ERROR_CODE,
     get_cache_entry_from_step,
     get_json_api_error_response,
     get_json_error_response,
@@ -358,16 +350,3 @@ def test_cached_500_error_is_served_with_the_status_of_its_error_code(
     assert response.status_code == expected_status
     assert response.headers.get("X-Error-Code") == error_code
     assert response.body == b'{"error":"The dataset is empty."}'
-
-
-def test_status_by_cached_error_code_matches_the_exceptions() -> None:
-    errors = [
-        ConfigNamesError("message"),
-        DataFilesNotFoundError("message"),
-        DatasetGenerationCastError("message"),
-        DatasetGenerationError("message"),
-        EmptyDatasetError("message"),
-        FileFormatMismatchBetweenSplitsError("message"),
-        PreviousStepStillProcessingError("message"),
-    ]
-    assert {error.code: error.status_code for error in errors} == STATUS_BY_CACHED_ERROR_CODE
