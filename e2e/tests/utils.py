@@ -162,24 +162,18 @@ def poll_until_ready_and_assert(
     dataset: Optional[str] = None,
     should_retry_x_error_codes: Optional[list[str]] = None,
 ) -> Any:
-    interval = INTERVAL
-    timeout = MAX_DURATION
-    retries = timeout // interval
-    should_retry = True
-    response = None
     should_retry_x_error_codes = (should_retry_x_error_codes or []) + [
         "ResponseNotReady",
         "PreviousStepStillProcessingError",
     ]
-    while retries > 0 and should_retry:
-        if response is not None:
-            # the first request goes right away: most responses are ready, waiting first added 5 s to every poll
-            time.sleep(interval)
-        retries -= 1
+    for attempt in range(MAX_DURATION // INTERVAL):
+        if attempt:
+            time.sleep(INTERVAL)
         response = get(relative_url=relative_url, headers=headers, url=url)
         print(response.headers.get("X-Error-Code"))
-        should_retry = response.headers.get("X-Error-Code") in should_retry_x_error_codes
-    if should_retry or response is None:
+        if response.headers.get("X-Error-Code") not in should_retry_x_error_codes:
+            break
+    else:
         raise RuntimeError("Poll timeout")
     assert response.status_code == expected_status_code, log(response, url, relative_url, dataset)
     assert response.headers.get("X-Error-Code") == expected_error_code, log(response, url, relative_url)

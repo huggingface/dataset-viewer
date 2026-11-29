@@ -78,9 +78,6 @@ jobs:
           PORT_REVERSE_PROXY: "8000"
           PROMETHEUS_MULTIPROC_DIR: "/tmp"
           WORKER_SLEEP_SECONDS: "1"
-          # the worker starts no job while the 5 min load average is above this share of the 4 CPUs, and a build that
-          # misses the cache leaves it there for the first minutes of the tests. Disabled in prod too (maxLoadPct: 0)
-          WORKER_MAX_LOAD_PCT: "0"
           MONGO_PORT: ${{ env.mongo-port }}
           MONGO_REPLICASET: ${{ env.replicaset }}
           COMMON_BLOCKED_DATASETS: "DVUser/blocked-*"
