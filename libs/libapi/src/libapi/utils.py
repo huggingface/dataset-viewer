@@ -76,6 +76,19 @@ def get_json_ok_response(
     return get_json_response(content=content, max_age=max_age, revision=revision, headers=headers)
 
 
+# The cache entries written before these errors got their own status still store 500: serve them with the status
+# the error has now, so that they need no recompute. It must match the status of the libcommon exception.
+STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
+    "ConfigNamesError": HTTPStatus.NOT_IMPLEMENTED,
+    "DataFilesNotFoundError": HTTPStatus.NOT_IMPLEMENTED,
+    "DatasetGenerationCastError": HTTPStatus.NOT_IMPLEMENTED,
+    "DatasetGenerationError": HTTPStatus.NOT_IMPLEMENTED,
+    "EmptyDatasetError": HTTPStatus.NOT_IMPLEMENTED,
+    "FileFormatMismatchBetweenSplitsError": HTTPStatus.NOT_IMPLEMENTED,
+    "PreviousStepStillProcessingError": HTTPStatus.SERVICE_UNAVAILABLE,
+}
+
+
 def get_json_error_response(
     content: Any,
     status_code: HTTPStatus = HTTPStatus.OK,
@@ -83,6 +96,8 @@ def get_json_error_response(
     error_code: Optional[str] = None,
     revision: Optional[str] = None,
 ) -> Response:
+    if error_code is not None:
+        status_code = STATUS_BY_CACHED_ERROR_CODE.get(error_code, status_code)
     return get_json_response(
         content=content, status_code=status_code, max_age=max_age, error_code=error_code, revision=revision
     )
