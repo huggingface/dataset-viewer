@@ -349,6 +349,9 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
     [
         ("EmptyDatasetError", HTTPStatus.NOT_IMPLEMENTED),
         ("DataFilesNotFoundError", HTTPStatus.NOT_IMPLEMENTED),
+        ("StreamingRowsError", HTTPStatus.NOT_IMPLEMENTED),
+        ("FeaturesError", HTTPStatus.NOT_IMPLEMENTED),
+        ("RowsPostProcessingError", HTTPStatus.NOT_IMPLEMENTED),
         ("PreviousStepStillProcessingError", HTTPStatus.SERVICE_UNAVAILABLE),
         ("UnexpectedError", HTTPStatus.INTERNAL_SERVER_ERROR),
         (None, HTTPStatus.INTERNAL_SERVER_ERROR),
