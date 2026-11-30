@@ -4,6 +4,7 @@
 import logging
 import os
 import re
+import shutil
 import time
 from contextlib import AbstractContextManager, nullcontext
 from stat import S_ISREG
@@ -60,16 +61,21 @@ def clean_index_cache(directory: StrPath, max_bytes: int) -> None:
 
 
 def _clean_index_cache(directory: StrPath, max_bytes: int) -> None:
+    # the files of the directory take at most the space used on its disk: no need to list them
+    if shutil.disk_usage(directory).used <= max_bytes:
+        return
     files: list[tuple[float, int, str]] = []
     for root, _, names in os.walk(directory):
         for name in names:
+            # removing a lock file would let a second build of the index start
+            if name.endswith(".lock"):
+                continue
             path = os.path.join(root, name)
             try:
                 stat = os.lstat(path)
             except FileNotFoundError:
                 continue
-            # removing a lock file would let a second build of the index start
-            if S_ISREG(stat.st_mode) and not name.endswith(".lock"):
+            if S_ISREG(stat.st_mode):
                 files.append((_last_used(stat), stat.st_blocks * 512, path))
     total_bytes = sum(size for _, size, _ in files)
     if total_bytes <= max_bytes:
