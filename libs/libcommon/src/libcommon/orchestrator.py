@@ -35,11 +35,12 @@ from libcommon.processing_graph import (
     ProcessingStepDoesNotExist,
     processing_graph,
 )
-from libcommon.prometheus import StepProfiler
+from libcommon.prometheus import TIME_TO_FIRST_PREVIEW, StepProfiler
 from libcommon.queue.jobs import Queue
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
+    claim_first_preview,
     delete_dataset_responses,
     fetch_names,
     get_cache_entries_df,
@@ -51,6 +52,7 @@ from libcommon.simple_cache import (
 )
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
+from libcommon.utils import get_duration
 
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
 # (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
@@ -1424,6 +1426,19 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
             first_job_created_at=job_info.get("first_job_created_at"),
         )
     logging.debug("the job output has been written to the cache.")
+    first_job_created_at = job_info["first_job_created_at"]
+    if (
+        processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
+        and output["http_status"] == HTTPStatus.OK
+        and first_job_created_at is not None
+        and claim_first_preview(
+            kind=DATASET_CONFIG_NAMES_KIND,
+            dataset=params["dataset"],
+            revision=params["revision"],
+            first_job_created_at=first_job_created_at,
+        )
+    ):
+        TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
 
 
 def finish_job(
