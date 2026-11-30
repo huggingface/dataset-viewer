@@ -510,8 +510,8 @@ workers:
     maxMemoryPct: 60
     killJobMemoryPct: 90
     maxSystemMemoryPct: 80
-    # Heavy jobs are long, so do not kill all of them at once on a deploy: roll a quarter of the pool at a time.
-    # Keep maxSurge at 0 so the pool never exceeds its replica count while rolling, as Recreate guaranteed.
+    # Heavy jobs are long: a deploy must not kill the whole pool at once. maxSurge 0 creates no pod above the replica
+    # count (only the stopping pods overlap with their replacements).
     strategy:
       type: RollingUpdate
       rollingUpdate:
@@ -550,9 +550,8 @@ workers:
     maxMemoryPct: 70
     killJobMemoryPct: 90
     maxSystemMemoryPct: 80
-    # Recreate stopped the whole pool (often 130 pods) at once, so the preview jobs waited until all the new pods were
-    # Ready. Roll a quarter of the pool at a time instead, and keep maxSurge at 0 so the pool never exceeds its replica
-    # count while rolling, as Recreate guaranteed.
+    # The preview jobs must not wait for the whole pool to restart on a deploy. maxSurge 0 creates no pod above the
+    # replica count (only the stopping pods overlap with their replacements).
     strategy:
       type: RollingUpdate
       rollingUpdate:
