@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 from datasets import Features, Value
-from libcommon.parquet_utils import EmptyParquetMetadataError, TooBigRows
+from libcommon.parquet_utils import EmptyParquetMetadataError, SchemaMismatchError, TooBigRows, UnreadableParquetError
 from libcommon.storage_client import StorageClient
 from starlette.requests import Request
 
@@ -114,3 +114,53 @@ async def test_a_scan_over_the_limit_is_a_client_error_cached_long(tmp_path: Any
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert response.headers["X-Error-Code"] == "TooBigContentError"
     assert response.headers["Cache-Control"] == "max-age=120"
+
+
+class FailingRowsIndex(FakeRowsIndex):
+    def __init__(self, error: Exception):
+        self.error = error
+
+    async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+        raise self.error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error,expected_status,expected_error_code,expected_cache_control",
+    [
+        (
+            UnreadableParquetError("Arrow: Parquet argument error: External: snappy: corrupt input"),
+            HTTPStatus.NOT_IMPLEMENTED,
+            "UnreadableParquetFileError",
+            "max-age=120",
+        ),
+        (
+            SchemaMismatchError("The schema of the parquet files does not match the expected schema"),
+            HTTPStatus.NOT_IMPLEMENTED,
+            "ParquetSchemaMismatchError",
+            "max-age=120",
+        ),
+        (
+            OSError("External: Generic Unexpected error: Unexpected (temporary) at read"),
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "UnexpectedApiError",
+            "max-age=10",
+        ),
+    ],
+)
+async def test_the_errors_of_the_parquet_files_are_not_supported(
+    tmp_path: Any,
+    error: Exception,
+    expected_status: HTTPStatus,
+    expected_error_code: str,
+    expected_cache_control: str,
+) -> None:
+    with (
+        patch.object(rows, "RowsIndex", lambda **_: FailingRowsIndex(error)),
+        patch.object(rows, "auth_check", no_auth_check),
+    ):
+        response = await endpoint(tmp_path, max_age_long=120, max_age_short=10)(request())
+
+    assert response.status_code == expected_status
+    assert response.headers["X-Error-Code"] == expected_error_code
+    assert response.headers["Cache-Control"] == expected_cache_control

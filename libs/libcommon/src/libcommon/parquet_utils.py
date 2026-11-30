@@ -48,6 +48,10 @@ class SchemaMismatchError(Exception):
     pass
 
 
+class UnreadableParquetError(Exception):
+    """A parquet file is corrupt, or uses a feature that the reader does not support."""
+
+
 class ParquetFileMetadataItem(TypedDict):
     dataset: str
     config: str
@@ -250,7 +254,10 @@ class RowsIndex:
 
     async def scan_size(self, offset: int, length: int) -> int:
         """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them."""
-        size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        try:
+            size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        except lv.UnreadableParquetError as e:
+            raise UnreadableParquetError(str(e)) from e
         return size
 
     # note that this cache size is global for the class, not per instance
@@ -290,6 +297,8 @@ class RowsIndex:
             batches, _files_to_index = await self.viewer_index.scan(
                 offset=offset, limit=length, scan_size_limit=self.max_scan_size
             )
+        except lv.UnreadableParquetError as e:
+            raise UnreadableParquetError(str(e)) from e
         except lv.DatasetError as e:
             if "Scan size limit exceeded" in str(e):
                 raise TooBigRows(

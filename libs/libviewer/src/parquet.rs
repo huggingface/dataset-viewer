@@ -24,10 +24,17 @@ use parquet::file::metadata::{
 
 type Result<T, E = ParquetError> = std::result::Result<T, E>;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Scan size limit exceeded: attempted to read {num_bytes} bytes, limit is {limit} bytes")]
+pub struct ScanSizeExceeded {
+    num_bytes: u64,
+    limit: u64,
+}
+
+/// An external error, so that it is not taken for an error of the parquet file (see
+/// `DatasetError::is_unreadable_parquet`)
 pub fn scan_size_exceeded(num_bytes: u64, limit: u64) -> ParquetError {
-    ParquetError::General(format!(
-        "Scan size limit exceeded: attempted to read {num_bytes} bytes, limit is {limit} bytes"
-    ))
+    ParquetError::External(Box::new(ScanSizeExceeded { num_bytes, limit }))
 }
 
 struct LimitedAsyncReader<T: AsyncFileReader> {

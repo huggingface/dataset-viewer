@@ -15,10 +15,16 @@ use crate::parquet::{
 const DEFAULT_SCAN_SIZE_LIMIT: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 create_exception!(libviewer, PyDatasetError, pyo3::exceptions::PyException);
+create_exception!(libviewer, PyUnreadableParquetError, PyDatasetError);
 
 impl From<DatasetError> for PyErr {
     fn from(err: DatasetError) -> Self {
-        PyDatasetError::new_err(hub::error_chain(&err))
+        let message = hub::error_chain(&err);
+        if err.is_unreadable_parquet() {
+            PyUnreadableParquetError::new_err(message)
+        } else {
+            PyDatasetError::new_err(message)
+        }
     }
 }
 
@@ -170,6 +176,10 @@ fn dv(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyDataset>()?;
     m.add("PyDatasetError", m.py().get_type::<PyDatasetError>())?;
+    m.add(
+        "PyUnreadableParquetError",
+        m.py().get_type::<PyUnreadableParquetError>(),
+    )?;
     m.add_function(wrap_pyfunction!(is_content_defined_chunked_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(is_optimized_parquet_from_hub, m)?)?;
     Ok(())
