@@ -16,7 +16,7 @@ from datasets import Dataset
 from libcommon.dtos import JobInfo, Priority, RowsContent
 from libcommon.orchestrator import CreateJobsTask, DatasetBackfillPlan, SmartDatasetUpdatePlan, finish_job
 from libcommon.processing_graph import Artifact, ProcessingGraph
-from libcommon.queue.jobs import Queue
+from libcommon.queue.jobs import EmptyQueueError, Queue
 from libcommon.simple_cache import upsert_response
 from libcommon.storage_client import StorageClient
 from libcommon.viewer_utils.rows import GetRowsContent
@@ -316,13 +316,7 @@ def assert_dataset_backfill_plan(
     if jobs_to_create is not None:
         assert_equality(
             sorted(
-                Artifact.get_id(
-                    dataset=job_info["params"]["dataset"],
-                    revision=job_info["params"]["revision"],
-                    config=job_info["params"]["config"],
-                    split=job_info["params"]["split"],
-                    processing_step_name=job_info["type"],
-                )
+                job_info_to_artifact_id(job_info)
                 for task in dataset_backfill_plan.tasks
                 if isinstance(task, CreateJobsTask)
                 for job_info in task.job_infos
@@ -450,7 +444,8 @@ def put_readme(
             yield
 
 
-def process_next_job() -> None:
+def process_next_job(processing_graph: Optional[ProcessingGraph] = None) -> JobInfo:
+    """Process the next job. With a processing graph, finish it like the workers do: it creates the jobs of its children."""
     job_info = Queue().start_job()
     put_cache(
         step=job_info["type"],
@@ -459,38 +454,21 @@ def process_next_job() -> None:
         config=job_info["params"]["config"],
         split=job_info["params"]["split"],
     )
-    Queue().finish_job(job_id=job_info["job_id"])
+    if processing_graph is None:
+        Queue().finish_job(job_id=job_info["job_id"])
+    else:
+        finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=processing_graph)
+    return job_info
 
 
 def finish_all_jobs(processing_graph: ProcessingGraph) -> list[str]:
-    """Process the jobs like the workers do: finishing a job creates the jobs of its children.
-
-    Returns:
-        `list[str]`: the ids of the computed artifacts, in order
-    """
+    """Process the jobs like the workers do, until the queue is empty, and return the ids of the computed artifacts."""
     computed_artifacts: list[str] = []
     for _ in range(100):
-        if Queue().get_pending_jobs_df(dataset=DATASET_NAME).empty:
+        try:
+            computed_artifacts.append(job_info_to_artifact_id(process_next_job(processing_graph=processing_graph)))
+        except EmptyQueueError:
             return computed_artifacts
-        job_info = Queue().start_job()
-        params = job_info["params"]
-        put_cache(
-            step=job_info["type"],
-            dataset=params["dataset"],
-            revision=params["revision"],
-            config=params["config"],
-            split=params["split"],
-        )
-        finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=processing_graph)
-        computed_artifacts.append(
-            Artifact.get_id(
-                dataset=params["dataset"],
-                revision=params["revision"],
-                config=params["config"],
-                split=params["split"],
-                processing_step_name=job_info["type"],
-            )
-        )
     raise ValueError("Too many jobs")
 
 
@@ -539,6 +517,16 @@ def artifact_id_to_job_info(artifact_id: str) -> JobInfo:
         priority=Priority.NORMAL,
         difficulty=DIFFICULTY,
         started_at=None,
+    )
+
+
+def job_info_to_artifact_id(job_info: JobInfo) -> str:
+    return Artifact.get_id(
+        dataset=job_info["params"]["dataset"],
+        revision=job_info["params"]["revision"],
+        config=job_info["params"]["config"],
+        split=job_info["params"]["split"],
+        processing_step_name=job_info["type"],
     )
 
 

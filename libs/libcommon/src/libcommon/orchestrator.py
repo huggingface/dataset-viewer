@@ -847,6 +847,17 @@ class DatasetBackfillPlan(Plan):
             raise ValueError(f"Duplicate artifact states for processing_step {processing_step}")
         return artifact_states
 
+    def _get_parent_artifact_states(self, artifact_state: ArtifactState) -> list[ArtifactState]:
+        return [
+            parent_artifact_state
+            for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name)
+            for parent_artifact_state in self._get_artifact_states_for_step(
+                processing_step=parent_step,
+                config=artifact_state.config,
+                split=artifact_state.split,
+            )
+        ]
+
     def _get_cache_status(self) -> CacheStatus:
         cache_status = CacheStatus()
 
@@ -863,12 +874,7 @@ class DatasetBackfillPlan(Plan):
                 # any of the parents is more recent?
                 if any(
                     artifact_state.cache_state.is_older_than(parent_artifact_state.cache_state)
-                    for parent_step in self.processing_graph.get_parents(processing_step.name)
-                    for parent_artifact_state in self._get_artifact_states_for_step(
-                        processing_step=parent_step,
-                        config=artifact_state.config,
-                        split=artifact_state.split,
-                    )
+                    for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
                 ):
                     cache_status.cache_is_outdated_by_parent[artifact_state.id] = artifact_state
                     continue
@@ -926,17 +932,12 @@ class DatasetBackfillPlan(Plan):
         artifact_ids_to_compute = {artifact_state.id for artifact_state in artifact_states}
 
         def has_parent_to_compute(artifact_state: ArtifactState) -> bool:
-            # The job of the parent creates the jobs of its children when it finishes (see AfterJobPlan). The waiting
-            # job of an up-to-date parent does not count: this plan deletes it.
+            # A parent still has a job after this plan if it is computed by this plan, or if its job is started (the
+            # plan only deletes waiting jobs). That job creates the jobs of its children when it finishes (see
+            # AfterJobPlan).
             return any(
-                parent_artifact_state.id in artifact_ids_to_compute
-                or (parent_artifact_state.job_state.valid_pending_jobs_df["status"] == Status.STARTED.value).any()
-                for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name)
-                for parent_artifact_state in self._get_artifact_states_for_step(
-                    processing_step=parent_step,
-                    config=artifact_state.config,
-                    split=artifact_state.split,
-                )
+                parent_artifact_state.id in artifact_ids_to_compute or parent_artifact_state.job_state.is_started
+                for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
             )
 
         @lru_cache

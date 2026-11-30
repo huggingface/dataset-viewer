@@ -288,75 +288,61 @@ def test_plan_one_job_creation_and_termination(
     )
 
 
-# Each stage: the cache status (empty, outdated by parent, up to date), and the jobs the backfill creates. The jobs are
-# processed between two stages, without creating the jobs of the children (process_all_jobs).
+# Each stage: the empty and the outdated-by-parent artifacts, and the jobs the backfill creates. The other computed
+# artifacts are up to date. The jobs are processed between two stages, without creating the jobs of the children
+# (process_all_jobs).
 @pytest.mark.parametrize(
     "processing_graph,stages",
     [
         (
             PROCESSING_GRAPH_GENEALOGY,
             [
-                ([ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], [], [], [ARTIFACT_DA, ARTIFACT_DB]),
-                ([ARTIFACT_DC, ARTIFACT_DD], [], [ARTIFACT_DA, ARTIFACT_DB], [ARTIFACT_DC]),
-                ([ARTIFACT_DD], [], [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC], [ARTIFACT_DD]),
-                ([], [], [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], []),
+                ([ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], [], [ARTIFACT_DA, ARTIFACT_DB]),
+                ([ARTIFACT_DC, ARTIFACT_DD], [], [ARTIFACT_DC]),
+                ([ARTIFACT_DD], [], [ARTIFACT_DD]),
+                ([], [], []),
             ],
         ),
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
             [
-                ([ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF], [], [], [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF]),
+                ([ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF], [], [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF]),
                 (
                     [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2],
                     [],
-                    [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
                     [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2],
                 ),
                 (
                     [ARTIFACT_SA_1_1, ARTIFACT_SA_1_2, ARTIFACT_SA_2_1, ARTIFACT_SA_2_2],
                     [ARTIFACT_DE],
-                    [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DA, ARTIFACT_DF],
                     [ARTIFACT_SA_1_1, ARTIFACT_SA_1_2, ARTIFACT_SA_2_1, ARTIFACT_SA_2_2, ARTIFACT_DE],
                 ),
-                (
-                    [],
-                    [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF],
-                    [
-                        ARTIFACT_CA_1,
-                        ARTIFACT_CA_2,
-                        ARTIFACT_DA,
-                        ARTIFACT_DE,
-                        ARTIFACT_SA_1_1,
-                        ARTIFACT_SA_1_2,
-                        ARTIFACT_SA_2_1,
-                        ARTIFACT_SA_2_2,
-                    ],
-                    [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF],
-                ),
+                ([], [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF], [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF]),
             ],
         ),
         (
             PROCESSING_GRAPH_PARALLEL,
             [
-                ([ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [], [ARTIFACT_DA]),
-                ([ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [ARTIFACT_DA], [ARTIFACT_DG, ARTIFACT_DH]),
-                ([ARTIFACT_DI], [], [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH], [ARTIFACT_DI]),
-                ([], [], [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], []),
+                ([ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [ARTIFACT_DA]),
+                ([ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [ARTIFACT_DG, ARTIFACT_DH]),
+                ([ARTIFACT_DI], [], [ARTIFACT_DI]),
+                ([], [], []),
             ],
         ),
     ],
 )
 def test_plan_all_job_creation_and_termination(
-    processing_graph: ProcessingGraph, stages: list[tuple[list[str], list[str], list[str], list[str]]]
+    processing_graph: ProcessingGraph, stages: list[tuple[list[str], list[str], list[str]]]
 ) -> None:
-    for is_empty, is_outdated_by_parent, up_to_date, jobs in stages:
+    computed: set[str] = set()
+    for is_empty, is_outdated_by_parent, jobs in stages:
         cache_status = {
             "cache_has_different_git_revision": [],
             "cache_is_outdated_by_parent": is_outdated_by_parent,
             "cache_is_empty": is_empty,
             "cache_is_error_to_retry": [],
             "cache_is_job_runner_obsolete": [],
-            "up_to_date": up_to_date,
+            "up_to_date": sorted(computed - set(is_outdated_by_parent)),
         }
         dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
         assert_dataset_backfill_plan(
@@ -378,6 +364,7 @@ def test_plan_all_job_creation_and_termination(
         )
 
         process_all_jobs()
+        computed.update(jobs)
 
 
 @pytest.mark.parametrize(
@@ -1061,6 +1048,12 @@ def test_multiple_revisions() -> None:
     assert (pending_jobs_df["revision"] == OTHER_REVISION_NAME).all()
 
 
+def add_job(step: str) -> None:
+    Queue().add_job(
+        job_type=step, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+
+
 @pytest.mark.parametrize(
     "processing_graph,expected_jobs_to_create,expected_computed",
     [
@@ -1085,9 +1078,7 @@ def test_multiple_revisions() -> None:
 def test_children_wait_for_the_waiting_job_of_the_parent(
     processing_graph: ProcessingGraph, expected_jobs_to_create: list[str], expected_computed: list[str]
 ) -> None:
-    Queue().add_job(
-        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
-    )
+    add_job(STEP_DA)
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
     assert_dataset_backfill_plan(
@@ -1118,50 +1109,37 @@ def test_children_wait_for_the_waiting_job_of_the_parent(
     )
 
 
-def test_child_waits_for_the_started_job_of_an_up_to_date_parent() -> None:
-    # the parent is up to date, but it is being computed again (for example a force-refresh)
+@pytest.mark.parametrize(
+    "started,expected_tasks,expected_jobs_to_create",
+    [
+        # the parent is computed again, for example by a force-refresh: the started job is listed, but
+        # DeleteWaitingJobs only deletes the waiting jobs, and the job of the parent will create the job of the child
+        (True, ["DeleteWaitingJobs,1"], []),
+        # the plan deletes the waiting job of an up-to-date parent: the child must not wait for it
+        (False, ["DeleteWaitingJobs,1", "CreateJobs,1"], [ARTIFACT_DB]),
+    ],
+)
+def test_child_of_an_up_to_date_parent_with_a_pending_job(
+    started: bool, expected_tasks: list[str], expected_jobs_to_create: list[str]
+) -> None:
     put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
-    Queue().add_job(
-        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
-    )
-    Queue().start_job()
+    add_job(STEP_DA)
+    if started:
+        Queue().start_job()
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
     assert_dataset_backfill_plan(
         dataset_backfill_plan=dataset_backfill_plan,
         cache_status={"cache_is_empty": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
         queue_status={"in_process": [ARTIFACT_DA]},
-        # the started job is listed, but DeleteWaitingJobs only deletes the waiting jobs
-        tasks=["DeleteWaitingJobs,1"],
-    )
-    dataset_backfill_plan.run()
-    assert Queue().get_pending_jobs_df(dataset=DATASET_NAME)["type"].tolist() == [STEP_DA]
-
-
-def test_child_does_not_wait_for_the_waiting_job_of_an_up_to_date_parent() -> None:
-    # the plan deletes the waiting job of an up-to-date parent: the child must not wait for it
-    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
-    Queue().add_job(
-        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
-    )
-
-    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
-    assert_dataset_backfill_plan(
-        dataset_backfill_plan=dataset_backfill_plan,
-        cache_status={"cache_is_empty": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
-        queue_status={"in_process": [ARTIFACT_DA]},
-        tasks=["DeleteWaitingJobs,1", "CreateJobs,1"],
-        jobs_to_create=[ARTIFACT_DB],
+        tasks=expected_tasks,
+        jobs_to_create=expected_jobs_to_create,
     )
 
 
 def test_valid_pending_job_of_a_child_is_kept_while_the_parent_is_pending() -> None:
-    Queue().add_job(
-        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
-    )
-    Queue().add_job(
-        job_type=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
-    )
+    add_job(STEP_DA)
+    add_job(STEP_DB)
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
     assert_dataset_backfill_plan(

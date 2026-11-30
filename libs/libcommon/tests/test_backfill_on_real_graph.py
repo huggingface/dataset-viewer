@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
-from collections.abc import Mapping
 from http import HTTPStatus
-from typing import Any
 
 import pytest
 
 from libcommon.constants import CONFIG_SPLIT_NAMES_KIND, DATASET_CONFIG_NAMES_KIND
 from libcommon.dtos import Priority
 from libcommon.processing_graph import processing_graph, specification
-from libcommon.queue.jobs import JobDocument, Queue
+from libcommon.queue.jobs import JobDocument
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
 from libcommon.state import UnexceptedConfigNamesError, UnexceptedSplitNamesError
@@ -22,6 +20,7 @@ from .utils import (
     REVISION_NAME,
     assert_dataset_backfill_plan,
     get_dataset_backfill_plan,
+    process_next_job,
 )
 
 
@@ -67,23 +66,6 @@ CONFIG_LEVEL_ARTIFACTS = [
 ]
 
 
-def finish_next_job(content: Mapping[str, Any]) -> str:
-    """Process the next job without creating the jobs of its children, and return its type."""
-    job_info = Queue().start_job()
-    upsert_response(
-        kind=job_info["type"],
-        dataset=job_info["params"]["dataset"],
-        config=job_info["params"]["config"],
-        split=job_info["params"]["split"],
-        content=content,
-        http_status=HTTPStatus.OK,
-        job_runner_version=specification[job_info["type"]]["job_runner_version"],
-        dataset_git_revision=REVISION_NAME,
-    )
-    Queue().finish_job(job_id=job_info["job_id"])
-    return job_info["type"]
-
-
 def test_plan_job_creation_and_termination() -> None:
     # The config names are not yet known, so no config-level and split-level artifact is listed. All the dataset-level
     # artifacts are empty, but only the first step is ready: the job of a step is created when its parents are ready.
@@ -119,7 +101,7 @@ def test_plan_job_creation_and_termination() -> None:
     )
 
     # the job of dataset-init finishes: its children are now ready
-    assert finish_next_job(content={}) == "dataset-init"
+    assert process_next_job()["type"] == "dataset-init"
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
     assert_dataset_backfill_plan(
         dataset_backfill_plan=dataset_backfill_plan,
@@ -139,7 +121,7 @@ def test_plan_job_creation_and_termination() -> None:
 
     # the job of dataset-config-names finishes: the config names are now known
     JobDocument.objects(type="dataset-config-names").update(priority=Priority.HIGH)
-    assert finish_next_job(content=CONFIG_NAMES_CONTENT) == "dataset-config-names"
+    assert process_next_job()["type"] == "dataset-config-names"
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
     assert_dataset_backfill_plan(
