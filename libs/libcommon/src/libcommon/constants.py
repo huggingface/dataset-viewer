@@ -20,6 +20,18 @@ QUEUE_COLLECTION_JOBS = "jobsBlue"
 QUEUE_STARTED_JOB_UNICITY_INDEX_NAME = "unicity_id_started"
 QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS = ["unicity_id"]
 QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER = {"status": "started"}
+QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS = [
+    "priority",
+    "status",
+    "worker_size",
+    "type",
+    "namespace",
+    "created_at",
+    "dataset",
+]
+QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME = "_".join(
+    f"{field}_1" for field in QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS
+)
 QUEUE_COLLECTION_PAST_JOBS = "pastJobs"
 QUEUE_COLLECTION_LOCKS = "locks"
 QUEUE_COLLECTION_DATASET_BLOCKAGES = "datasetBlockages"

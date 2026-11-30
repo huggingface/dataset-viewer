@@ -766,53 +766,55 @@ def test_fairness_cache_avoids_the_database_until_it_expires() -> None:
         assert queue.start_job(**medium)["params"]["dataset"] == "dataset2"
 
 
-MEDIUM = {"difficulty_min": 40, "difficulty_max": 70}
-
-
 def test_next_waiting_job_is_a_preview_job_first() -> None:
     queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
     queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
     queue.add_job(job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50)
-    assert queue.start_job(**MEDIUM)["type"] == "config-split-names"
+    assert queue.start_job(**medium)["type"] == "config-split-names"
 
 
 def test_next_waiting_job_is_a_non_preview_job_when_no_preview_job_waits() -> None:
     queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
     queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
     queue.add_job(job_type="split-first-rows", dataset="b/dataset", revision="rev", difficulty=10)
     # ^ another worker size
-    assert queue.start_job(**MEDIUM)["type"] == "config-parquet-and-info"
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
 
 
 def test_next_waiting_job_is_of_the_highest_priority_before_a_preview_job() -> None:
     queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
     queue.add_job(
         job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50, priority=Priority.NORMAL
     )
     queue.add_job(
         job_type="config-parquet-and-info", dataset="b/dataset", revision="rev", difficulty=50, priority=Priority.HIGH
     )
-    assert queue.start_job(**MEDIUM)["type"] == "config-parquet-and-info"
-    assert queue.start_job(**MEDIUM)["type"] == "config-split-names"
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
+    assert queue.start_job(**medium)["type"] == "config-split-names"
 
 
 def test_next_waiting_job_is_a_preview_job_first_without_breaking_the_namespace_fairness() -> None:
     # a namespace with many preview jobs does not take the workers from a namespace with only other jobs
     queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
     for i in range(5):
         queue.add_job(job_type="config-split-names", dataset=f"busy/dataset{i}", revision="rev", difficulty=50)
     queue.add_job(job_type="config-parquet-and-info", dataset="other/dataset", revision="rev", difficulty=50)
-    started_namespaces = {queue.start_job(**MEDIUM)["params"]["dataset"].split("/")[0] for _ in range(2)}
+    started_namespaces = {queue.start_job(**medium)["params"]["dataset"].split("/")[0] for _ in range(2)}
     assert started_namespaces == {"busy", "other"}
 
 
 def test_next_waiting_job_is_a_preview_job_first_among_the_namespaces_with_started_jobs() -> None:
     queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
     queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset0", revision="rev", difficulty=50)
-    assert queue.start_job(**MEDIUM)["params"]["dataset"] == "a/dataset0"
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset0"
     queue.add_job(job_type="config-parquet-metadata", dataset="a/dataset1", revision="rev", difficulty=50)
     queue.add_job(job_type="split-first-rows", dataset="a/dataset2", revision="rev", difficulty=50)
-    assert queue.start_job(**MEDIUM)["type"] == "split-first-rows"
+    assert queue.start_job(**medium)["type"] == "split-first-rows"
 
 
 def test_backfill_missing_worker_size() -> None:

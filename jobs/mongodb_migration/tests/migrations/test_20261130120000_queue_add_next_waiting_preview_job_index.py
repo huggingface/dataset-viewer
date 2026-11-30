@@ -2,13 +2,15 @@
 # Copyright 2026 The HuggingFace Authors.
 
 import pytest
-from libcommon.constants import QUEUE_COLLECTION_JOBS, QUEUE_MONGOENGINE_ALIAS
-from libcommon.queue.jobs import NEXT_WAITING_PREVIEW_JOB_BY_NAMESPACE_INDEX
+from libcommon.constants import (
+    QUEUE_COLLECTION_JOBS,
+    QUEUE_MONGOENGINE_ALIAS,
+    QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME,
+)
 from libcommon.resources import MongoResource
 from mongoengine.connection import get_db
 
 from mongodb_migration.migrations._20261130120000_queue_add_next_waiting_preview_job_index import (
-    INDEX_KEYS,
     MigrationQueueAddNextWaitingPreviewJobIndex,
 )
 
@@ -25,14 +27,22 @@ def test_queue_add_next_waiting_preview_job_index(mongo_host: str) -> None:
         )
         migration.up()
         migration.validate()
-        assert collection.index_information()[NEXT_WAITING_PREVIEW_JOB_BY_NAMESPACE_INDEX]["key"] == INDEX_KEYS
+        assert collection.index_information()[QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME]["key"] == [
+            ("priority", 1),
+            ("status", 1),
+            ("worker_size", 1),
+            ("type", 1),
+            ("namespace", 1),
+            ("created_at", 1),
+            ("dataset", 1),
+        ]
 
         # the index is created by hand before the deploy: the migration skips it
         migration.up()
         migration.validate()
 
         migration.down()
-        assert NEXT_WAITING_PREVIEW_JOB_BY_NAMESPACE_INDEX not in collection.index_information()
+        assert QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME not in collection.index_information()
         with pytest.raises(ValueError):
             migration.validate()
 
