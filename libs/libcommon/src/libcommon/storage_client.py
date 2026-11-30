@@ -73,10 +73,10 @@ class StorageClient:
         self._fs = type(self._fs)(*self._fs.storage_args, **self._fs.storage_options)
 
     def _validate(self) -> None:
+        # not ls: on S3, it lists the whole prefix (one entry per dataset)
         try:
-            self._fs.ls(self.storage_root)
-        except FileNotFoundError:
-            self._fs.mkdir(self.storage_root)
+            if not self._fs.exists(self.storage_root):
+                self._fs.mkdir(self.storage_root)
         except Exception as e:
             raise StorageClientInitializeError("error when trying to initialize client", e)
 
