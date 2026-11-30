@@ -110,15 +110,6 @@
         },
         "required": false
       },
-      "X-Error-Code-500-first-rows": {
-        "description": "A string that identifies the underlying error for 500 on /first-rows. It's marked as required: false because the header can be missing on text-plain response.",
-        "schema": {
-          "oneOf": [
-            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" }
-          ]
-        },
-        "required": false
-      },
       "X-Error-Code-500-is-valid": {
         "description": "A string that identifies the underlying error for 500 on /is-valid. It's marked as required: false because the header can be missing on text-plain response.",
         "schema": {
@@ -130,24 +121,6 @@
       },
       "X-Error-Code-500-common": {
         "description": "A string that identifies the underlying error for 500 on /parquet. It's marked as required: false because the header can be missing on text-plain response.",
-        "schema": {
-          "oneOf": [
-            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" }
-          ]
-        },
-        "required": false
-      },
-      "X-Error-Code-500-rows": {
-        "description": "A string that identifies the underlying error for 500 on /rows. It's marked as required: false because the header can be missing on text-plain response.",
-        "schema": {
-          "oneOf": [
-            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" }
-          ]
-        },
-        "required": false
-      },
-      "X-Error-Code-500-search": {
-        "description": "A string that identifies the underlying error for 500 on /search. It's marked as required: false because the header can be missing on text-plain response.",
         "schema": {
           "oneOf": [
             { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" }
@@ -2747,7 +2720,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-first-rows"
+                "$ref": "#/components/headers/X-Error-Code-500"
               }
             },
             "content": {
@@ -3215,7 +3188,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-rows"
+                "$ref": "#/components/headers/X-Error-Code-500"
               }
             },
             "content": {
@@ -3591,7 +3564,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-search"
+                "$ref": "#/components/headers/X-Error-Code-500"
               }
             },
             "content": {
@@ -4237,7 +4210,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-search"
+                "$ref": "#/components/headers/X-Error-Code-500"
               }
             },
             "content": {
