@@ -156,7 +156,7 @@ async def test_shared_index_cache(tmp_path: Path) -> None:
 
     def build_index_file(name: str) -> bool:
         built.append(name)
-        Path(tmp_path / "local" / name / "index.duckdb").write_bytes(f"index of {name}".encode())
+        (tmp_path / "local" / name / "index.duckdb").write_bytes(f"index of {name}".encode())
         return True
 
     # another pod already built "a": it is copied from the shared cache, not built
@@ -178,7 +178,7 @@ async def test_stalled_copies_from_the_shared_cache_give_their_slot_back(tmp_pat
     release = threading.Event()
 
     def build_index_file(name: str) -> bool:
-        Path(tmp_path / "local" / name / "index.duckdb").write_bytes(f"index of {name}".encode())
+        (tmp_path / "local" / name / "index.duckdb").write_bytes(f"index of {name}".encode())
         return False  # not shared: no upload to the stalled shared cache
 
     def copy_file_atomically(source: str, destination: str, on_progress: Any) -> None:
