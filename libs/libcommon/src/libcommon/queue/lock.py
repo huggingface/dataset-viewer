@@ -213,3 +213,18 @@ def release_lock(key: str) -> None:
         owner=None,
         updated_at=get_datetime(),
     )
+
+
+def release_locks(owner: str) -> None:
+    """
+    Release the locks held by an owner, for example the job of a process that was killed
+
+    Args:
+        owner (`str`): the owner of the locks
+    """
+    Lock.objects(owner=owner).update(
+        write_concern={"w": "majority", "fsync": True},
+        read_concern={"level": "majority"},
+        owner=None,
+        updated_at=get_datetime(),
+    )

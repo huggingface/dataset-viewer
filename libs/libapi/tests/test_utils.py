@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import time
 from http import HTTPStatus
 from unittest.mock import patch
 
 from huggingface_hub.hf_api import DatasetInfo
+from libcommon.dtos import Priority
 from libcommon.exceptions import (
     DatasetInBlockListError,
     NotSupportedDisabledRepositoryError,
@@ -12,9 +14,11 @@ from libcommon.exceptions import (
     NotSupportedPrivateRepositoryError,
 )
 from libcommon.operations import EntityInfo
+from libcommon.queue.jobs import JobDocument, Queue
 from libcommon.simple_cache import upsert_response
 from pytest import raises
 
+from libapi import utils
 from libapi.exceptions import ResponseNotReadyError
 from libapi.utils import get_cache_entry_from_step, get_json_api_error_response
 
@@ -274,3 +278,47 @@ def test_not_ready_response_is_a_503_with_retry_after() -> None:
     assert response.headers["Retry-After"] == "10"
     assert response.headers["X-Error-Code"] == "ResponseNotReady"
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: str) -> None:
+    revision = "revision"
+    datasets = [f"dataset{i}" for i in range(3)]
+    queue = Queue()
+    for dataset in datasets:
+        upsert_response(
+            kind="dataset-init", dataset=dataset, dataset_git_revision=revision, content={}, http_status=HTTPStatus.OK
+        )
+        for job_type in ["dataset-config-names", "config-parquet-and-info"]:
+            queue.add_job(
+                job_type=job_type, dataset=dataset, revision=revision, difficulty=50, priority=Priority.NORMAL
+            )
+
+    def priorities(dataset: str) -> dict[str, Priority]:
+        return {job.type: job.priority for job in JobDocument.objects(dataset=dataset)}
+
+    def request(dataset: str) -> None:
+        with raises(ResponseNotReadyError):
+            get_cache_entry_from_step(
+                processing_step_name="split-first-rows",
+                dataset=dataset,
+                config="config",
+                split="split",
+                hf_endpoint=hf_endpoint,
+                blocked_datasets=[],
+            )
+
+    with (
+        patch.object(utils, "_promoted_datasets", set()),
+        patch.object(utils, "_promotion_window_start", time.monotonic()),
+        patch.object(utils, "MAX_PREVIEW_PROMOTIONS_PER_MINUTE", 2),
+    ):
+        for dataset in datasets:
+            request(dataset)
+        # only the preview job is promoted
+        assert priorities("dataset0") == {
+            "dataset-config-names": Priority.HIGH,
+            "config-parquet-and-info": Priority.NORMAL,
+        }
+        assert priorities("dataset1")["dataset-config-names"] == Priority.HIGH
+        # the third dataset is over the per-minute limit
+        assert priorities("dataset2")["dataset-config-names"] == Priority.NORMAL

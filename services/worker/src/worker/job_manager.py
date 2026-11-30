@@ -282,9 +282,12 @@ class JobManager:
             reason="exceeded maximum memory",
         )
 
-    def set_exceeded_maximum_duration(self, message: str, cause: Optional[BaseException] = None) -> None:
+    def set_exceeded_maximum_duration(self) -> None:
         self.save_error(
-            JobManagerExceededMaximumDurationError(message=message, cause=cause), reason="exceeded maximum duration"
+            JobManagerExceededMaximumDurationError(
+                message="Job manager was killed while running this job (job exceeded maximum duration)."
+            ),
+            reason="exceeded maximum duration",
         )
 
     def save_error(self, error: CustomError, reason: str) -> None:

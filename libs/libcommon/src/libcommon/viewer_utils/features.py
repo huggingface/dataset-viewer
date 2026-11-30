@@ -151,6 +151,9 @@ def image(
             "Image cell must be a PIL image or an encoded dict of an image, "
             f"but got {str(value)[:300]}{'...' if len(str(value)) > 300 else ''}"
         )
+    # Pillow >= 13 cannot write mode I (int32) as PNG
+    if value.mode == "I":
+        value = value.convert("I;16")
     # attempt to generate one of the supported formats; if unsuccessful, throw an error
     for ext, format in [(".jpg", "JPEG"), (".png", "PNG")]:
         try:
