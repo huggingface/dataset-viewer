@@ -50,6 +50,7 @@ from .utils import (
     ARTIFACT_SA_1_1,
     ARTIFACT_SA_1_2,
     CONFIG_NAME_1,
+    CONFIG_NAME_2,
     CONFIG_NAMES_CONTENT,
     DATASET_NAME,
     DIFFICULTY,
@@ -61,6 +62,8 @@ from .utils import (
     PROCESSING_GRAPH_PARALLEL,
     PROCESSING_GRAPH_TWO_STEPS,
     REVISION_NAME,
+    SPLIT_NAME_1,
+    SPLIT_NAME_2,
     SPLIT_NAMES_CONTENT,
     STEP_CB,
     STEP_DA,
@@ -323,24 +326,6 @@ def test_finish_job_preview_steps_keep_the_queue_place() -> None:
     assert parquet_jobs and all(job.created_at > queued_at for job in parquet_jobs)
 
 
-def test_finish_job_high_preview_job_only_rushes_the_preview_path() -> None:
-    # on the real graph, config names triggers split names (a preview step) and the Parquet conversion
-    Queue().add_job(
-        dataset=DATASET_NAME,
-        revision=REVISION_NAME,
-        config=None,
-        split=None,
-        job_type="dataset-config-names",
-        priority=Priority.HIGH,
-        difficulty=DIFFICULTY,
-    )
-    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
-
-    priorities = {job.type: job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
-    assert priorities["config-split-names"] == Priority.HIGH
-    assert priorities["config-parquet-and-info"] == Priority.NORMAL
-
-
 def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:
     output = JobOutput(content=content, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0)
     save_job_result(
@@ -350,6 +335,100 @@ def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:
         failed_runs=0,
     )
     finish_job(job_info=job_info, shortcut_jobs_by_key={})
+
+
+MANY_CONFIG_NAMES_CONTENT = {"config_names": [{"config": f"config{i}"} for i in range(1, 6)]}
+
+
+def get_waiting_priorities(job_type: str) -> list[tuple[Optional[str], Optional[str], Priority]]:
+    jobs = JobDocument.objects(dataset=DATASET_NAME, type=job_type, status=Status.WAITING).order_by("config", "split")
+    return [(job.config, job.split, job.priority) for job in jobs]
+
+
+@pytest.mark.parametrize("priority", [Priority.NORMAL, Priority.HIGH])
+def test_finish_job_only_the_first_config_rushes_the_preview(priority: Priority) -> None:
+    # on the real graph: the Hub needs one config (the default one, listed first) and one split to show a preview
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=priority,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), MANY_CONFIG_NAMES_CONTENT)
+
+    assert get_waiting_priorities("config-split-names") == [(CONFIG_NAME_1, None, priority)] + [
+        (f"config{i}", None, Priority.LOW) for i in range(2, 6)
+    ]
+    # the steps outside the preview path keep the NORMAL priority (a HIGH preview job only rushes the preview path)
+    assert {job_priority for _, _, job_priority in get_waiting_priorities("config-parquet-and-info")} == {
+        Priority.NORMAL
+    }
+
+    split_names_job_info = Queue().start_job()
+    assert (split_names_job_info["type"], split_names_job_info["params"]["config"]) == (
+        "config-split-names",
+        CONFIG_NAME_1,
+    )
+    finish_with_content(split_names_job_info, SPLIT_NAMES_CONTENT)
+
+    assert get_waiting_priorities("split-first-rows") == [
+        (CONFIG_NAME_1, SPLIT_NAME_1, priority),
+        (CONFIG_NAME_1, SPLIT_NAME_2, Priority.LOW),
+    ]
+    assert get_waiting_priorities("dataset-split-names") == [(None, None, priority)]
+
+
+def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() -> None:
+    # dataset-split-names reads the split names of all the configs: a LOW config does not replace the waiting job of
+    # the first config, which the Hub needs to show the preview
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+    finish_with_content(Queue().start_job(), SPLIT_NAMES_CONTENT)
+    [fast_job] = JobDocument.objects(dataset=DATASET_NAME, type="dataset-split-names", status=Status.WAITING)
+    assert fast_job.priority == Priority.NORMAL
+
+    low_split_names_job_info = Queue().start_job_of_revision(
+        job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW
+    )
+    assert low_split_names_job_info["params"]["config"] == CONFIG_NAME_2
+    finish_with_content(
+        low_split_names_job_info,
+        {"splits": [{"dataset": DATASET_NAME, "config": CONFIG_NAME_2, "split": SPLIT_NAME_1}]},
+    )
+
+    assert [job.pk for job in JobDocument.objects(dataset=DATASET_NAME, type="dataset-split-names")] == [fast_job.pk]
+    assert get_waiting_priorities("split-first-rows") == [
+        (CONFIG_NAME_1, SPLIT_NAME_1, Priority.NORMAL),
+        (CONFIG_NAME_1, SPLIT_NAME_2, Priority.LOW),
+        (CONFIG_NAME_2, SPLIT_NAME_1, Priority.LOW),
+    ]
+
+
+def test_finish_job_low_preview_job_stays_low() -> None:
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.LOW,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), MANY_CONFIG_NAMES_CONTENT)
+
+    priorities = {job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
+    assert priorities == {Priority.LOW}
 
 
 def test_finish_job_dataset_split_names_keeps_the_queue_place() -> None:
@@ -449,9 +528,10 @@ def test_finish_job_priority_update(
     done_job = JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED)
     assert done_job.count() == 0
 
-    waiting_jobs = JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)
+    waiting_jobs = JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING).order_by("config")
     assert waiting_jobs.count() == len(artifacts_to_create)
-    assert all(job.priority == Priority.HIGH for job in waiting_jobs)
+    # config names -> split names is on the preview path: only the first config gets the priority, the others LOW
+    assert [job.priority for job in waiting_jobs] == [Priority.HIGH, Priority.LOW]
 
 
 def populate_queue() -> None:
