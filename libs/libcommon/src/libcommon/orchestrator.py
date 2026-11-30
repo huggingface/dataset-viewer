@@ -64,6 +64,7 @@ PREVIEW_PATH = {
     (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
     (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
 }
+PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
 
 # TODO: clean dangling cache entries
 
@@ -673,7 +674,12 @@ class AfterJobPlan(Plan):
                     "split": split,
                     "revision": self.revision,
                 },
-                "priority": self.priority,
+                # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+                "priority": Priority.NORMAL
+                if self.priority == Priority.HIGH
+                and self.job_info["type"] in PREVIEW_JOB_TYPES
+                and (parent_kind, job_type) not in PREVIEW_PATH
+                else self.priority,
                 "difficulty": difficulty,
                 "started_at": None,
                 "first_job_created_at": self.job_info.get("first_job_created_at"),
@@ -1524,6 +1530,18 @@ def has_pending_ancestor_jobs(
     # while we look for config2,split1). Looking in this detail would be too complex, this approximation
     # is good enough.
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
+
+
+def promote_preview_jobs(dataset: str) -> None:
+    """
+    Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
+        that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
+        path are created HIGH, so the rest of the preview path follows (see AfterJobPlan).
+
+    Args:
+        dataset (`str`): The name of the dataset.
+    """
+    Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
 def get_revision(dataset: str) -> Optional[str]:

@@ -323,6 +323,24 @@ def test_finish_job_preview_steps_keep_the_queue_place() -> None:
     assert parquet_jobs and all(job.created_at > queued_at for job in parquet_jobs)
 
 
+def test_finish_job_high_preview_job_only_rushes_the_preview_path() -> None:
+    # on the real graph, config names triggers split names (a preview step) and the Parquet conversion
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.HIGH,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+
+    priorities = {job.type: job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
+    assert priorities["config-split-names"] == Priority.HIGH
+    assert priorities["config-parquet-and-info"] == Priority.NORMAL
+
+
 def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:
     output = JobOutput(content=content, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0)
     save_job_result(

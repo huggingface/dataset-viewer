@@ -2,6 +2,7 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+import time
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any, Optional
@@ -11,7 +12,7 @@ from datasets import Features
 from libcommon.dtos import Priority, RowItem
 from libcommon.exceptions import CustomError
 from libcommon.operations import update_dataset
-from libcommon.orchestrator import has_pending_ancestor_jobs
+from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
     CacheEntry,
@@ -115,6 +116,30 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
     return all(is_non_empty_string(s) for s in parameters)
 
 
+# HIGH jobs are started before all the others: in each one-minute window, each API process promotes at most this
+# number of datasets, and each dataset once, so that a client that retries or asks for many datasets cannot push all
+# their jobs to the front of the queue.
+MAX_PREVIEW_PROMOTIONS_PER_MINUTE = 20
+_promotion_window_start = 0.0
+_promoted_datasets: set[str] = set()
+
+
+def promote_preview_jobs_on_demand(dataset: str) -> None:
+    """Promote the preview jobs of a dataset to the HIGH priority, within the rate limit of the process."""
+    global _promotion_window_start
+    now = time.monotonic()
+    if now - _promotion_window_start >= 60:
+        _promotion_window_start = now
+        _promoted_datasets.clear()
+    if dataset in _promoted_datasets or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE:
+        return
+    _promoted_datasets.add(dataset)
+    try:
+        promote_preview_jobs(dataset=dataset)
+    except Exception:
+        logging.exception(f"Failed to promote the preview jobs of {dataset}")
+
+
 def try_backfill_dataset_then_raise(
     processing_step_name: str,
     dataset: str,
@@ -129,6 +154,7 @@ def try_backfill_dataset_then_raise(
     """
     if has_pending_ancestor_jobs(dataset=dataset, processing_step_name=processing_step_name):
         logging.debug("Cache entry not found but some jobs are still in progress, so it could exist in the future")
+        promote_preview_jobs_on_demand(dataset=dataset)
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
