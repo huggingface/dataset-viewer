@@ -3,8 +3,10 @@
 
 import time
 from http import HTTPStatus
+from typing import Optional
 from unittest.mock import patch
 
+import pytest
 from huggingface_hub.hf_api import DatasetInfo
 from libcommon.dtos import Priority
 from libcommon.exceptions import (
@@ -20,7 +22,11 @@ from pytest import raises
 
 from libapi import utils
 from libapi.exceptions import ResponseNotReadyError
-from libapi.utils import get_cache_entry_from_step, get_json_api_error_response
+from libapi.utils import (
+    get_cache_entry_from_step,
+    get_json_api_error_response,
+    get_json_error_response,
+)
 
 
 def test_get_cache_entry_from_step(hf_endpoint: str) -> None:
@@ -322,3 +328,25 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
         assert priorities("dataset1")["dataset-config-names"] == Priority.HIGH
         # the third dataset is over the per-minute limit
         assert priorities("dataset2")["dataset-config-names"] == Priority.NORMAL
+
+
+@pytest.mark.parametrize(
+    "error_code,expected_status",
+    [
+        ("EmptyDatasetError", HTTPStatus.NOT_IMPLEMENTED),
+        ("DataFilesNotFoundError", HTTPStatus.NOT_IMPLEMENTED),
+        ("PreviousStepStillProcessingError", HTTPStatus.SERVICE_UNAVAILABLE),
+        ("UnexpectedError", HTTPStatus.INTERNAL_SERVER_ERROR),
+        (None, HTTPStatus.INTERNAL_SERVER_ERROR),
+    ],
+)
+def test_cached_500_error_is_served_with_the_status_of_its_error_code(
+    error_code: Optional[str], expected_status: HTTPStatus
+) -> None:
+    content = {"error": "The dataset is empty."}
+    response = get_json_error_response(
+        content=content, status_code=HTTPStatus.INTERNAL_SERVER_ERROR, error_code=error_code, max_age=10
+    )
+    assert response.status_code == expected_status
+    assert response.headers.get("X-Error-Code") == error_code
+    assert response.body == b'{"error":"The dataset is empty."}'

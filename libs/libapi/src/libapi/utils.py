@@ -10,7 +10,16 @@ from typing import Any, Optional
 import pyarrow as pa
 from datasets import Features
 from libcommon.dtos import Priority, RowItem
-from libcommon.exceptions import CustomError
+from libcommon.exceptions import (
+    ConfigNamesError,
+    CustomError,
+    DataFilesNotFoundError,
+    DatasetGenerationCastError,
+    DatasetGenerationError,
+    EmptyDatasetError,
+    FileFormatMismatchBetweenSplitsError,
+    PreviousStepStillProcessingError,
+)
 from libcommon.operations import update_dataset
 from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
 from libcommon.simple_cache import (
@@ -76,6 +85,25 @@ def get_json_ok_response(
     return get_json_response(content=content, max_age=max_age, revision=revision, headers=headers)
 
 
+# The cache entries written before these errors got their own status still store 500: serve them with the status
+# the error has now, so that they need no recompute.
+STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
+    error.code: error.status_code
+    for error in (
+        error_class("")
+        for error_class in (
+            ConfigNamesError,
+            DataFilesNotFoundError,
+            DatasetGenerationCastError,
+            DatasetGenerationError,
+            EmptyDatasetError,
+            FileFormatMismatchBetweenSplitsError,
+            PreviousStepStillProcessingError,
+        )
+    )
+}
+
+
 def get_json_error_response(
     content: Any,
     status_code: HTTPStatus = HTTPStatus.OK,
@@ -83,6 +111,8 @@ def get_json_error_response(
     error_code: Optional[str] = None,
     revision: Optional[str] = None,
 ) -> Response:
+    if error_code is not None:
+        status_code = STATUS_BY_CACHED_ERROR_CODE.get(error_code, status_code)
     return get_json_response(
         content=content, status_code=status_code, max_age=max_age, error_code=error_code, revision=revision
     )
