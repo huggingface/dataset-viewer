@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from duckdb import OutOfMemoryException
+from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_utils import ParquetFileMetadataItem
 from pytest import TempPathFactory
 
@@ -363,3 +364,46 @@ def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
     assert complete
     with duckdb_lib.connect(str(index_file), read_only=True) as con:
         assert con.sql('SELECT "a.length" FROM data ORDER BY __hf_index_id').fetchall() == [(1,), (2,)]
+
+
+def test_index_build_refuses_a_downloaded_brotli_file(tmp_path: Path) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    pq.write_table(pa.table({"text": ["a"]}), parquet_metadata_directory / "ds/default/train/0000.parquet")
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(pa.table({"text": ["a"]}), downloaded_file, compression="brotli")
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 1,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        patch.object(duckdb, "duckdb_connect") as duckdb_connect,
+        pytest.raises(ParquetBrotliCompressionNotSupportedError),
+    ):
+        duckdb.build_index_file(
+            tmp_path / "cache",
+            tmp_path / "index",
+            "ds",
+            "revision",
+            "default",
+            "train",
+            "default/train/index.duckdb",
+            None,
+            10**9,
+            None,
+            parquet_metadata_directory,
+            split_parquet_files,
+            {"text": {"dtype": "string", "_type": "Value"}},
+        )
+    duckdb_connect.assert_not_called()

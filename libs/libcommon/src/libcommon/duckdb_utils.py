@@ -279,9 +279,9 @@ def create_index(
         build_config = {**DUCKDB_BUILD_CONFIG, "temp_directory": f"{tmp_dir}/spill"}
         with duckdb_connect(database=database, extensions_directory=extensions_directory, config=build_config) as con:
             # check input_table and get number of rows
-            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchone()
-            if _count and isinstance(_count[0], int):
-                count = _count[0]
+            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchall()
+            if _count and isinstance(_count[0][0], int):
+                count = _count[0][0]
             else:
                 raise RuntimeError(f"failed to count rows from {input_table}")
 
