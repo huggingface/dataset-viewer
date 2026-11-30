@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import httpx2 as httpx
 import requests
+from huggingface_hub.errors import BadRequestError
 from huggingface_hub.hf_api import HfApi
 from huggingface_hub.utils import hf_raise_for_status
 from requests import Response
@@ -162,24 +163,18 @@ def poll_until_ready_and_assert(
     dataset: Optional[str] = None,
     should_retry_x_error_codes: Optional[list[str]] = None,
 ) -> Any:
-    interval = INTERVAL
-    timeout = MAX_DURATION
-    retries = timeout // interval
-    should_retry = True
-    response = None
     should_retry_x_error_codes = (should_retry_x_error_codes or []) + [
         "ResponseNotReady",
         "PreviousStepStillProcessingError",
     ]
-    while retries > 0 and should_retry:
-        if response is not None:
-            # the first request goes right away: most responses are ready, waiting first added 5 s to every poll
-            time.sleep(interval)
-        retries -= 1
+    for attempt in range(MAX_DURATION // INTERVAL):
+        if attempt:
+            time.sleep(INTERVAL)
         response = get(relative_url=relative_url, headers=headers, url=url)
         print(response.headers.get("X-Error-Code"))
-        should_retry = response.headers.get("X-Error-Code") in should_retry_x_error_codes
-    if retries == 0 or response is None:
+        if response.headers.get("X-Error-Code") not in should_retry_x_error_codes:
+            break
+    else:
         raise RuntimeError("Poll timeout")
     assert response.status_code == expected_status_code, log(response, url, relative_url, dataset)
     assert response.headers.get("X-Error-Code") == expected_error_code, log(response, url, relative_url)
@@ -193,6 +188,22 @@ def has_metric(name: str, labels: Mapping[str, str], metric_names: set[str]) -> 
     label_str = ",".join([f'{k}="{v}"' for k, v in sorted(labels.items())])
     s = name + "{" + label_str + "}"
     return any(re.match(s, metric_name) is not None for metric_name in metric_names)
+
+
+# Just after a Xet upload, hub-ci can reject the commit because its Xet index doesn't list the file yet.
+XET_INDEX_LAG_ERROR = "LFS pointer pointed to a file that does not exist"
+UPLOAD_ATTEMPTS = 4
+
+
+def upload_file(hf_api: HfApi, **kwargs: Any) -> None:
+    for attempt in range(UPLOAD_ATTEMPTS):
+        try:
+            hf_api.upload_file(**kwargs)
+            return
+        except BadRequestError as err:
+            if XET_INDEX_LAG_ERROR not in str(err) or attempt == UPLOAD_ATTEMPTS - 1:
+                raise
+            time.sleep(2**attempt)
 
 
 @contextmanager
@@ -211,7 +222,8 @@ def tmp_dataset(
         repo_type="dataset",
     )
     for path_in_repo, path in files.items():
-        hf_api.upload_file(
+        upload_file(
+            hf_api,
             path_or_fileobj=path,
             path_in_repo=path_in_repo,
             repo_id=dataset,

@@ -168,6 +168,9 @@
           "oneOf": [
             {
               "$ref": "#/components/schemas/X-Error-Code-ResponseNotReadyError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-PreviousStepStillProcessingError"
             }
           ]
         },
@@ -188,6 +191,24 @@
             },
             {
               "$ref": "#/components/schemas/X-Error-Code-DatasetWithTooManyConfigsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-ConfigNamesError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DataFilesNotFoundError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationCastError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-EmptyDatasetError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-FileFormatMismatchBetweenSplitsError"
             }
           ]
         },
@@ -1496,6 +1517,41 @@
           }
         }
       },
+      "X-Error-Code-ConfigNamesError": {
+        "type": "string",
+        "const": "ConfigNamesError",
+        "description": "The subset names could not be read from the dataset files."
+      },
+      "X-Error-Code-DataFilesNotFoundError": {
+        "type": "string",
+        "const": "DataFilesNotFoundError",
+        "description": "No (supported) data files were found in the dataset."
+      },
+      "X-Error-Code-DatasetGenerationCastError": {
+        "type": "string",
+        "const": "DatasetGenerationCastError",
+        "description": "The dataset generation failed because the data files do not match the expected features."
+      },
+      "X-Error-Code-DatasetGenerationError": {
+        "type": "string",
+        "const": "DatasetGenerationError",
+        "description": "The dataset generation failed because of the content of the data files."
+      },
+      "X-Error-Code-EmptyDatasetError": {
+        "type": "string",
+        "const": "EmptyDatasetError",
+        "description": "The dataset has no data."
+      },
+      "X-Error-Code-FileFormatMismatchBetweenSplitsError": {
+        "type": "string",
+        "const": "FileFormatMismatchBetweenSplitsError",
+        "description": "The data files of the splits do not have the same format."
+      },
+      "X-Error-Code-PreviousStepStillProcessingError": {
+        "type": "string",
+        "const": "PreviousStepStillProcessingError",
+        "description": "The previous steps are still being processed."
+      },
       "X-Error-Code-DatasetInBlockListError": {
         "type": "string",
         "const": "DatasetInBlockListError",
@@ -2080,25 +2136,6 @@
                   "$ref": "#/components/schemas/CustomError"
                 },
                 "examples": {
-                  "error in the dataset itself": {
-                    "summary": "The dataset is empty, or a file is missing, or some other error that prevents the response to be created.",
-                    "description": "Try with https://datasets-server.huggingface.co/splits?dataset=severo/empty",
-                    "value": {
-                      "error": "The dataset is empty.",
-                      "cause_exception": "EmptyDatasetError",
-                      "cause_message": "The directory at hf://datasets/severo/empty@5db043c2aee5fe0f2118c134de45f7b2e3230fbc doesn't contain any data files",
-                      "cause_traceback": [
-                        "Traceback (most recent call last):\n",
-                        "  File \"/src/services/worker/src/worker/job_runners/dataset/config_names.py\", line 56, in compute_config_names_response\n    for config in sorted(get_dataset_config_names(path=dataset, use_auth_token=use_auth_token))\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/inspect.py\", line 351, in get_dataset_config_names\n    dataset_module = dataset_module_factory(\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1486, in dataset_module_factory\n    raise e1 from None\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1469, in dataset_module_factory\n    return HubDatasetModuleFactoryWithoutScript(\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1032, in get_module\n    else get_data_patterns(base_path, download_config=self.download_config)\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/data_files.py\", line 459, in get_data_patterns\n    raise EmptyDatasetError(f\"The directory at {base_path} doesn't contain any data files\") from None\n",
-                        "datasets.data_files.EmptyDatasetError: The directory at hf://datasets/severo/empty@5db043c2aee5fe0f2118c134de45f7b2e3230fbc doesn't contain any data files\n"
-                      ]
-                    }
-                  },
                   "unexpected error": {
                     "$ref": "#/components/examples/UnexpectedJsonError"
                   }
@@ -2138,7 +2175,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -2156,6 +2193,25 @@
                   "$ref": "#/components/schemas/CustomError"
                 },
                 "examples": {
+                  "error in the dataset itself": {
+                    "summary": "The dataset is empty, or a file is missing, or some other error that prevents the response to be created.",
+                    "description": "Try with https://datasets-server.huggingface.co/splits?dataset=severo/empty",
+                    "value": {
+                      "error": "The dataset is empty.",
+                      "cause_exception": "EmptyDatasetError",
+                      "cause_message": "The directory at hf://datasets/severo/empty@5db043c2aee5fe0f2118c134de45f7b2e3230fbc doesn't contain any data files",
+                      "cause_traceback": [
+                        "Traceback (most recent call last):\n",
+                        "  File \"/src/services/worker/src/worker/job_runners/dataset/config_names.py\", line 56, in compute_config_names_response\n    for config in sorted(get_dataset_config_names(path=dataset, use_auth_token=use_auth_token))\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/inspect.py\", line 351, in get_dataset_config_names\n    dataset_module = dataset_module_factory(\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1486, in dataset_module_factory\n    raise e1 from None\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1469, in dataset_module_factory\n    return HubDatasetModuleFactoryWithoutScript(\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/load.py\", line 1032, in get_module\n    else get_data_patterns(base_path, download_config=self.download_config)\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/data_files.py\", line 459, in get_data_patterns\n    raise EmptyDatasetError(f\"The directory at {base_path} doesn't contain any data files\") from None\n",
+                        "datasets.data_files.EmptyDatasetError: The directory at hf://datasets/severo/empty@5db043c2aee5fe0f2118c134de45f7b2e3230fbc doesn't contain any data files\n"
+                      ]
+                    }
+                  },
                   "too many subsets in the dataset": {
                     "summary": "The dataset has too many subsets. The server does not support more than 3,000 subsets.",
                     "description": "Try with https://datasets-server.huggingface.co/splits?dataset=facebook/flores",
@@ -2768,7 +2824,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -3178,7 +3234,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -3593,7 +3649,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -4239,7 +4295,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -4797,7 +4853,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -5260,7 +5316,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -5536,7 +5592,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -5737,7 +5793,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -7226,7 +7282,7 @@
             }
           },
           "501": {
-            "description": "The server does not implement the feature.",
+            "description": "The server does not implement the feature, or the dataset itself prevents the response to be generated (for example, the dataset is empty, has no supported data files, or its data files cannot be read).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
