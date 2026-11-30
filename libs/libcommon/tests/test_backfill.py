@@ -42,16 +42,19 @@ from .utils import (
     PROCESSING_GRAPH_GENEALOGY,
     PROCESSING_GRAPH_ONE_STEP,
     PROCESSING_GRAPH_PARALLEL,
+    PROCESSING_GRAPH_TWO_STEPS,
     REVISION_NAME,
     SPLIT_NAME_1,
     SPLIT_NAMES,
     STEP_CA,
     STEP_DA,
+    STEP_DB,
     STEP_DD,
     STEP_DI,
     STEP_SA,
     assert_dataset_backfill_plan,
     compute_all,
+    finish_all_jobs,
     get_dataset_backfill_plan,
     process_all_jobs,
     process_next_job,
@@ -69,17 +72,26 @@ def cache_mongo_resource_autouse(cache_mongo_resource: CacheMongoResource) -> Ca
     return cache_mongo_resource
 
 
+# A job is only created for an artifact whose parents are ready: the job of a parent creates the jobs of its children
+# when it finishes. In PROCESSING_GRAPH_FAN_IN_OUT, a step whose only parent is at a lower level has no parent artifact
+# until the names are known (DE, DF, CB), so its job is created. The real graph does not have such a step (see
+# check_one_of_parents_is_same_or_higher_level).
 @pytest.mark.parametrize(
-    "processing_graph,cache_is_empty",
+    "processing_graph,cache_is_empty,jobs_to_create",
     [
-        (PROCESSING_GRAPH_GENEALOGY, [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD]),
-        (PROCESSING_GRAPH_FAN_IN_OUT, [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF]),
-        (PROCESSING_GRAPH_PARALLEL, [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI]),
+        (PROCESSING_GRAPH_GENEALOGY, [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], [ARTIFACT_DA, ARTIFACT_DB]),
+        (
+            PROCESSING_GRAPH_FAN_IN_OUT,
+            [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
+            [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
+        ),
+        (PROCESSING_GRAPH_PARALLEL, [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [ARTIFACT_DA]),
     ],
 )
 def test_initial_state(
     processing_graph: ProcessingGraph,
     cache_is_empty: list[str],
+    jobs_to_create: list[str],
 ) -> None:
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
     assert_dataset_backfill_plan(
@@ -95,24 +107,30 @@ def test_initial_state(
             "up_to_date": [],
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(cache_is_empty)}"],
+        tasks=[f"CreateJobs,{len(jobs_to_create)}"],
+        jobs_to_create=jobs_to_create,
     )
 
 
 @pytest.mark.parametrize(
-    "processing_graph,cache_is_empty",
+    "processing_graph,cache_is_empty,jobs_to_create",
     [
-        (PROCESSING_GRAPH_GENEALOGY, [ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD]),
+        # DC waits for DB, and DD for DB and DC
+        (PROCESSING_GRAPH_GENEALOGY, [ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], [ARTIFACT_DB]),
+        # DE waits for CA
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
             [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DE, ARTIFACT_DF],
+            [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF],
         ),
-        (PROCESSING_GRAPH_PARALLEL, [ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI]),
+        # DI waits for DG and DH
+        (PROCESSING_GRAPH_PARALLEL, [ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [ARTIFACT_DG, ARTIFACT_DH]),
     ],
 )
 def test_da_is_computed(
     processing_graph: ProcessingGraph,
     cache_is_empty: list[str],
+    jobs_to_create: list[str],
 ) -> None:
     put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
 
@@ -130,22 +148,26 @@ def test_da_is_computed(
             "up_to_date": [ARTIFACT_DA],
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(cache_is_empty)}"],
+        tasks=[f"CreateJobs,{len(jobs_to_create)}"],
+        jobs_to_create=jobs_to_create,
     )
 
 
 @pytest.mark.parametrize(
-    "processing_graph,cache_is_empty",
+    "processing_graph,cache_is_empty,jobs_to_create",
     [
+        # CB_1 waits for SA_1_*, DE for CA_2, DF for SA_1_*
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
             [ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DE, ARTIFACT_DF, ARTIFACT_SA_1_1, ARTIFACT_SA_1_2],
+            [ARTIFACT_CA_2, ARTIFACT_CB_2, ARTIFACT_SA_1_1, ARTIFACT_SA_1_2],
         ),
     ],
 )
 def test_ca_1_is_computed(
     processing_graph: ProcessingGraph,
     cache_is_empty: list[str],
+    jobs_to_create: list[str],
 ) -> None:
     put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
     put_cache(step=STEP_CA, dataset=DATASET_NAME, revision=REVISION_NAME, config=CONFIG_NAME_1)
@@ -164,35 +186,49 @@ def test_ca_1_is_computed(
             "up_to_date": [ARTIFACT_CA_1, ARTIFACT_DA],
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(cache_is_empty)}"],
+        tasks=[f"CreateJobs,{len(jobs_to_create)}"],
+        jobs_to_create=jobs_to_create,
     )
 
 
 @pytest.mark.parametrize(
-    "processing_graph,new_1,in_process_2,new_2",
+    "processing_graph,cache_is_empty_1,jobs_1,cache_is_empty_2,in_process_2,jobs_2",
     [
         (
             PROCESSING_GRAPH_GENEALOGY,
             [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD],
+            [ARTIFACT_DA, ARTIFACT_DB],
+            # DC and DD still wait for DB
             [ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD],
+            [ARTIFACT_DB],
             [],
         ),
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
             [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
+            [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
+            [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DE, ARTIFACT_DF],
             [ARTIFACT_DE, ARTIFACT_DF],
             [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2],
         ),
         (
             PROCESSING_GRAPH_PARALLEL,
             [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI],
+            [ARTIFACT_DA],
+            # DI still waits for DG and DH
             [ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI],
             [],
+            [ARTIFACT_DG, ARTIFACT_DH],
         ),
     ],
 )
 def test_plan_one_job_creation_and_termination(
-    processing_graph: ProcessingGraph, new_1: list[str], in_process_2: list[str], new_2: list[str]
+    processing_graph: ProcessingGraph,
+    cache_is_empty_1: list[str],
+    jobs_1: list[str],
+    cache_is_empty_2: list[str],
+    in_process_2: list[str],
+    jobs_2: list[str],
 ) -> None:
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
     assert_dataset_backfill_plan(
@@ -202,13 +238,14 @@ def test_plan_one_job_creation_and_termination(
         cache_status={
             "cache_has_different_git_revision": [],
             "cache_is_outdated_by_parent": [],
-            "cache_is_empty": new_1,
+            "cache_is_empty": cache_is_empty_1,
             "cache_is_error_to_retry": [],
             "cache_is_job_runner_obsolete": [],
             "up_to_date": [],
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(new_1)}"],
+        tasks=[f"CreateJobs,{len(jobs_1)}"],
+        jobs_to_create=jobs_1,
     )
 
     dataset_backfill_plan.run()
@@ -221,12 +258,12 @@ def test_plan_one_job_creation_and_termination(
         cache_status={
             "cache_has_different_git_revision": [],
             "cache_is_outdated_by_parent": [],
-            "cache_is_empty": new_1,
+            "cache_is_empty": cache_is_empty_1,
             "cache_is_error_to_retry": [],
             "cache_is_job_runner_obsolete": [],
             "up_to_date": [],
         },
-        queue_status={"in_process": new_1},
+        queue_status={"in_process": jobs_1},
         tasks=[],
     )
 
@@ -240,58 +277,94 @@ def test_plan_one_job_creation_and_termination(
         cache_status={
             "cache_has_different_git_revision": [],
             "cache_is_outdated_by_parent": [],
-            "cache_is_empty": sorted(in_process_2 + new_2),
+            "cache_is_empty": cache_is_empty_2,
             "cache_is_error_to_retry": [],
             "cache_is_job_runner_obsolete": [],
             "up_to_date": [ARTIFACT_DA],
         },
         queue_status={"in_process": in_process_2},
-        tasks=[f"CreateJobs,{len(new_2)}"] if new_2 else [],
+        tasks=[f"CreateJobs,{len(jobs_2)}"] if jobs_2 else [],
+        jobs_to_create=jobs_2,
     )
 
 
+# Each stage: the cache status (empty, outdated by parent, up to date), and the jobs the backfill creates. The jobs are
+# processed between two stages, without creating the jobs of the children (process_all_jobs).
 @pytest.mark.parametrize(
-    "processing_graph,to_backfill",
+    "processing_graph,stages",
     [
         (
             PROCESSING_GRAPH_GENEALOGY,
-            [{ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD}, set()],
+            [
+                ([ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], [], [], [ARTIFACT_DA, ARTIFACT_DB]),
+                ([ARTIFACT_DC, ARTIFACT_DD], [], [ARTIFACT_DA, ARTIFACT_DB], [ARTIFACT_DC]),
+                ([ARTIFACT_DD], [], [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC], [ARTIFACT_DD]),
+                ([], [], [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD], []),
+            ],
         ),
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
             [
-                {ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF},
-                {ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2},
-                {ARTIFACT_SA_1_1, ARTIFACT_SA_1_2, ARTIFACT_SA_2_1, ARTIFACT_SA_2_2, ARTIFACT_DE},
-                {ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF},
-                set(),
+                ([ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF], [], [], [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF]),
+                (
+                    [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2],
+                    [],
+                    [ARTIFACT_DA, ARTIFACT_DE, ARTIFACT_DF],
+                    [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2],
+                ),
+                (
+                    [ARTIFACT_SA_1_1, ARTIFACT_SA_1_2, ARTIFACT_SA_2_1, ARTIFACT_SA_2_2],
+                    [ARTIFACT_DE],
+                    [ARTIFACT_CA_1, ARTIFACT_CA_2, ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DA, ARTIFACT_DF],
+                    [ARTIFACT_SA_1_1, ARTIFACT_SA_1_2, ARTIFACT_SA_2_1, ARTIFACT_SA_2_2, ARTIFACT_DE],
+                ),
+                (
+                    [],
+                    [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF],
+                    [
+                        ARTIFACT_CA_1,
+                        ARTIFACT_CA_2,
+                        ARTIFACT_DA,
+                        ARTIFACT_DE,
+                        ARTIFACT_SA_1_1,
+                        ARTIFACT_SA_1_2,
+                        ARTIFACT_SA_2_1,
+                        ARTIFACT_SA_2_2,
+                    ],
+                    [ARTIFACT_CB_1, ARTIFACT_CB_2, ARTIFACT_DF],
+                ),
             ],
         ),
-        (PROCESSING_GRAPH_PARALLEL, [{ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI}, set()]),
+        (
+            PROCESSING_GRAPH_PARALLEL,
+            [
+                ([ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [], [ARTIFACT_DA]),
+                ([ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], [], [ARTIFACT_DA], [ARTIFACT_DG, ARTIFACT_DH]),
+                ([ARTIFACT_DI], [], [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH], [ARTIFACT_DI]),
+                ([], [], [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI], []),
+            ],
+        ),
     ],
 )
-def test_plan_all_job_creation_and_termination(processing_graph: ProcessingGraph, to_backfill: list[set[str]]) -> None:
-    previous_artifacts: set[str] = set()
-    for artifacts_to_backfill in to_backfill:
-        is_empty = sorted(artifacts_to_backfill - previous_artifacts)
-        is_outdated_by_parent = sorted(artifacts_to_backfill.intersection(previous_artifacts))
-        in_process = sorted(is_empty + is_outdated_by_parent)
-        up_to_date = sorted(previous_artifacts - artifacts_to_backfill)
-        previous_artifacts = artifacts_to_backfill.union(previous_artifacts)
-
+def test_plan_all_job_creation_and_termination(
+    processing_graph: ProcessingGraph, stages: list[tuple[list[str], list[str], list[str], list[str]]]
+) -> None:
+    for is_empty, is_outdated_by_parent, up_to_date, jobs in stages:
+        cache_status = {
+            "cache_has_different_git_revision": [],
+            "cache_is_outdated_by_parent": is_outdated_by_parent,
+            "cache_is_empty": is_empty,
+            "cache_is_error_to_retry": [],
+            "cache_is_job_runner_obsolete": [],
+            "up_to_date": up_to_date,
+        }
         dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
         assert_dataset_backfill_plan(
             dataset_backfill_plan=dataset_backfill_plan,
-            cache_status={
-                "cache_has_different_git_revision": [],
-                "cache_is_outdated_by_parent": is_outdated_by_parent,
-                "cache_is_empty": is_empty,
-                "cache_is_error_to_retry": [],
-                "cache_is_job_runner_obsolete": [],
-                "up_to_date": up_to_date,
-            },
+            cache_status=cache_status,
             queue_status={"in_process": []},
-            tasks=[f"CreateJobs,{len(in_process)}"] if in_process else [],
+            tasks=[f"CreateJobs,{len(jobs)}"] if jobs else [],
+            jobs_to_create=jobs,
         )
 
         dataset_backfill_plan.run()
@@ -299,15 +372,8 @@ def test_plan_all_job_creation_and_termination(processing_graph: ProcessingGraph
         dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
         assert_dataset_backfill_plan(
             dataset_backfill_plan=dataset_backfill_plan,
-            cache_status={
-                "cache_has_different_git_revision": [],
-                "cache_is_outdated_by_parent": is_outdated_by_parent,
-                "cache_is_empty": is_empty,
-                "cache_is_error_to_retry": [],
-                "cache_is_job_runner_obsolete": [],
-                "up_to_date": up_to_date,
-            },
-            queue_status={"in_process": in_process},
+            cache_status=cache_status,
+            queue_status={"in_process": jobs},
             tasks=[],
         )
 
@@ -381,9 +447,12 @@ def test_plan_retry_error_max_failed_runs(failed_runs: int, max_failed_runs: int
             config_names=[],
             cache_status={
                 "cache_is_error_to_retry": cache_is_error_to_retry,
+                "cache_is_outdated_by_parent": [ARTIFACT_DC],
             },
             queue_status={"in_process": []},
-            tasks=[f"CreateJobs,{1 + len(cache_is_error_to_retry)}"],
+            tasks=["CreateJobs,1"],
+            # DC waits for the retry of DA. When DA is not retried, DC copies its error.
+            jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
         )
 
 
@@ -458,7 +527,9 @@ def test_plan_retry_error_and_outdated_by_parent(
             "up_to_date": up_to_date,
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(is_outdated_by_parent) + 1}"],
+        # the children wait for DA
+        tasks=["CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DA],
     )
 
 
@@ -547,7 +618,9 @@ def test_plan_job_runner_version_and_outdated_by_parent(
             "up_to_date": up_to_date,
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(is_outdated_by_parent) + 1}"],
+        # the children wait for DA
+        tasks=["CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DA],
     )
 
 
@@ -591,7 +664,9 @@ def test_plan_git_revision_and_outdated_by_parent(
             "up_to_date": up_to_date,
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(is_outdated_by_parent) + 1}"],
+        # the children wait for DA
+        tasks=["CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DA],
     )
 
 
@@ -642,7 +717,7 @@ def test_plan_fan_in_updated(
 
 
 @pytest.mark.parametrize(
-    "processing_graph,initial,up_to_date,is_empty,unknown",
+    "processing_graph,initial,up_to_date,is_empty,unknown,jobs_to_create",
     [
         (
             PROCESSING_GRAPH_GENEALOGY,
@@ -650,6 +725,8 @@ def test_plan_fan_in_updated(
             [ARTIFACT_DA, ARTIFACT_DD],
             [ARTIFACT_DB, ARTIFACT_DC],
             [],
+            # DC waits for DB
+            [ARTIFACT_DB],
         ),
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
@@ -666,6 +743,7 @@ def test_plan_fan_in_updated(
                 ARTIFACT_SA_2_1,
                 ARTIFACT_SA_2_2,
             ],
+            [],
         ),
         (
             PROCESSING_GRAPH_FAN_IN_OUT,
@@ -682,6 +760,7 @@ def test_plan_fan_in_updated(
                 ARTIFACT_SA_2_1,
                 ARTIFACT_SA_2_2,
             ],
+            [],
         ),
         (
             PROCESSING_GRAPH_PARALLEL,
@@ -689,6 +768,7 @@ def test_plan_fan_in_updated(
             [ARTIFACT_DA, ARTIFACT_DI],
             [ARTIFACT_DG, ARTIFACT_DH],
             [],
+            [ARTIFACT_DG, ARTIFACT_DH],
         ),
     ],
 )
@@ -698,6 +778,7 @@ def test_plan_incoherent_state(
     up_to_date: list[str],
     is_empty: list[str],
     unknown: list[str],
+    jobs_to_create: list[str],
 ) -> None:
     for artifact in initial:
         if artifact == ARTIFACT_SA_1_1:
@@ -735,7 +816,8 @@ def test_plan_incoherent_state(
             "up_to_date": up_to_date,
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{len(is_empty)}"],
+        tasks=[f"CreateJobs,{len(jobs_to_create)}"],
+        jobs_to_create=jobs_to_create,
     )
 
     compute_all(processing_graph=processing_graph)
@@ -977,3 +1059,144 @@ def test_multiple_revisions() -> None:
     assert len(pending_jobs_df) == 1
     assert not (pending_jobs_df["revision"] == REVISION_NAME).any()
     assert (pending_jobs_df["revision"] == OTHER_REVISION_NAME).all()
+
+
+@pytest.mark.parametrize(
+    "processing_graph,expected_jobs_to_create,expected_computed",
+    [
+        (
+            PROCESSING_GRAPH_TWO_STEPS,
+            [],
+            [ARTIFACT_DA, ARTIFACT_DB],
+        ),
+        (
+            PROCESSING_GRAPH_GENEALOGY,
+            # DB has no parent: its job is created. DC waits for DA (and DB), DD for DB and DC.
+            [ARTIFACT_DB],
+            [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD],
+        ),
+        (
+            PROCESSING_GRAPH_PARALLEL,
+            [],
+            [ARTIFACT_DA, ARTIFACT_DG, ARTIFACT_DH, ARTIFACT_DI],
+        ),
+    ],
+)
+def test_children_wait_for_the_waiting_job_of_the_parent(
+    processing_graph: ProcessingGraph, expected_jobs_to_create: list[str], expected_computed: list[str]
+) -> None:
+    Queue().add_job(
+        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"up_to_date": []},
+        queue_status={"in_process": [ARTIFACT_DA]},
+        tasks=[f"CreateJobs,{len(expected_jobs_to_create)}"] if expected_jobs_to_create else [],
+        jobs_to_create=expected_jobs_to_create,
+    )
+    dataset_backfill_plan.run()
+
+    # the workers process the jobs: when a job finishes, it creates the jobs of its children, until the end of the chain
+    assert sorted(finish_all_jobs(processing_graph=processing_graph)) == sorted(expected_computed)
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={
+            "cache_has_different_git_revision": [],
+            "cache_is_outdated_by_parent": [],
+            "cache_is_empty": [],
+            "cache_is_error_to_retry": [],
+            "cache_is_job_runner_obsolete": [],
+            "up_to_date": expected_computed,
+        },
+        queue_status={"in_process": []},
+        tasks=[],
+    )
+
+
+def test_child_waits_for_the_started_job_of_an_up_to_date_parent() -> None:
+    # the parent is up to date, but it is being computed again (for example a force-refresh)
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    Queue().add_job(
+        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+    Queue().start_job()
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_empty": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
+        queue_status={"in_process": [ARTIFACT_DA]},
+        # the started job is listed, but DeleteWaitingJobs only deletes the waiting jobs
+        tasks=["DeleteWaitingJobs,1"],
+    )
+    dataset_backfill_plan.run()
+    assert Queue().get_pending_jobs_df(dataset=DATASET_NAME)["type"].tolist() == [STEP_DA]
+
+
+def test_child_does_not_wait_for_the_waiting_job_of_an_up_to_date_parent() -> None:
+    # the plan deletes the waiting job of an up-to-date parent: the child must not wait for it
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    Queue().add_job(
+        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_empty": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
+        queue_status={"in_process": [ARTIFACT_DA]},
+        tasks=["DeleteWaitingJobs,1", "CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DB],
+    )
+
+
+def test_valid_pending_job_of_a_child_is_kept_while_the_parent_is_pending() -> None:
+    Queue().add_job(
+        job_type=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+    Queue().add_job(
+        job_type=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW, difficulty=DIFFICULTY
+    )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_empty": [ARTIFACT_DA, ARTIFACT_DB]},
+        queue_status={"in_process": [ARTIFACT_DA, ARTIFACT_DB]},
+        tasks=[],
+    )
+
+
+def test_child_of_a_parent_with_a_non_retryable_error_gets_a_job() -> None:
+    # the parent will not be computed again: the child must get its job, to cache the error of its parent
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME, error_code="NonRetryableError")
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_error_to_retry": [], "cache_is_empty": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
+        queue_status={"in_process": []},
+        tasks=["CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DB],
+    )
+
+
+def test_child_waits_for_the_retry_of_its_parent() -> None:
+    # the child has the retryable error PreviousStepStillProcessingError, and the parent has not been computed yet
+    put_cache(
+        step=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME, error_code="PreviousStepStillProcessingError"
+    )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_empty": [ARTIFACT_DA], "cache_is_error_to_retry": [ARTIFACT_DB]},
+        queue_status={"in_process": []},
+        tasks=["CreateJobs,1"],
+        jobs_to_create=[ARTIFACT_DA],
+    )

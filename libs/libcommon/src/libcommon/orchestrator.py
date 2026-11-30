@@ -923,6 +923,21 @@ class DatasetBackfillPlan(Plan):
             + list(self.cache_status.cache_is_job_runner_obsolete.values())
             + list(self.cache_status.cache_has_different_git_revision.values())
         )
+        artifact_ids_to_compute = {artifact_state.id for artifact_state in artifact_states}
+
+        def has_parent_to_compute(artifact_state: ArtifactState) -> bool:
+            # The job of the parent creates the jobs of its children when it finishes (see AfterJobPlan). The waiting
+            # job of an up-to-date parent does not count: this plan deletes it.
+            return any(
+                parent_artifact_state.id in artifact_ids_to_compute
+                or (parent_artifact_state.job_state.valid_pending_jobs_df["status"] == Status.STARTED.value).any()
+                for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name)
+                for parent_artifact_state in self._get_artifact_states_for_step(
+                    processing_step=parent_step,
+                    config=artifact_state.config,
+                    split=artifact_state.split,
+                )
+            )
 
         @lru_cache
         def is_big(config: str) -> bool:
@@ -934,7 +949,9 @@ class DatasetBackfillPlan(Plan):
 
         for artifact_state in artifact_states:
             valid_pending_jobs_df = artifact_state.job_state.valid_pending_jobs_df
-            if valid_pending_jobs_df.empty:
+            if not valid_pending_jobs_df.empty:
+                pending_jobs_to_delete_df.drop(valid_pending_jobs_df.index, inplace=True)
+            elif not has_parent_to_compute(artifact_state):
                 difficulty = artifact_state.processing_step.difficulty
                 if isinstance(artifact_state.config, str) and is_big(config=artifact_state.config):
                     difficulty += artifact_state.processing_step.bonus_difficulty_if_dataset_is_big
@@ -967,8 +984,6 @@ class DatasetBackfillPlan(Plan):
                         "started_at": None,
                     }
                 )
-            else:
-                pending_jobs_to_delete_df.drop(valid_pending_jobs_df.index, inplace=True)
         # Better keep this order: delete, then create
         # Note that all the waiting jobs for other revisions will be deleted
         # The started jobs are ignored, for now.
