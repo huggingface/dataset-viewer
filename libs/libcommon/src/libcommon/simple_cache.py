@@ -144,6 +144,8 @@ class CachedResponseDocument(Document):
           git commit time). Kept across recomputes of the same revision.
         first_success_at (`datetime`, *optional*): When this step first succeeded for dataset_git_revision. Kept
           across recomputes of the same revision, even failed ones.
+        first_preview_revision (`str`, *optional*): Only on dataset-config-names entries: the last revision whose first
+          successful split-first-rows has been measured (time_to_first_preview_seconds), so that it is measured once.
         job_runner_version (`int`): The version of the job runner that cached the response.
         failed_runs (`int`): The number of failed_runs to get cached result.
         dataset_git_revision (`str`): The commit (of the git dataset repo) used to generate the response.
@@ -173,6 +175,7 @@ class CachedResponseDocument(Document):
     job_started_at = DateTimeField()
     first_job_created_at = DateTimeField()
     first_success_at = DateTimeField()
+    first_preview_revision = StringField()
     min_difficulty = IntField()
 
     meta = {
@@ -400,6 +403,24 @@ def upsert_response_params(
         first_job_created_at=first_job_created_at,
         failed_runs=failed_runs,
         min_difficulty=min_difficulty,
+    )
+
+
+def claim_first_preview(kind: str, dataset: str, revision: str, first_job_created_at: datetime) -> bool:
+    """Returns True for only one call per dataset revision: the first one.
+
+    The claim is an atomic update of the dataset-level entry of the kind for the revision. Its first_job_created_at must
+    be the one of the caller's job, so that a job planned later (eg. by the backfill) is not measured."""
+    return bool(
+        CachedResponseDocument.objects(
+            kind=kind,
+            dataset=dataset,
+            config=None,
+            split=None,
+            dataset_git_revision=revision,
+            first_job_created_at=first_job_created_at,
+            first_preview_revision__ne=revision,
+        ).update_one(set__first_preview_revision=revision)
     )
 
 

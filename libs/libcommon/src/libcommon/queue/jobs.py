@@ -56,6 +56,7 @@ U = TypeVar("U", bound=Document)
 T = TypeVar("T")
 
 NEXT_WAITING_JOB_BY_NAMESPACE_INDEX = "priority_1_status_1_worker_size_1_namespace_1_created_at_1_dataset_1"
+PROMOTE_JOBS_INDEX = "type_1_dataset_1_status_1"
 # For this long, a namespace that got a started job is still a candidate, and a new namespace is not one yet: the start
 # itself is atomic, and the started job unicity index rejects a second one.
 FAIRNESS_CACHE_TTL_SECONDS = 5.0
@@ -318,6 +319,15 @@ def _worker_size_for_difficulty_range(
     return None
 
 
+def _get_difficulty_filters(difficulty_min: Optional[int], difficulty_max: Optional[int]) -> JobQueryFilters:
+    filters: JobQueryFilters = {}
+    if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
+        filters["difficulty__gt"] = difficulty_min
+    if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
+        filters["difficulty__lte"] = difficulty_max
+    return filters
+
+
 class Queue:
     """A queue manages jobs.
 
@@ -523,6 +533,35 @@ class Queue:
                 )
         return job
 
+    def promote_jobs(self, dataset: str, job_types: list[str]) -> int:
+        """Set the HIGH priority on the NORMAL and LOW waiting and started jobs of a dataset, for the given job types.
+
+        A new revision deletes the waiting jobs of the other revisions, so the waiting jobs are the ones of the current
+        revision. A started job is promoted too: finish_job reads its priority again, so its children are created HIGH.
+        The metrics do not depend on the priority, so they are left untouched.
+
+        Args:
+            dataset (`str`): the dataset name
+            job_types (`list[str]`): the job types to promote
+
+        Returns:
+            `int`: the number of promoted jobs
+        """
+        # mongoengine's update() drops the hint, so the update goes through pymongo
+        result = JobDocument._get_collection().update_many(
+            {
+                "type": {"$in": job_types},
+                "dataset": dataset,
+                "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
+                "priority": {"$in": [Priority.NORMAL.value, Priority.LOW.value]},
+            },
+            {"$set": {"priority": Priority.HIGH.value}},
+            hint=PROMOTE_JOBS_INDEX,
+        )
+        if result.modified_count:
+            logging.info(f"Promoted {result.modified_count} jobs of {dataset} to the HIGH priority")
+        return result.modified_count
+
     def delete_job(self, job_id: str) -> JobDocument:
         """Delete a job of the queue, whatever its status.
 
@@ -622,10 +661,7 @@ class Queue:
             filters["worker_size"] = worker_size
             index_hint = NEXT_WAITING_JOB_BY_NAMESPACE_INDEX
         else:
-            if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
-                filters["difficulty__gt"] = difficulty_min
-            if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
-                filters["difficulty__lte"] = difficulty_max
+            filters.update(_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max))
             index_hint = "priority_1_status_1_created_at_1_difficulty_1_dataset_1_namespace_1"
         if blocked_datasets:
             filters["dataset__nin"] = blocked_datasets
@@ -864,6 +900,59 @@ class Queue:
         # ^ can raise EmptyQueueError
         started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
         return started_job.info()
+
+    def start_job_of_revision(
+        self,
+        job_types: list[str],
+        dataset: str,
+        revision: str,
+        priority: Priority,
+        difficulty_min: Optional[int] = None,
+        difficulty_max: Optional[int] = None,
+    ) -> JobInfo:
+        """Start the oldest waiting job of these types for a dataset revision, outside of the namespace fairness.
+
+        The worker that finished a job on the path to a first preview starts the next step itself: else the next step
+        waits for a worker that picks its namespace at random, which takes ~10s when all the workers are busy.
+
+        Args:
+            job_types (`list[str]`): the types of the job to start.
+            dataset (`str`): the dataset.
+            revision (`str`): the revision of the dataset.
+            priority (`Priority`): the priority of the job to start.
+            difficulty_min: if not None, only jobs with a difficulty greater than this value are considered.
+            difficulty_max: if not None, only jobs with a difficulty lower or equal to this value are considered.
+
+        Raises:
+            [`EmptyQueueError`]: if there is no such waiting job, or if the dataset is blocked
+            [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id
+            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime
+
+        Returns:
+            `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
+        """
+        if dataset in self._cached(("blocked_datasets",), get_blocked_datasets):
+            raise EmptyQueueError(f"the dataset {dataset} is blocked")
+        filters = _get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max)
+        with StepProfiler("queue.start_job_of_revision", "next_waiting_job"):
+            next_waiting_job = (
+                JobDocument.objects(
+                    type__in=job_types,
+                    dataset=dataset,
+                    status=Status.WAITING,
+                    revision=revision,
+                    priority=priority,
+                    **filters,
+                )
+                .order_by("+created_at")
+                .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                .hint("type_1_dataset_1_status_1")
+                .no_cache()
+                .first()
+            )
+        if next_waiting_job is None:
+            raise EmptyQueueError(f"no waiting job of types {job_types} for {dataset} at {revision}")
+        return self._start_newest_job_and_delete_others(job=next_waiting_job).info()
 
     def get_job_with_id(self, job_id: str) -> JobDocument:
         """Get the job for a given job id.

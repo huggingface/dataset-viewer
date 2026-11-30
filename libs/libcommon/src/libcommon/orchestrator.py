@@ -35,11 +35,12 @@ from libcommon.processing_graph import (
     ProcessingStepDoesNotExist,
     processing_graph,
 )
-from libcommon.prometheus import StepProfiler
+from libcommon.prometheus import TIME_TO_FIRST_PREVIEW, StepProfiler
 from libcommon.queue.jobs import Queue
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
+    claim_first_preview,
     delete_dataset_responses,
     fetch_names,
     get_cache_entries_df,
@@ -51,6 +52,7 @@ from libcommon.simple_cache import (
 )
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
+from libcommon.utils import get_duration
 
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
 # (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
@@ -62,6 +64,7 @@ PREVIEW_PATH = {
     (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
     (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
 }
+PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
 
 # TODO: clean dangling cache entries
 
@@ -671,7 +674,12 @@ class AfterJobPlan(Plan):
                     "split": split,
                     "revision": self.revision,
                 },
-                "priority": self.priority,
+                # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+                "priority": Priority.NORMAL
+                if self.priority == Priority.HIGH
+                and self.job_info["type"] in PREVIEW_JOB_TYPES
+                and (parent_kind, job_type) not in PREVIEW_PATH
+                else self.priority,
                 "difficulty": difficulty,
                 "started_at": None,
                 "first_job_created_at": self.job_info.get("first_job_created_at"),
@@ -1424,6 +1432,19 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
             first_job_created_at=job_info.get("first_job_created_at"),
         )
     logging.debug("the job output has been written to the cache.")
+    first_job_created_at = job_info["first_job_created_at"]
+    if (
+        processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
+        and output["http_status"] == HTTPStatus.OK
+        and first_job_created_at is not None
+        and claim_first_preview(
+            kind=DATASET_CONFIG_NAMES_KIND,
+            dataset=params["dataset"],
+            revision=params["revision"],
+            first_job_created_at=first_job_created_at,
+        )
+    ):
+        TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
 
 
 def finish_job(
@@ -1509,6 +1530,18 @@ def has_pending_ancestor_jobs(
     # while we look for config2,split1). Looking in this detail would be too complex, this approximation
     # is good enough.
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
+
+
+def promote_preview_jobs(dataset: str) -> None:
+    """
+    Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
+        that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
+        path are created HIGH, so the rest of the preview path follows (see AfterJobPlan).
+
+    Args:
+        dataset (`str`): The name of the dataset.
+    """
+    Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
 def get_revision(dataset: str) -> Optional[str]:
