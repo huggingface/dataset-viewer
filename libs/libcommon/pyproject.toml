@@ -12,7 +12,7 @@ appdirs = "^1.4.4"
 async-lru = "^2.0.5"
 cryptography = "^50.0.0"
 datasets = { git = "https://github.com/huggingface/datasets", rev = "167807008ac3aa96f9b377efde58767e53a7f3b3" }
-duckdb = "^1.5.5"
+duckdb = "^2.0.1"
 environs = "^14.3.0"
 filelock = "^3.18.0"
 fsspec = {version = "2026.9.0", extras = ["s3"]}
