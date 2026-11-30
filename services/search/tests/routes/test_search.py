@@ -117,7 +117,12 @@ def test_full_text_search(
 
 
 def test_search_split_without_string_columns(
-    app_config: AppConfig, duckdb_index_cache_directory: StrPath, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dataset, config, split = "dataset", "default", "train"
     parquet_file = tmp_path / "0000.parquet"
@@ -148,18 +153,20 @@ def test_search_split_without_string_columns(
             },
         },
     )
-    search_endpoint = create_search_endpoint(
+    endpoint = create_search_endpoint(
         duckdb_index_file_directory=duckdb_index_cache_directory,
         cached_assets_storage_client=StorageClient(
             protocol="file", storage_root=str(tmp_path), base_url=app_config.cached_assets.base_url
         ),
         parquet_metadata_directory=tmp_path,
-        hf_endpoint=app_config.common.hf_endpoint,
+        hf_endpoint=hf_endpoint,
         blocked_datasets=[],
     )
-    client = TestClient(Starlette(routes=[Route("/search", endpoint=search_endpoint)]))
+    client = TestClient(Starlette(routes=[Route(search_endpoint, endpoint=endpoint)]))
 
-    response = client.get("/search", params={"dataset": dataset, "config": config, "split": split, "query": "foo"})
+    response = client.get(
+        search_endpoint, params={"dataset": dataset, "config": config, "split": split, "query": "foo"}
+    )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.headers["X-Error-Code"] == "SearchFeatureNotAvailableError"
