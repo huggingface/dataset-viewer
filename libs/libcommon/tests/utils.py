@@ -293,6 +293,9 @@ def assert_dataset_backfill_plan(
     split_names_in_first_config: Optional[list[str]] = None,
     jobs_to_create: Optional[list[str]] = None,
 ) -> None:
+    """With jobs_to_create, the CreateJobs task is derived from it: tasks lists the other tasks only."""
+    if jobs_to_create:
+        tasks = [*tasks, f"CreateJobs,{len(jobs_to_create)}"]
     if config_names is not None:
         assert_equality(dataset_backfill_plan.dataset_state.config_names, config_names, context="config_names")
         assert_equality(
@@ -461,25 +464,14 @@ def process_next_job(processing_graph: Optional[ProcessingGraph] = None) -> JobI
     return job_info
 
 
-def finish_all_jobs(processing_graph: ProcessingGraph) -> list[str]:
-    """Process the jobs like the workers do, until the queue is empty, and return the ids of the computed artifacts."""
-    computed_artifacts: list[str] = []
+def process_all_jobs(processing_graph: Optional[ProcessingGraph] = None) -> None:
+    """Process the jobs until the queue is empty (see process_next_job for processing_graph)."""
     for _ in range(100):
         try:
-            computed_artifacts.append(job_info_to_artifact_id(process_next_job(processing_graph=processing_graph)))
+            process_next_job(processing_graph=processing_graph)
         except EmptyQueueError:
-            return computed_artifacts
+            return
     raise ValueError("Too many jobs")
-
-
-def process_all_jobs() -> None:
-    runs = 100
-    try:
-        while runs > 0:
-            runs -= 1
-            process_next_job()
-    except Exception:
-        return
 
 
 def compute_all(

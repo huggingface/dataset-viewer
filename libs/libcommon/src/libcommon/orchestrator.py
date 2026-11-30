@@ -847,16 +847,21 @@ class DatasetBackfillPlan(Plan):
             raise ValueError(f"Duplicate artifact states for processing_step {processing_step}")
         return artifact_states
 
-    def _get_parent_artifact_states(self, artifact_state: ArtifactState) -> list[ArtifactState]:
-        return [
-            parent_artifact_state
-            for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name)
-            for parent_artifact_state in self._get_artifact_states_for_step(
+    def _get_parent_artifact_states(self, artifact_state: ArtifactState) -> Iterator[ArtifactState]:
+        for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name):
+            yield from self._get_artifact_states_for_step(
                 processing_step=parent_step,
                 config=artifact_state.config,
                 split=artifact_state.split,
             )
-        ]
+
+    def _has_parent_to_compute(self, artifact_state: ArtifactState) -> bool:
+        # A parent still has a job after this plan if it is computed by this plan, or if its job is started (the plan
+        # only deletes waiting jobs). That job creates the jobs of its children when it finishes (see AfterJobPlan).
+        return any(
+            parent_artifact_state.id not in self.cache_status.up_to_date or parent_artifact_state.job_state.is_started
+            for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
+        )
 
     def _get_cache_status(self) -> CacheStatus:
         cache_status = CacheStatus()
@@ -929,16 +934,6 @@ class DatasetBackfillPlan(Plan):
             + list(self.cache_status.cache_is_job_runner_obsolete.values())
             + list(self.cache_status.cache_has_different_git_revision.values())
         )
-        artifact_ids_to_compute = {artifact_state.id for artifact_state in artifact_states}
-
-        def has_parent_to_compute(artifact_state: ArtifactState) -> bool:
-            # A parent still has a job after this plan if it is computed by this plan, or if its job is started (the
-            # plan only deletes waiting jobs). That job creates the jobs of its children when it finishes (see
-            # AfterJobPlan).
-            return any(
-                parent_artifact_state.id in artifact_ids_to_compute or parent_artifact_state.job_state.is_started
-                for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
-            )
 
         @lru_cache
         def is_big(config: str) -> bool:
@@ -952,7 +947,7 @@ class DatasetBackfillPlan(Plan):
             valid_pending_jobs_df = artifact_state.job_state.valid_pending_jobs_df
             if not valid_pending_jobs_df.empty:
                 pending_jobs_to_delete_df.drop(valid_pending_jobs_df.index, inplace=True)
-            elif not has_parent_to_compute(artifact_state):
+            elif not self._has_parent_to_compute(artifact_state):
                 difficulty = artifact_state.processing_step.difficulty
                 if isinstance(artifact_state.config, str) and is_big(config=artifact_state.config):
                     difficulty += artifact_state.processing_step.bonus_difficulty_if_dataset_is_big

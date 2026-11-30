@@ -83,7 +83,7 @@ def test_plan_job_creation_and_termination() -> None:
             "up_to_date": [],
         },
         queue_status={"in_process": []},
-        tasks=["CreateJobs,1"],
+        tasks=[],
         jobs_to_create=["dataset-init,dataset,revision"],
     )
 
@@ -114,7 +114,7 @@ def test_plan_job_creation_and_termination() -> None:
             "up_to_date": ["dataset-init,dataset,revision"],
         },
         queue_status={"in_process": []},
-        tasks=["CreateJobs,2"],
+        tasks=[],
         jobs_to_create=["dataset-config-names,dataset,revision", "dataset-filetypes,dataset,revision"],
     )
     dataset_backfill_plan.run()
@@ -144,7 +144,7 @@ def test_plan_job_creation_and_termination() -> None:
         },
         queue_status={"in_process": ["dataset-filetypes,dataset,revision"]},
         # only config-parquet-and-info has all its parents ready: the other steps wait for it, or for its children
-        tasks=["CreateJobs,2"],
+        tasks=[],
         jobs_to_create=[
             "config-parquet-and-info,dataset,revision,config1",
             "config-parquet-and-info,dataset,revision,config2",
