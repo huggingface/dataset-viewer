@@ -2,17 +2,21 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+import posixpath
+import threading
+import zipfile
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Optional
 
-from datasets import DownloadConfig, StreamingDownloadManager
-from datasets.utils.file_utils import xbasename
+from fsspec import AbstractFileSystem
+from huggingface_hub import HfFileSystem
 from huggingface_hub.hf_api import HfApi, RepoSibling
 from huggingface_hub.utils import RepositoryNotFoundError
 from libcommon.exceptions import DatasetNotFoundError
 
-from worker.dtos import CompleteJobResult, DatasetFiletypesResponse, Filetype
+from worker.dtos import DatasetFiletypesResponse, Filetype, JobResult
 from worker.job_runners.dataset.dataset_job_runner import DatasetJobRunnerWithDatasetsCache
 from worker.utils import FileExtensionTuple, get_file_extension
 
@@ -33,41 +37,92 @@ def get_filetypes(siblings: list[RepoSibling]) -> list[Filetype]:
     return [extension_to_filetype(k, v) for k, v in counter.items()]
 
 
+# Listing the archives must never take the whole job to the 40-minute maximum duration: after this budget, the
+# job returns the counts of the archives listed so far, and sets the progress to the share of archives listed.
+ARCHIVES_LISTING_TIME_BUDGET_SECONDS = 300
+ARCHIVES_LISTING_MAX_WORKERS = 8
+# One range request at the end of the archive gets the end of central directory record and, most of the time, the
+# whole central directory. Larger central directories are completed with more range requests.
+ARCHIVE_TAIL_BYTES = 1024 * 1024
+
+
+def is_hidden(member_name: str) -> bool:
+    # same rule as datasets.utils.file_utils.FilesIterable, which skips hidden files and directories
+    return any(part.startswith((".", "__")) for part in member_name.split("/"))
+
+
 def get_counter_from_archive(
-    dataset: str,
-    archive_filename: str,
-    hf_token: Optional[str] = None,
+    fs: AbstractFileSystem, path: str, info_lock: threading.Lock
 ) -> Counter[FileExtensionTuple]:
-    dl_manager = StreamingDownloadManager(download_config=DownloadConfig(token=hf_token))
-    base_url = f"hf://datasets/{dataset}/"
-    archived_in = get_file_extension(archive_filename, recursive=False, clean=False).extension
+    archived_in = get_file_extension(path, recursive=False, clean=False).extension
+    # the first call lists the parent directory and caches it: serialize the calls so that the threads don't all list it
+    with info_lock:
+        size = fs.size(path)
+    with fs.open(path, "rb", block_size=ARCHIVE_TAIL_BYTES, cache_type="bytes", size=size) as f:
+        f.seek(max(0, size - ARCHIVE_TAIL_BYTES))
+        f.read(ARCHIVE_TAIL_BYTES)
+        # zipfile only reads the end of central directory record and the central directory
+        members = zipfile.ZipFile(f).infolist()
     return Counter[FileExtensionTuple](
-        (get_file_extension(xbasename(filename), recursive=False, clean=False).extension, archived_in)
-        for filename in dl_manager.iter_files(dl_manager.extract(base_url + archive_filename))
+        (get_file_extension(posixpath.basename(member.filename), recursive=False, clean=False).extension, archived_in)
+        for member in members
+        if not member.is_dir() and not is_hidden(member.filename)
     )
+
+
+def count_extensions_in_archives(
+    fs: AbstractFileSystem,
+    paths: list[str],
+    max_workers: int = ARCHIVES_LISTING_MAX_WORKERS,
+    time_budget_seconds: float = ARCHIVES_LISTING_TIME_BUDGET_SECONDS,
+) -> tuple[Counter[FileExtensionTuple], int]:
+    info_lock = threading.Lock()
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = [executor.submit(get_counter_from_archive, fs, path, info_lock) for path in paths]
+        done, not_done = wait(futures, timeout=time_budget_seconds)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    if not_done:
+        logging.warning(
+            f"Listed {len(done)} of {len(paths)} archives in {time_budget_seconds}s. "
+            "The file types are counted from the archives listed so far."
+        )
+    counter = Counter[FileExtensionTuple]()
+    for future in futures:
+        if future in done:
+            counter.update(future.result())
+    return counter, len(done)
 
 
 def get_filetypes_from_archives(
     dataset: str,
     archive_filenames: list[str],
+    hf_endpoint: str,
     hf_token: Optional[str] = None,
-) -> list[Filetype]:
-    counter = Counter[FileExtensionTuple]()
-    for archive_filename in archive_filenames:
-        counter.update(get_counter_from_archive(dataset=dataset, archive_filename=archive_filename, hf_token=hf_token))
-    return [
+    revision: Optional[str] = None,
+) -> tuple[list[Filetype], float]:
+    if not archive_filenames:
+        return [], 1.0
+    fs = HfFileSystem(endpoint=hf_endpoint, token=hf_token, skip_instance_cache=True)
+    repo_path = f"datasets/{dataset}@{revision}" if revision else f"datasets/{dataset}"
+    counter, num_listed = count_extensions_in_archives(
+        fs=fs, paths=[f"{repo_path}/{archive_filename}" for archive_filename in archive_filenames]
+    )
+    filetypes = [
         Filetype(extension=extension, count=v, archived_in=archived_in)
         if archived_in
         else Filetype(extension=extension, count=v)
         for (extension, archived_in), v in counter.items()
     ]
+    return filetypes, num_listed / len(archive_filenames)
 
 
 def compute_filetypes_response(
     dataset: str,
     hf_endpoint: str,
     hf_token: Optional[str] = None,
-) -> DatasetFiletypesResponse:
+) -> tuple[DatasetFiletypesResponse, float]:
     """
     Get the response of 'dataset-filetypes' for one specific dataset on huggingface.co.
     It is assumed that the dataset exists and can be accessed using the token.
@@ -84,7 +139,8 @@ def compute_filetypes_response(
             but not authenticated or repo does not exist.
 
     Returns:
-        `DatasetFiletypesResponse`: An object with the files count for each extension.
+        `tuple[DatasetFiletypesResponse, float]`: An object with the files count for each extension, and the
+          progress: the share of the zip archives listed within the time budget.
     """
     logging.info(f"compute 'dataset-filetypes' for {dataset=}")
 
@@ -105,11 +161,15 @@ def compute_filetypes_response(
         if get_file_extension(sibling.rfilename, recursive=False, clean=False).extension
         in SUPPORTED_ARCHIVE_EXTENSIONS
     ]
-    filetypes_from_archives = get_filetypes_from_archives(
-        dataset=dataset, archive_filenames=archive_filenames, hf_token=hf_token
+    filetypes_from_archives, progress = get_filetypes_from_archives(
+        dataset=dataset,
+        archive_filenames=archive_filenames,
+        hf_endpoint=hf_endpoint,
+        hf_token=hf_token,
+        revision=info.sha,
     )
 
-    return DatasetFiletypesResponse(filetypes=filetypes + filetypes_from_archives)
+    return DatasetFiletypesResponse(filetypes=filetypes + filetypes_from_archives), progress
 
 
 class DatasetFiletypesJobRunner(DatasetJobRunnerWithDatasetsCache):
@@ -117,11 +177,10 @@ class DatasetFiletypesJobRunner(DatasetJobRunnerWithDatasetsCache):
     def get_job_type() -> str:
         return "dataset-filetypes"
 
-    def compute(self) -> Iterator[CompleteJobResult]:
-        yield CompleteJobResult(
-            compute_filetypes_response(
-                dataset=self.dataset,
-                hf_endpoint=self.app_config.common.hf_endpoint,
-                hf_token=self.app_config.common.hf_token,
-            )
+    def compute(self) -> Iterator[JobResult]:
+        response_content, progress = compute_filetypes_response(
+            dataset=self.dataset,
+            hf_endpoint=self.app_config.common.hf_endpoint,
+            hf_token=self.app_config.common.hf_token,
         )
+        yield JobResult(response_content, progress=progress)

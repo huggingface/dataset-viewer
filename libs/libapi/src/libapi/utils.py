@@ -5,7 +5,7 @@ import logging
 import time
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import pyarrow as pa
 from datasets import Features
@@ -178,7 +178,7 @@ def try_backfill_dataset_then_raise(
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
     storage_clients: Optional[list[StorageClient]] = None,
-) -> None:
+) -> NoReturn:
     """
     Tries to backfill the dataset, and then raises an error.
     """
@@ -246,19 +246,19 @@ def get_cache_entry_from_step(
         `CacheEntry`: the cached record
     """
     try:
-        response = get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
+        return get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
     except CachedArtifactNotFoundError:
-        if not dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
-            try_backfill_dataset_then_raise(
-                processing_step_name=processing_step_name,
-                dataset=dataset,
-                hf_endpoint=hf_endpoint,
-                blocked_datasets=blocked_datasets,
-                hf_timeout_seconds=hf_timeout_seconds,
-                hf_token=hf_token,
-                storage_clients=storage_clients,
-            )
-    return response
+        if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
+            raise ResponseNotFoundError("Not found.")
+        try_backfill_dataset_then_raise(
+            processing_step_name=processing_step_name,
+            dataset=dataset,
+            hf_endpoint=hf_endpoint,
+            blocked_datasets=blocked_datasets,
+            hf_timeout_seconds=hf_timeout_seconds,
+            hf_token=hf_token,
+            storage_clients=storage_clients,
+        )
 
 
 Endpoint = Callable[[Request], Coroutine[Any, Any, Response]]

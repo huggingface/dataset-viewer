@@ -17,6 +17,7 @@ from libapi.duckdb import (
 from libapi.exceptions import (
     ApiError,
     ResponseNotFoundError,
+    SearchFeatureNotAvailableError,
     UnexpectedApiError,
     UnprocessableIndexError,
 )
@@ -34,7 +35,7 @@ from libapi.utils import (
 )
 from libcommon.constants import HF_FTS_SCORE, MAX_NUM_ROWS_PER_PAGE, ROW_IDX_COLUMN
 from libcommon.dtos import PaginatedResponse
-from libcommon.duckdb_utils import duckdb_connect, key_sql
+from libcommon.duckdb_utils import duckdb_connect, get_indexable_columns, key_sql
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
 from libcommon.storage import StrPath, clean_dir
@@ -191,6 +192,10 @@ def create_search_endpoint(
                         )
                     except EmptyParquetMetadataError:
                         raise ResponseNotFoundError("Not found.") from None
+                    features = Features.from_dict(content_parquet_metadata["features"])
+                    # the index of a split without string columns has no full-text search index to query
+                    if not get_indexable_columns(features):
+                        raise SearchFeatureNotAvailableError("The split does not have search feature enabled.")
                     index_file_location, partial = await get_index_file_location_and_build_if_missing(
                         duckdb_index_file_directory=duckdb_index_file_directory,
                         dataset=dataset,
@@ -206,7 +211,6 @@ def create_search_endpoint(
                         shared_index_directory=shared_index_directory,
                     )
                     # features must contain the row idx column for full_text_search
-                    features = Features.from_dict(content_parquet_metadata["features"])
                     features[ROW_IDX_COLUMN] = Value("int64")
                     columns = list(features.keys())
 

@@ -21,7 +21,7 @@ from libcommon.simple_cache import upsert_response
 from pytest import raises
 
 from libapi import utils
-from libapi.exceptions import ResponseNotReadyError
+from libapi.exceptions import ResponseNotFoundError, ResponseNotReadyError
 from libapi.utils import (
     get_cache_entry_from_step,
     get_json_api_error_response,
@@ -276,6 +276,20 @@ def test_get_cache_entry_from_step_no_cache_blocked(hf_endpoint: str) -> None:
                 hf_endpoint=hf_endpoint,
                 blocked_datasets=[dataset],
             )
+
+
+def test_get_cache_entry_from_step_no_cache_no_backfill(hf_endpoint: str) -> None:
+    with patch("libapi.utils.try_backfill_dataset_then_raise") as try_backfill:
+        with raises(ResponseNotFoundError):
+            get_cache_entry_from_step(
+                processing_step_name="dataset-split-names",
+                dataset="CyberHarem/dataset",
+                config=None,
+                split=None,
+                hf_endpoint=hf_endpoint,
+                blocked_datasets=[],
+            )
+        try_backfill.assert_not_called()
 
 
 def test_not_ready_response_is_a_503_with_retry_after() -> None:
