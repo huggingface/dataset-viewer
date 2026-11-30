@@ -495,7 +495,8 @@ def test_2767_delete_inexistent_configs(
         # ^ when the config names contain something else than "config_ok", the dataset should have been deleted in the cache,
         # and the first job should have been created again
         if should_be_recreated:
-            assert Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
+            # the job of dataset-config-names waits for the job of its parent dataset-init
+            assert Queue().has_pending_jobs(dataset=dataset, job_types=["dataset-init"])
             assert get_cache_entries_df(dataset=dataset).empty
         else:
             assert not Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
@@ -553,7 +554,8 @@ def test_2767_delete_inexistent_splits(
         # ^ when the split names contain something else than "split_ok", the dataset should have been deleted in the cache,
         # and the first job should have been created again
         if should_be_recreated:
-            assert Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
+            # the job of dataset-config-names waits for the job of its parent dataset-init
+            assert Queue().has_pending_jobs(dataset=dataset, job_types=["dataset-init"])
             assert get_cache_entries_df(dataset=dataset).empty
         else:
             assert not Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])

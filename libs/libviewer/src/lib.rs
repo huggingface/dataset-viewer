@@ -1,4 +1,5 @@
 mod dataset;
+mod hub;
 mod parquet;
 
 use arrow::pyarrow::IntoPyArrow;
@@ -17,7 +18,7 @@ create_exception!(libviewer, PyDatasetError, pyo3::exceptions::PyException);
 
 impl From<DatasetError> for PyErr {
     fn from(err: DatasetError) -> Self {
-        PyDatasetError::new_err(err.to_string())
+        PyDatasetError::new_err(hub::error_chain(&err))
     }
 }
 
@@ -126,6 +127,19 @@ impl PyDataset {
             })?;
 
             Ok((pyarrow_batches, files_to_index))
+        })
+    }
+
+    #[pyo3(signature = (limit=None, offset=None))]
+    fn scan_size<'py>(
+        &self,
+        py: Python<'py>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(this.dataset.scan_size(limit, offset).await?)
         })
     }
 

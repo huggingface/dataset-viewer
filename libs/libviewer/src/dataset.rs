@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -8,12 +9,14 @@ use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
 use object_store_opendal::OpendalStore;
 use opendal::services::Huggingface;
-use opendal::Operator;
 use thiserror::Error;
 use tokio::task;
 use url::Url;
 
-use crate::parquet::{read_batch_stream, read_metadata, write_metadata};
+use crate::hub::hub_operator;
+use crate::parquet::{
+    read_batch_stream, read_metadata, scan_size, scan_size_exceeded, write_metadata,
+};
 use crate::IndexedFile;
 
 #[derive(Error, Debug)]
@@ -45,6 +48,12 @@ pub enum DatasetError {
 
 type Result<T> = std::result::Result<T, DatasetError>;
 
+fn plan_size(plan: &[ParquetScan]) -> u64 {
+    plan.iter()
+        .map(|scan| scan_size(&scan.metadata, scan.offset, scan.limit))
+        .sum()
+}
+
 #[derive(Debug)]
 struct ParquetScan {
     file: IndexedFile,
@@ -58,8 +67,9 @@ impl ParquetScan {
         &self,
         data_store: Arc<dyn ObjectStore>,
         scan_size_limit: u64,
+        arrow_bytes: Arc<AtomicU64>,
     ) -> Result<Vec<RecordBatch>> {
-        let stream = read_batch_stream(
+        let mut stream = std::pin::pin!(read_batch_stream(
             data_store,
             self.file.path.clone(),
             self.metadata.clone(),
@@ -67,8 +77,19 @@ impl ParquetScan {
             self.limit,
             scan_size_limit,
             self.file.size,
-        )?;
-        Ok(stream.try_collect::<Vec<_>>().await?)
+        )?);
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            // nested lists of structs and dictionary strings can decode to tens of times their parquet
+            // size, which no metadata tells: the decoded batches are counted as they arrive
+            let batch_bytes = batch.get_array_memory_size() as u64;
+            let total = arrow_bytes.fetch_add(batch_bytes, Ordering::Relaxed) + batch_bytes;
+            if total > scan_size_limit {
+                return Err(scan_size_exceeded(total, scan_size_limit).into());
+            }
+            batches.push(batch);
+        }
+        Ok(batches)
     }
 }
 
@@ -115,7 +136,7 @@ impl Dataset {
         if let Some(endpoint) = hf_endpoint {
             builder = builder.endpoint(endpoint);
         }
-        let operator = Operator::new(builder)?;
+        let operator = hub_operator(builder)?;
         let data_store = Arc::new(OpendalStore::new(operator));
 
         // Initialize the metadata store from the given URI, usually a local directory
@@ -244,6 +265,11 @@ impl Dataset {
         Ok(indexed_files)
     }
 
+    /// Returns the number of bytes a scan decodes, from the metadata only: see `scan_size`.
+    pub async fn scan_size(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {
+        Ok(plan_size(&self.plan(limit, offset).await?))
+    }
+
     pub async fn scan(
         &self,
         limit: Option<u64>,
@@ -256,6 +282,12 @@ impl Dataset {
         // 4. collect the record batches into a single vector
 
         let plan = self.plan(limit, offset).await?;
+        // each file is read in parallel with its own reader: the limit is checked on the whole scan
+        // before reading anything, or many files just under the limit add up to many times the limit
+        let num_bytes = plan_size(&plan);
+        if num_bytes > scan_size_limit {
+            return Err(scan_size_exceeded(num_bytes, scan_size_limit).into());
+        }
         let files_to_index = plan
             .iter()
             .filter_map(|scan| {
@@ -267,9 +299,12 @@ impl Dataset {
             })
             .collect();
 
+        // shared by the files of the scan, which are read in parallel
+        let arrow_bytes = Arc::new(AtomicU64::new(0));
         let tasks = plan.into_iter().map(|scan| {
             let data_store = self.data_store.clone();
-            task::spawn(async move { scan.execute(data_store, scan_size_limit).await })
+            let arrow_bytes = arrow_bytes.clone();
+            task::spawn(async move { scan.execute(data_store, scan_size_limit, arrow_bytes).await })
         });
         let results = future::try_join_all(tasks).await?;
         let batches = results

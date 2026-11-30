@@ -14,6 +14,7 @@ from typing import Any, Optional, Union
 
 import orjson
 from filelock import FileLock
+from libcommon.dtos import JobInfo, Priority
 from libcommon.queue.jobs import Queue
 from libcommon.utils import get_datetime, get_duration
 from mirakuru import OutputExecutor, ProcessExitedWithError, TCPExecutor
@@ -22,7 +23,7 @@ from worker import start_web_app, start_worker_loop
 from worker.config import AppConfig, UvicornConfig
 from worker.job_manager import JobManager
 from worker.job_runner_factory import JobRunnerFactory
-from worker.loop import WorkerState
+from worker.loop import WorkerState, get_max_job_duration_seconds
 
 START_WORKER_LOOP_PATH = start_worker_loop.__file__
 START_WEB_APP_PATH = start_web_app.__file__
@@ -31,6 +32,9 @@ START_WEB_APP_PATH = start_web_app.__file__
 # CPU-throttled worker, where the imports alone can take tens of seconds: timing out here
 # exits the container, so a value that is too low turns a slow start into a crash loop.
 WEB_APP_STARTUP_TIMEOUT_SECONDS = 60
+# When the jobs run in a child process, the loop kills a long job itself and goes on with the next one. The executor
+# stops the whole loop only if the job is still running after this margin: the loop is stuck.
+STUCK_LOOP_MARGIN_SECONDS = 10 * 60
 
 
 async def every(
@@ -54,6 +58,30 @@ class BadWorkerState(RuntimeError):
     """Raised when the worker state from the worker read by the executor is not valid."""
 
     pass
+
+
+def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
+    return None if value is None else datetime.fromisoformat(value)
+
+
+def _parse_job_info(job_info: Optional[dict[str, Any]]) -> Optional[JobInfo]:
+    """Give back the types of the job info that the loop wrote as JSON: the job manager computes durations from the
+    dates of the job, and the queue compares its priority."""
+    if job_info is None:
+        return None
+    parsed = JobInfo(
+        job_id=job_info["job_id"],
+        type=job_info["type"],
+        params=job_info["params"],
+        priority=Priority(job_info["priority"]),
+        difficulty=job_info["difficulty"],
+        started_at=_parse_datetime(job_info["started_at"]),
+    )
+    if "created_at" in job_info:
+        parsed["created_at"] = _parse_datetime(job_info["created_at"])
+    if "first_job_created_at" in job_info:
+        parsed["first_job_created_at"] = _parse_datetime(job_info["first_job_created_at"])
+    return parsed
 
 
 class WorkerExecutor:
@@ -179,7 +207,7 @@ class WorkerExecutor:
                 with open(worker_state_file_path, "rb") as worker_state_f:
                     worker_state = orjson.loads(worker_state_f.read())
                     return WorkerState(
-                        current_job_info=worker_state.get("current_job_info"),
+                        current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
                     )
             except (orjson.JSONDecodeError, KeyError) as err:
@@ -217,12 +245,14 @@ class WorkerExecutor:
         if worker_state and worker_state["current_job_info"]:
             long_job = worker_state["current_job_info"]
             last_updated = worker_state["last_updated"]
-            coefficient = 10 if long_job["params"]["dataset"] == "cerebras/SlimPajama-627B" else 1
-            if last_updated + timedelta(seconds=coefficient * self.max_job_duration_seconds) <= get_datetime():
+            max_duration_seconds = get_max_job_duration_seconds(long_job, self.max_job_duration_seconds)
+            if self.app_config.worker.kill_job_memory_pct > 0:
+                max_duration_seconds += STUCK_LOOP_MARGIN_SECONDS
+            if last_updated + timedelta(seconds=max_duration_seconds) <= get_datetime():
                 _duration_seconds = int(get_duration(last_updated))
                 logging.warning(
                     f"Job {long_job} exceeded maximum duration of"
-                    f" {self.max_job_duration_seconds} seconds ({_duration_seconds} seconds)."
+                    f" {max_duration_seconds} seconds ({_duration_seconds} seconds)."
                 )
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
@@ -230,8 +260,7 @@ class WorkerExecutor:
                     logging.info(f"Killing a long job. Job info = {long_job}")
                     job_runner = self.job_runner_factory.create_job_runner(long_job)
                     job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
-                    message = "Job manager was killed while running this job (job exceeded maximum duration)."
-                    job_manager.set_exceeded_maximum_duration(message=message)
+                    job_manager.set_exceeded_maximum_duration()
 
     def _is_executor_alive(self, executor: Union[OutputExecutor, TCPExecutor], name: str) -> bool:
         """raise an error if the executor crashed"""

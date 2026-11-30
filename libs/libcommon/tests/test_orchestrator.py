@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import datetime, timedelta
 from http import HTTPStatus
+from typing import Any, Optional, Union
+from unittest.mock import MagicMock, patch
 
 import pytest
+from bson import ObjectId
+from huggingface_hub.errors import HfHubHTTPError
+from prometheus_client import REGISTRY
 
-from libcommon.dtos import JobOutput, JobResult, Priority, Status
+from libcommon.constants import DATASET_CONFIG_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND
+from libcommon.dtos import JobInfo, JobOutput, JobResult, Priority, Status
 from libcommon.orchestrator import (
     AfterJobPlan,
+    DeleteDatasetDuckdbRefBranchTask,
+    DeleteDatasetParquetRefBranchTask,
     finish_job,
     get_failed_runs,
     has_pending_ancestor_jobs,
@@ -23,8 +32,10 @@ from libcommon.simple_cache import (
     CachedResponseDocument,
     get_response_metadata,
     has_some_cache,
+    upsert_response,
     upsert_response_params,
 )
+from libcommon.utils import get_datetime
 
 from .utils import (
     ARTIFACT_CA_1,
@@ -38,17 +49,22 @@ from .utils import (
     ARTIFACT_DH,
     ARTIFACT_SA_1_1,
     ARTIFACT_SA_1_2,
+    CONFIG_NAME_1,
     CONFIG_NAMES_CONTENT,
     DATASET_NAME,
     DIFFICULTY,
     JOB_RUNNER_VERSION,
+    OTHER_REVISION_NAME,
     PROCESSING_GRAPH_FAN_IN_OUT,
     PROCESSING_GRAPH_GENEALOGY,
     PROCESSING_GRAPH_ONE_STEP,
     PROCESSING_GRAPH_PARALLEL,
+    PROCESSING_GRAPH_TWO_STEPS,
     REVISION_NAME,
+    SPLIT_NAMES_CONTENT,
     STEP_CB,
     STEP_DA,
+    STEP_DB,
     STEP_DC,
     STEP_DD,
     artifact_id_to_job_info,
@@ -196,7 +212,8 @@ def test_finish_job(
     assert cached_response.progress == 1.0
     assert cached_response.job_runner_version == JOB_RUNNER_VERSION
     assert cached_response.dataset_git_revision == REVISION_NAME
-    assert cached_response.job_created_at == job_info.get("created_at")
+    queued_at = ObjectId(job_info["job_id"]).generation_time  # type: ignore[attr-defined]
+    assert cached_response.job_created_at == queued_at.replace(tzinfo=None)
     assert cached_response.job_started_at == job_info["started_at"]
     assert cached_response.first_job_created_at == job_info.get("first_job_created_at")
     assert cached_response.job_created_at is not None and cached_response.first_job_created_at is not None
@@ -212,6 +229,35 @@ def test_finish_job(
     assert waiting_jobs.count() == len(artifacts_to_create)
     assert {job.type for job in waiting_jobs} == {Artifact.parse_id(artifact)[4] for artifact in artifacts_to_create}
     assert all(job.first_job_created_at == cached_response.first_job_created_at for job in waiting_jobs)
+
+
+def test_finish_job_plans_the_next_jobs_before_the_job_leaves_the_queue() -> None:
+    # the API answers that a response does not exist when it finds no pending job that could create it: the next jobs
+    # must be in the queue when the finished job leaves it
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type=STEP_DA,
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    job_info = Queue().start_job()
+    waiting_jobs_when_the_job_leaves: list[int] = []
+    finish_queue_job = Queue.finish_job
+
+    def count_the_waiting_jobs_then_finish(queue: Queue, job_id: str) -> Optional[Priority]:
+        waiting_jobs_when_the_job_leaves.append(
+            JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING).count()
+        )
+        return finish_queue_job(queue, job_id=job_id)
+
+    with patch.object(Queue, "finish_job", count_the_waiting_jobs_then_finish):
+        finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_GENEALOGY)
+
+    assert waiting_jobs_when_the_job_leaves == [1]
+    assert JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED).count() == 0
 
 
 def test_finish_job_of_a_retried_step_passes_on_the_original_start() -> None:
@@ -242,6 +288,121 @@ def test_finish_job_of_a_retried_step_passes_on_the_original_start() -> None:
 
     child_jobs = JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)
     assert [job.first_job_created_at for job in child_jobs] == [original_start]
+
+
+def test_finish_job_preview_steps_keep_the_queue_place() -> None:
+    # on the real graph, config names triggers split names (a preview step) and the Parquet conversion
+    queued_at = datetime(2026, 1, 1)
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    JobDocument.objects(dataset=DATASET_NAME).update(created_at=queued_at)
+    job_info = Queue().start_job()
+    output = JobOutput(
+        content=CONFIG_NAMES_CONTENT, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0
+    )
+    save_job_result(
+        JobResult(
+            job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=True, output=output, duration=1
+        ),
+        failed_runs=0,
+    )
+    finish_job(job_info=job_info, shortcut_jobs_by_key={})
+
+    child_jobs = JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)
+    split_names_jobs = [job for job in child_jobs if job.type == "config-split-names"]
+    parquet_jobs = [job for job in child_jobs if job.type == "config-parquet-and-info"]
+    # only the first config keeps the place, which is enough for a preview
+    assert [job.created_at == queued_at for job in split_names_jobs] == [True] + [False] * (len(split_names_jobs) - 1)
+    assert parquet_jobs and all(job.created_at > queued_at for job in parquet_jobs)
+
+
+def test_finish_job_high_preview_job_only_rushes_the_preview_path() -> None:
+    # on the real graph, config names triggers split names (a preview step) and the Parquet conversion
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.HIGH,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+
+    priorities = {job.type: job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
+    assert priorities["config-split-names"] == Priority.HIGH
+    assert priorities["config-parquet-and-info"] == Priority.NORMAL
+
+
+def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:
+    output = JobOutput(content=content, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0)
+    save_job_result(
+        JobResult(
+            job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=True, output=output, duration=1
+        ),
+        failed_runs=0,
+    )
+    finish_job(job_info=job_info, shortcut_jobs_by_key={})
+
+
+def test_finish_job_dataset_split_names_keeps_the_queue_place() -> None:
+    # on the real graph, config names queues dataset-split-names at the back of the line; when split names finishes,
+    # that waiting job is replaced by one that keeps the place, since the Hub needs it to show the preview
+    queued_at = datetime(2026, 1, 1)
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    JobDocument.objects(dataset=DATASET_NAME).update(created_at=queued_at)
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+    [dataset_split_names_job] = JobDocument.objects(dataset=DATASET_NAME, type="dataset-split-names")
+    assert dataset_split_names_job.created_at > queued_at
+
+    split_names_job_info = Queue().start_job()
+    assert split_names_job_info["type"] == "config-split-names"
+    finish_with_content(split_names_job_info, SPLIT_NAMES_CONTENT)
+
+    jobs = JobDocument.objects(dataset=DATASET_NAME, type="dataset-split-names", status=Status.WAITING)
+    assert [job.created_at for job in jobs] == [queued_at]
+
+
+def test_finish_job_rerun_after_parquet_joins_the_back() -> None:
+    # on the real graph, config-info (after the Parquet conversion) also triggers split names
+    queued_at = datetime(2026, 1, 1)
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=CONFIG_NAME_1,
+        split=None,
+        job_type="config-info",
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    JobDocument.objects(dataset=DATASET_NAME).update(created_at=queued_at)
+    job_info = Queue().start_job()
+    output = JobOutput(content={}, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0)
+    save_job_result(
+        JobResult(
+            job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=True, output=output, duration=1
+        ),
+        failed_runs=0,
+    )
+    finish_job(job_info=job_info, shortcut_jobs_by_key={})
+
+    split_names_jobs = JobDocument.objects(dataset=DATASET_NAME, type="config-split-names", status=Status.WAITING)
+    assert [job.created_at > queued_at for job in split_names_jobs] == [True]
 
 
 @pytest.mark.parametrize(
@@ -439,6 +600,23 @@ def test_remove_dataset() -> None:
     assert has_some_cache(dataset=DATASET_NAME) is False
 
 
+@pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])
+@pytest.mark.parametrize("status_code,raises", [(500, False), (503, False), (403, True)])
+def test_delete_ref_branch_server_error(
+    task_class: type[Union[DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask]],
+    status_code: int,
+    raises: bool,
+) -> None:
+    error = HfHubHTTPError("error", response=MagicMock(status_code=status_code, headers={}))
+    task = task_class(dataset=DATASET_NAME, committer_hf_token="token")
+    with patch("libcommon.orchestrator.HfApi.delete_branch", side_effect=error):
+        if raises:
+            with pytest.raises(HfHubHTTPError):
+                task.run()
+        else:
+            assert task.run().num_deleted_ref_branches == 0
+
+
 def assert_failed_runs(failed_runs: int) -> None:
     cached_entry_metadata = get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)
     assert cached_entry_metadata is not None
@@ -446,7 +624,9 @@ def assert_failed_runs(failed_runs: int) -> None:
     assert CachedResponseDocument.objects().count() == 1
 
 
-def run_job(revision: str, http_status: HTTPStatus) -> None:
+def run_job(
+    revision: str, http_status: HTTPStatus, error_code: Optional[str] = None, difficulty: int = DIFFICULTY
+) -> None:
     Queue().add_job(
         dataset=DATASET_NAME,
         revision=revision,
@@ -454,7 +634,7 @@ def run_job(revision: str, http_status: HTTPStatus) -> None:
         split=None,
         job_type=STEP_DA,
         priority=Priority.NORMAL,
-        difficulty=DIFFICULTY,
+        difficulty=difficulty,
     )
     job_info = Queue().start_job()
     job_result = JobResult(
@@ -464,7 +644,7 @@ def run_job(revision: str, http_status: HTTPStatus) -> None:
         output=JobOutput(
             content=CONFIG_NAMES_CONTENT,
             http_status=http_status,
-            error_code=None,
+            error_code=error_code,
             details=None,
             progress=1.0,
         ),
@@ -504,3 +684,144 @@ def test_upsert_response_failed_runs() -> None:
     # overwrite cache record with success result and new revision
     run_job(second_revision, HTTPStatus.OK)
     assert_failed_runs(1)
+
+
+def test_a_memory_kill_sets_a_min_difficulty_kept_across_revisions_and_successes() -> None:
+    run_job(REVISION_NAME, HTTPStatus.NOT_IMPLEMENTED, "JobManagerExceededMaximumMemoryError", difficulty=60)
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] == 71
+    run_job(OTHER_REVISION_NAME, HTTPStatus.OK)
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] == 71
+    run_job(REVISION_NAME, HTTPStatus.INTERNAL_SERVER_ERROR, "StreamingRowsError")
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] == 71
+
+
+@pytest.mark.parametrize("difficulty,expected", [(20, 41), (40, 41), (41, 71), (70, 71), (71, 100), (100, 100)])
+def test_a_memory_kill_sends_the_next_jobs_to_the_next_worker_size(difficulty: int, expected: int) -> None:
+    run_job(REVISION_NAME, HTTPStatus.NOT_IMPLEMENTED, "JobManagerExceededMaximumMemoryError", difficulty=difficulty)
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] == expected
+
+
+def test_other_errors_set_no_min_difficulty() -> None:
+    run_job(REVISION_NAME, HTTPStatus.NOT_IMPLEMENTED, "JobManagerCrashedError")
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] is None
+
+
+def test_finish_job_plans_the_children_with_their_min_difficulty() -> None:
+    # the child DB of DA was killed for memory, then succeeded on a bigger worker, on older revisions
+    upsert_response(
+        kind=STEP_DB,
+        dataset=DATASET_NAME,
+        dataset_git_revision=OTHER_REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+        min_difficulty=90,
+    )
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type=STEP_DA,
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    job_info = Queue().start_job()
+    finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+
+    assert JobDocument.objects(dataset=DATASET_NAME, type=STEP_DB).get().difficulty == 90
+
+
+def get_time_to_first_preview_sample(suffix: str) -> float:
+    return REGISTRY.get_sample_value(f"time_to_first_preview_seconds_{suffix}") or 0.0
+
+
+def save_config_names(revision: str, first_job_created_at: datetime) -> None:
+    upsert_response(
+        kind=DATASET_CONFIG_NAMES_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=revision,
+        content=CONFIG_NAMES_CONTENT,
+        http_status=HTTPStatus.OK,
+        first_job_created_at=first_job_created_at,
+    )
+
+
+def save_first_rows(
+    split: str,
+    first_job_created_at: Optional[datetime],
+    revision: str = REVISION_NAME,
+    http_status: HTTPStatus = HTTPStatus.OK,
+) -> None:
+    job_info = JobInfo(
+        job_id=str(ObjectId()),
+        type=SPLIT_HAS_PREVIEW_KIND,
+        params={"dataset": DATASET_NAME, "revision": revision, "config": CONFIG_NAME_1, "split": split},
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+        started_at=None,
+        first_job_created_at=first_job_created_at,
+    )
+    output = JobOutput(
+        content={},
+        http_status=http_status,
+        error_code=None if http_status == HTTPStatus.OK else "UnexpectedError",
+        details=None,
+        progress=1.0,
+    )
+    save_job_result(
+        JobResult(
+            job_info=job_info,
+            job_runner_version=JOB_RUNNER_VERSION,
+            is_success=http_status == HTTPStatus.OK,
+            output=output,
+            duration=1,
+        ),
+        failed_runs=0,
+    )
+
+
+def test_time_to_first_preview_is_measured_once_per_revision() -> None:
+    first_job_created_at = get_datetime().replace(tzinfo=None, microsecond=0) - timedelta(seconds=100)
+    save_config_names(REVISION_NAME, first_job_created_at)
+    count, total = get_time_to_first_preview_sample("count"), get_time_to_first_preview_sample("sum")
+
+    save_first_rows("split1", first_job_created_at, http_status=HTTPStatus.INTERNAL_SERVER_ERROR)
+    assert get_time_to_first_preview_sample("count") == count
+
+    # the preview is visible once a split-first-rows succeeds
+    save_first_rows("split1", first_job_created_at)
+    assert get_time_to_first_preview_sample("count") == count + 1
+    assert 100 <= get_time_to_first_preview_sample("sum") - total < 160
+
+    # the other splits, and the recomputes, are not measured
+    save_first_rows("split2", first_job_created_at)
+    save_first_rows("split1", first_job_created_at)
+    assert get_time_to_first_preview_sample("count") == count + 1
+
+    # the next revision is measured again
+    next_first_job_created_at = first_job_created_at + timedelta(seconds=50)
+    save_config_names(OTHER_REVISION_NAME, next_first_job_created_at)
+    save_first_rows("split1", next_first_job_created_at, revision=OTHER_REVISION_NAME)
+    assert get_time_to_first_preview_sample("count") == count + 2
+
+
+@pytest.mark.parametrize(
+    "config_names_revision,first_rows_first_job_created_at",
+    [
+        # the entries were moved to the revision by a smart update, nothing is recomputed
+        (REVISION_NAME, None),
+        # the job was planned later, by the backfill, not when the revision was set
+        (REVISION_NAME, datetime(2026, 1, 2)),
+        # the job of an old revision finished after the next revision was set
+        (OTHER_REVISION_NAME, datetime(2026, 1, 1)),
+    ],
+)
+def test_time_to_first_preview_is_not_measured(
+    config_names_revision: str, first_rows_first_job_created_at: Optional[datetime]
+) -> None:
+    save_config_names(config_names_revision, datetime(2026, 1, 1))
+    count = get_time_to_first_preview_sample("count")
+
+    save_first_rows("split1", first_rows_first_job_created_at)
+
+    assert get_time_to_first_preview_sample("count") == count

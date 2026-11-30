@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from unittest.mock import patch
 
 from datasets import Dataset
 
 from libcommon.dtos import JobInfo, Priority, RowsContent
-from libcommon.orchestrator import DatasetBackfillPlan, SmartDatasetUpdatePlan
+from libcommon.orchestrator import CreateJobsTask, DatasetBackfillPlan, SmartDatasetUpdatePlan, finish_job
 from libcommon.processing_graph import Artifact, ProcessingGraph
-from libcommon.queue.jobs import Queue
+from libcommon.queue.jobs import EmptyQueueError, Queue
 from libcommon.simple_cache import upsert_response
 from libcommon.storage_client import StorageClient
 from libcommon.viewer_utils.rows import GetRowsContent
@@ -291,7 +291,11 @@ def assert_dataset_backfill_plan(
     tasks: list[str],
     config_names: Optional[list[str]] = None,
     split_names_in_first_config: Optional[list[str]] = None,
+    jobs_to_create: Optional[list[str]] = None,
 ) -> None:
+    """With jobs_to_create, the CreateJobs task is derived from it: tasks lists the other tasks only."""
+    if jobs_to_create:
+        tasks = [*tasks, f"CreateJobs,{len(jobs_to_create)}"]
     if config_names is not None:
         assert_equality(dataset_backfill_plan.dataset_state.config_names, config_names, context="config_names")
         assert_equality(
@@ -312,6 +316,17 @@ def assert_dataset_backfill_plan(
         context="queue_status",
     )
     assert_equality(dataset_backfill_plan.as_response(), sorted(tasks), context="tasks")
+    if jobs_to_create is not None:
+        assert_equality(
+            sorted(
+                job_info_to_artifact_id(job_info)
+                for task in dataset_backfill_plan.tasks
+                if isinstance(task, CreateJobsTask)
+                for job_info in task.job_infos
+            ),
+            sorted(jobs_to_create),
+            context="jobs_to_create",
+        )
 
 
 def assert_smart_dataset_update_plan(
@@ -341,6 +356,7 @@ def put_cache(
     use_old_job_runner_version: Optional[bool] = False,
     updated_at: Optional[datetime] = None,
     failed_runs: int = 0,
+    min_difficulty: Optional[int] = None,
 ) -> None:
     if not config:
         if not step.startswith("dataset-"):
@@ -376,23 +392,27 @@ def put_cache(
         error_code=error_code,
         updated_at=updated_at,
         failed_runs=failed_runs,
+        min_difficulty=min_difficulty,
     )
 
 
 @contextmanager
 def put_diff(
-    diff: str,
+    diff: Union[str, Iterable[bytes]],
     dataset: str = DATASET_NAME,
     revision: str = REVISION_NAME,
 ) -> Iterator[None]:
-    original_get_diff = SmartDatasetUpdatePlan.get_diff
+    """Mock the diff of the commit, as a string or as chunks of bytes."""
+    original_get_diff_chunks = SmartDatasetUpdatePlan.get_diff_chunks
+    diff_chunks = [diff.encode("utf-8")] if isinstance(diff, str) else diff
 
-    def mock_get_diff(self: SmartDatasetUpdatePlan) -> str:
+    def mock_get_diff_chunks(self: SmartDatasetUpdatePlan) -> Iterator[bytes]:
         if self.dataset == dataset and self.revision == revision:
-            return diff
-        return original_get_diff(self)
+            yield from diff_chunks
+        else:
+            yield from original_get_diff_chunks(self)
 
-    with patch.object(SmartDatasetUpdatePlan, "get_diff", mock_get_diff):
+    with patch.object(SmartDatasetUpdatePlan, "get_diff_chunks", mock_get_diff_chunks):
         yield
 
 
@@ -427,7 +447,8 @@ def put_readme(
             yield
 
 
-def process_next_job() -> None:
+def process_next_job(processing_graph: Optional[ProcessingGraph] = None) -> JobInfo:
+    """Process the next job. With a processing graph, finish it like the workers do: it creates the jobs of its children."""
     job_info = Queue().start_job()
     put_cache(
         step=job_info["type"],
@@ -436,17 +457,21 @@ def process_next_job() -> None:
         config=job_info["params"]["config"],
         split=job_info["params"]["split"],
     )
-    Queue().finish_job(job_id=job_info["job_id"])
+    if processing_graph is None:
+        Queue().finish_job(job_id=job_info["job_id"])
+    else:
+        finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=processing_graph)
+    return job_info
 
 
-def process_all_jobs() -> None:
-    runs = 100
-    try:
-        while runs > 0:
-            runs -= 1
-            process_next_job()
-    except Exception:
-        return
+def process_all_jobs(processing_graph: Optional[ProcessingGraph] = None) -> None:
+    """Process the jobs until the queue is empty (see process_next_job for processing_graph)."""
+    for _ in range(100):
+        try:
+            process_next_job(processing_graph=processing_graph)
+        except EmptyQueueError:
+            return
+    raise ValueError("Too many jobs")
 
 
 def compute_all(
@@ -484,6 +509,16 @@ def artifact_id_to_job_info(artifact_id: str) -> JobInfo:
         priority=Priority.NORMAL,
         difficulty=DIFFICULTY,
         started_at=None,
+    )
+
+
+def job_info_to_artifact_id(job_info: JobInfo) -> str:
+    return Artifact.get_id(
+        dataset=job_info["params"]["dataset"],
+        revision=job_info["params"]["revision"],
+        config=job_info["params"]["config"],
+        split=job_info["params"]["split"],
+        processing_step_name=job_info["type"],
     )
 
 

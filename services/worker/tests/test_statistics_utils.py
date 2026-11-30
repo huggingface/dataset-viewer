@@ -237,6 +237,7 @@ def test_float_statistics(
         "int__large_values_column",
         "int__only_one_value_column",
         "int__only_one_value_null_column",
+        "int__two_adjacent_values_column",
     ],
 )
 def test_int_statistics(
@@ -291,6 +292,21 @@ def test_string_statistics(
         assert expected == computed
 
 
+def test_string_statistics_with_null_byte_labels() -> None:
+    data = pl.DataFrame({"col": ["a\x00b"] * 3 + ["a\ufffdb"] * 2 + ["c"] * 5 + [None] * 2})
+    computed = StringColumn(feature_name="col").compute_statistics(data=data)
+    assert computed["frequencies"] == {"a\ufffdb": 5, "c": 5}
+    assert computed["nan_count"] == 2
+
+
+def test_class_label_statistics_with_null_byte_names() -> None:
+    data = pl.DataFrame({"col": [0, 0, 1, NO_LABEL_VALUE]})
+    computed = ClassLabelColumn(
+        feature_name="col", feature_dict={"_type": "ClassLabel", "names": ["a\x00b", "c"]}
+    ).compute_statistics(data=data)
+    assert computed["frequencies"] == {"a\ufffdb": 2, "c": 1}
+
+
 @pytest.mark.parametrize(
     "column_name",
     [
@@ -322,6 +338,7 @@ def test_class_label_statistics(
         "list__int_column",
         "list__int_null_column",
         "list__int_all_null_column",
+        "list__int_two_adjacent_lengths_column",
         "list__string_column",
         "list__string_null_column",
         "list__string_all_null_column",
@@ -398,7 +415,7 @@ def test_audio_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["audio_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store audio as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = AudioColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -409,7 +426,7 @@ def test_audio_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(audio["path"], "rb").read() if audio else None for audio in audios]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = AudioColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -437,7 +454,7 @@ def test_video_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["video_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store audio as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = VideoColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -448,7 +465,7 @@ def test_video_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(video["path"], "rb").read() if video else None for video in videos]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = VideoColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -474,7 +491,7 @@ def test_image_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["image_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store image as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = ImageColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -485,7 +502,7 @@ def test_image_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(image["path"], "rb").read() if image else None for image in images]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = ImageColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])

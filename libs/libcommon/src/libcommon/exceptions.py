@@ -101,6 +101,7 @@ CacheableErrorCode = Literal[
     "InfoError",
     "JobManagerCrashedError",
     "JobManagerExceededMaximumDurationError",
+    "JobManagerExceededMaximumMemoryError",
     "LockedDatasetTimeoutError",
     "MissingSpawningTokenError",
     "NoSupportedFeaturesError",
@@ -118,6 +119,7 @@ CacheableErrorCode = Literal[
     "PreviousStepStatusError",
     "PreviousStepStillProcessingError",
     "PolarsParquetReadError",
+    "ResponseNotStorableError",
     "RetryableConfigNamesError",
     "RowsPostProcessingError",
     "SplitsNamesError",
@@ -160,7 +162,7 @@ class ConfigNamesError(CacheableError):
     """The config names could not be fetched."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "ConfigNamesError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "ConfigNamesError", cause, True)
 
 
 class ConfigNotFoundError(CacheableError):
@@ -187,21 +189,21 @@ class DataFilesNotFoundError(CacheableError):
     """No (supported) data files found."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DataFilesNotFoundError", cause, False)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DataFilesNotFoundError", cause, False)
 
 
 class DatasetGenerationError(CacheableError):
     """The dataset generation failed."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DatasetGenerationError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DatasetGenerationError", cause, True)
 
 
 class DatasetGenerationCastError(CacheableError):
     """The dataset generation failed because of a cast error."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DatasetGenerationCastError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DatasetGenerationCastError", cause, True)
 
 
 class DatasetNotFoundError(CacheableError):
@@ -262,7 +264,7 @@ class EmptyDatasetError(CacheableError):
     """The dataset has no data."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "EmptyDatasetError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "EmptyDatasetError", cause, True)
 
 
 class ExternalServerError(CacheableError):
@@ -290,9 +292,7 @@ class FileFormatMismatchBetweenSplitsError(CacheableError):
     """Couldn't infer the same data file format for all splits."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(
-            message, HTTPStatus.INTERNAL_SERVER_ERROR, "FileFormatMismatchBetweenSplitsError", cause, False
-        )
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "FileFormatMismatchBetweenSplitsError", cause, False)
 
 
 class FileSystemError(CacheableError):
@@ -337,6 +337,19 @@ class JobManagerExceededMaximumDurationError(CacheableError):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             code="JobManagerExceededMaximumDurationError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class JobManagerExceededMaximumMemoryError(CacheableError):
+    """The job runner was killed because the job used too much memory."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="JobManagerExceededMaximumMemoryError",
             cause=cause,
             disclose_cause=False,
         )
@@ -424,7 +437,7 @@ class PreviousStepStillProcessingError(CacheableError):
     """The previous steps are still being processed."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "PreviousStepStillProcessingError", cause, False)
+        super().__init__(message, HTTPStatus.SERVICE_UNAVAILABLE, "PreviousStepStillProcessingError", cause, False)
 
 
 class RetryableConfigNamesError(CacheableError):
@@ -503,6 +516,19 @@ class TooBigContentError(CacheableError):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             code="TooBigContentError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class ResponseNotStorableError(CacheableError):
+    """The response could not be stored in the cache database."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="ResponseNotStorableError",
             cause=cause,
             disclose_cause=False,
         )

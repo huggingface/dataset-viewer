@@ -1,3 +1,4 @@
+import logging
 import tempfile
 from pathlib import Path
 from textwrap import dedent
@@ -46,21 +47,25 @@ LOAD_FTS_COMMAND = "LOAD 'fts';"
 DISABLE_EXTERNAL_ACCESS_COMMAND = "SET enable_external_access=false;"
 SET_ALLOWED_PATHS_COMMAND = "SET allowed_paths={allowed_paths};"
 LOCK_CONFIG_COMMAND = "SET lock_configuration=true;"
-# DuckDB starts one thread per CPU for each connection, and the search service opens many connections at once
-DUCKDB_BUILD_THREADS = 8
-DUCKDB_TOKENIZE_THREADS = 1  # the tokenize jobs already run in parallel, one connection each
+# By default each DuckDB connection takes one thread per CPU and 80% of the memory, and the search service opens many at
+# once: cap them, and let DuckDB spill to disk past the memory cap (the tokenize jobs already run in parallel)
+DUCKDB_BUILD_CONFIG = {"threads": 8, "memory_limit": "16GB"}
+DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "memory_limit": "2GB"}
+DUCKDB_TOKENIZE_JOBS = 8  # tokenize jobs run at once: 8 x 2GB keeps a build within its 16GB, like the other phases
 SET_EXTENSIONS_DIRECTORY_COMMAND = "SET extension_directory={directory};"
 
 CREATE_INDEX_COMMAND = (
     f"PRAGMA create_fts_index('data', '{ROW_IDX_COLUMN}', {{columns}}, stemmer='{{stemmer}}', overwrite=1);"
 )
+# union_by_name: the parquet files of a split can have different schemas (a column missing from one file, a string column
+# that is all null in another), which DuckDB refuses when it reads them by position
 CREATE_TABLE_COMMAND_FROM_LIST_OF_PARQUET_FILES = (
-    "CREATE OR REPLACE TABLE data AS SELECT {columns} FROM read_parquet({source});"
+    "CREATE OR REPLACE TABLE data AS SELECT {columns} FROM read_parquet({source}, union_by_name=true);"
 )
 CREATE_TRANSFORMED_DF_TABLE_COMMAND = "CREATE TABLE transformed_df_table AS (SELECT * FROM transformed_df);"
 CREATE_TABLE_JOIN_WITH_TRANSFORMED_DATA_COMMAND_FROM_LIST_OF_PARQUET_FILES = """
     CREATE OR REPLACE TABLE data AS
-    SELECT {columns}, transformed_df_table.* FROM read_parquet({source})
+    SELECT {columns}, transformed_df_table.* FROM read_parquet({source}, union_by_name=true)
     POSITIONAL JOIN transformed_df_table;
 """
 CREATE_SEQUENCE_COMMAND = "CREATE OR REPLACE SEQUENCE serial START 0 MINVALUE 0;"
@@ -142,7 +147,7 @@ def compute_length_column(
     dtype: LengthDtype,
 ) -> pl.DataFrame:
     column_class = ListColumn if dtype == "list" else StringColumn
-    df = pl.read_parquet(parquet_paths, columns=[column_name])
+    df = pl.read_parquet(parquet_paths, columns=[column_name], missing_columns="insert")
     lengths_column_name = f"{column_name}.length"
     lengths_df: pl.DataFrame = column_class(feature_name=column_name).compute_transformed_data(df)
     if target_df is None:
@@ -271,13 +276,12 @@ def create_index(
         return out
 
     with tempfile.TemporaryDirectory(suffix=".duckdb") as tmp_dir:
-        with duckdb_connect(
-            database=database, extensions_directory=extensions_directory, config={"threads": DUCKDB_BUILD_THREADS}
-        ) as con:
+        build_config = {**DUCKDB_BUILD_CONFIG, "temp_directory": f"{tmp_dir}/spill"}
+        with duckdb_connect(database=database, extensions_directory=extensions_directory, config=build_config) as con:
             # check input_table and get number of rows
-            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchone()
-            if _count and isinstance(_count[0], int):
-                count = _count[0]
+            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchall()
+            if _count and isinstance(_count[0][0], int):
+                count = _count[0][0]
             else:
                 raise RuntimeError(f"failed to count rows from {input_table}")
 
@@ -330,11 +334,10 @@ def create_index(
                 f"""
                 CREATE TABLE tmp_{rank}_{field_id}.tokenized AS (
                     SELECT unnest(%fts_schema%.tokenize(fts_ii.{key_sql(column)})) AS w,
-                        {rank * batch_size} + row_number() OVER () - 1 AS docid,
+                        fts_ii.rowid AS docid,
                         {field_id} AS fieldid
-                    FROM (
-                        SELECT * FROM %input_table% LIMIT {batch_size} OFFSET {rank * batch_size}
-                    ) AS fts_ii
+                    FROM %input_table% AS fts_ii
+                    WHERE fts_ii.rowid >= {rank * batch_size} AND fts_ii.rowid < {(rank + 1) * batch_size}
                 );
                 CHECKPOINT;
                 """  # nosec - rank, batch_size and field_id are safe
@@ -350,7 +353,7 @@ def create_index(
         ranks = [rank for rank in range(num_jobs) for field_id, column in enumerate(columns)]
         field_ids = [field_id for rank in range(num_jobs) for field_id, column in enumerate(columns)]
 
-        def _parallel_sql(command: str, job_database: str, rank: int, field_id: int) -> None:
+        def _tokenize(command: str, job_database: str, rank: int, field_id: int, config: dict[str, Any]) -> None:
             with duckdb_connect(
                 database=database,
                 extensions_directory=extensions_directory,
@@ -358,11 +361,27 @@ def create_index(
                 tmp_subprocess_job_databases=[job_database],
                 tmp_subprocess_job_database_ranks=[rank],
                 tmp_subprocess_job_database_field_ids=[field_id],
-                config={"threads": DUCKDB_TOKENIZE_THREADS},
+                config={**config, "temp_directory": f"{job_database}.spill"},
             ) as rank_con:
                 _sql(rank_con, command)
 
-        thread_map(_parallel_sql, commands, job_databases, ranks, field_ids)
+        def _parallel_sql(command: str, job_database: str, rank: int, field_id: int) -> bool:
+            try:
+                _tokenize(command, job_database, rank, field_id, DUCKDB_TOKENIZE_CONFIG)
+            except duckdb.OutOfMemoryException:
+                return False
+            return True
+
+        jobs = list(zip(commands, job_databases, ranks, field_ids))
+        succeeded = thread_map(
+            _parallel_sql, commands, job_databases, ranks, field_ids, max_workers=DUCKDB_TOKENIZE_JOBS
+        )
+        # Very long documents can make one batch outgrow its share of memory: run those batches again one at a time,
+        # once the parallel jobs are done, with the memory of the whole build.
+        for job, ok in zip(jobs, succeeded):
+            if not ok:
+                logging.info(f"tokenize batch {job[2]} of {database} ran out of memory, running it again alone")
+                _tokenize(*job, DUCKDB_BUILD_CONFIG)
 
         # # NON-PARALEL VERSION HERE FOR DOCUMENTATION:
         #
@@ -385,7 +404,7 @@ def create_index(
             tmp_subprocess_job_database_ranks=ranks,
             tmp_subprocess_job_database_field_ids=field_ids,
             tmp_subprocess_job_databases_read_only=True,
-            config={"threads": DUCKDB_BUILD_THREADS},
+            config=build_config,
         ) as con:
             # merge tokenizations
             union_fields_query = " UNION ALL ".join(

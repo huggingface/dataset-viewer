@@ -1,3 +1,4 @@
+import gc
 import os.path
 import threading
 from collections.abc import Mapping
@@ -15,13 +16,16 @@ from pdfplumber import open
 from PIL import Image as PILImage
 
 from libcommon.storage_client import StorageClient
+from libcommon.viewer_utils import asset as asset_module
 from libcommon.viewer_utils.asset import (
     DATASET_GIT_REVISION_PLACEHOLDER,
     MESH_THUMBNAIL_HEIGHT,
+    MESH_THUMBNAIL_MAX_TEXTURE_SIZE,
     MESH_THUMBNAIL_WIDTH,
     SUPPORTED_AUDIO_EXTENSION_TO_MEDIA_TYPE,
     ImageSource,
     _delete_pyrender_platform,
+    _patch_pyrender_texture_formatting,
     _render_trimesh_scene_to_png,
     _robust_format_texture_source,
     create_audio_file,
@@ -289,7 +293,7 @@ def test_create_mesh_thumbnail_file_types(file_type: str, storage_client_with_ur
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename=f"mesh.{file_type}",
-        mesh=trimesh.Scene(mesh),
+        load_mesh=lambda: trimesh.Scene(mesh),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename=f"mesh.{file_type}")
@@ -319,12 +323,45 @@ def test_create_mesh_thumbnail_scene(storage_client_with_url_preparator: Storage
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        mesh=mesh,
+        load_mesh=lambda: mesh,
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
     opaque_pixels = pixels[pixels[:, :, 3] > 0][:, :3]
     assert len(np.unique(opaque_pixels.reshape(-1, 3), axis=0)) > 1, "the geometries are lit and textured"
+
+
+def test_create_mesh_thumbnail_frees_the_render_memory(
+    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The memory of a render goes back to the OS: else a /rows request of 100 meshes keeps 6.7 GiB in the worker."""
+    ensure_mesh_rendering()
+    mesh = trimesh.load(PATH_TO_MESH_GLB)
+    assert isinstance(mesh, trimesh.Scene)
+    calls: list[str] = []
+
+    def collect() -> int:
+        calls.append("gc.collect")
+        return 0
+
+    def malloc_trim(pad: int) -> int:
+        calls.append("malloc_trim")
+        return 1
+
+    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(asset_module, "_MALLOC_TRIM", malloc_trim)
+    create_mesh_thumbnail(
+        dataset=MESH_DATASET,
+        revision=DEFAULT_REVISION,
+        config=MESH_CONFIG,
+        split=MESH_SPLIT,
+        row_idx=MESH_ROW_IDX,
+        column=DEFAULT_COLUMN_NAME,
+        filename="mesh.glb",
+        load_mesh=lambda: mesh,
+        storage_client=storage_client_with_url_preparator,
+    )
+    assert calls[-2:] == ["gc.collect", "malloc_trim"]
 
 
 def test_create_mesh_thumbnail_skips_unsupported_geometry(
@@ -343,7 +380,7 @@ def test_create_mesh_thumbnail_skips_unsupported_geometry(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        mesh=scene,
+        load_mesh=lambda: scene,
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
@@ -362,7 +399,7 @@ def test_create_mesh_thumbnail_without_geometry(storage_client_with_url_preparat
             row_idx=MESH_ROW_IDX,
             column=DEFAULT_COLUMN_NAME,
             filename="mesh.ply",
-            mesh=trimesh.Scene(),
+            load_mesh=lambda: trimesh.Scene(),
             storage_client=storage_client_with_url_preparator,
         )
 
@@ -383,8 +420,8 @@ def test_create_mesh_file_stores_mesh_and_thumbnail(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        mesh=mesh,
         mesh_bytes=mesh_bytes,
+        load_mesh=lambda: mesh,
         storage_client=storage_client_with_url_preparator,
     )
     assert value["src"] == f"{ASSETS_BASE_URL}/{MESH_ASSET_PATH}/mesh.glb"
@@ -396,6 +433,33 @@ def test_create_mesh_file_stores_mesh_and_thumbnail(
     assert isinstance(reloaded, trimesh.Scene)
     assert len(reloaded.geometry) > 1
     assert_thumbnail(value["thumbnail"], storage_client_with_url_preparator, filename="mesh.glb")
+
+
+def test_render_trimesh_scene_to_png_shrinks_large_textures() -> None:
+    """The large textures are shrunk before pyrender loads them, and still color the thumbnail.
+
+    The 16-bit texture and the line (a geometry without textures) must not prevent the render.
+    """
+    ensure_mesh_rendering()
+    size = MESH_THUMBNAIL_MAX_TEXTURE_SIZE
+    box = trimesh.creation.box()
+    material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+        baseColorTexture=PILImage.new("RGB", (2 * size, size), (255, 0, 0)),
+        # not occluded: pyrender reads the 16-bit values as bytes, 255 is white
+        occlusionTexture=PILImage.new("I;16", (4 * size, size // 16), 255),
+    )
+    box.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(box.vertices), 2)), material=material)  # type: ignore[no-untyped-call]
+    line = trimesh.load_path(np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]))
+    _patch_pyrender_texture_formatting()
+    output_buffer = BytesIO()
+    with patch("pyrender.texture.format_texture_source", wraps=_robust_format_texture_source) as format_texture:
+        _render_trimesh_scene_to_png(trimesh.Scene([box, line]), output_buffer)
+    # the textures pyrender loads, as arrays of (height, width, channels)
+    loaded_shapes = sorted(call.args[0].shape[:2] for call in format_texture.call_args_list)
+    assert loaded_shapes == [(size // 64, size), (size // 2, size)], "shrunk, keeping their aspect ratio"
+    pixels = np.array(PILImage.open(output_buffer))
+    red, green, blue = pixels[pixels[:, :, 3] > 0][:, :3].astype(int).mean(axis=0)
+    assert red > 2 * max(green, blue), "the box is red, the color of its texture"
 
 
 def test_render_trimesh_scene_to_png_without_alpha_channel() -> None:

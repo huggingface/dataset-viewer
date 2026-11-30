@@ -3,6 +3,10 @@
 
 
 CACHE_COLLECTION_RESPONSES = "cachedResponsesBlue"
+CACHE_MIN_DIFFICULTY_INDEX_NAME = "dataset_kind_min_difficulty"
+CACHE_MIN_DIFFICULTY_INDEX_FIELDS = ["dataset", "kind"]
+# only the few entries that have a min_difficulty: the index stays small
+CACHE_MIN_DIFFICULTY_INDEX_FILTER = {"min_difficulty": {"$exists": True}}
 CACHE_MONGOENGINE_ALIAS = "cache"
 HF_DATASETS_CACHE_APPNAME = "hf_datasets_cache"
 PARQUET_METADATA_CACHE_APPNAME = "datasets_server_parquet_metadata"
@@ -13,6 +17,9 @@ CACHE_METRICS_COLLECTION = "cacheTotalMetric"
 TYPE_STATUS_AND_DATASET_STATUS_JOB_COUNTS_COLLECTION = "jobTotalMetric"
 WORKER_TYPE_JOB_COUNTS_COLLECTION = "workerTypeJobCounts"
 QUEUE_COLLECTION_JOBS = "jobsBlue"
+QUEUE_STARTED_JOB_UNICITY_INDEX_NAME = "unicity_id_started"
+QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS = ["unicity_id"]
+QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER = {"status": "started"}
 QUEUE_COLLECTION_PAST_JOBS = "pastJobs"
 QUEUE_COLLECTION_LOCKS = "locks"
 QUEUE_COLLECTION_DATASET_BLOCKAGES = "datasetBlockages"
@@ -45,6 +52,7 @@ TAG_NFAA_SYNONYMS = [TAG_NFAA_CONTENT, "nsfw", "porn", "hentai", "inappropriate"
 
 
 DEFAULT_MAX_FAILED_RUNS = 3
+EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE = "JobManagerExceededMaximumMemoryError"
 LARGE_MAX_FAILED_RUNS = 30  # for errors that should not be permanent
 MAX_FAILED_RUNS_PER_ERROR_CODE = {
     # default
@@ -52,6 +60,7 @@ MAX_FAILED_RUNS_PER_ERROR_CODE = {
     "ConnectionError": DEFAULT_MAX_FAILED_RUNS,
     "ExternalServerError": DEFAULT_MAX_FAILED_RUNS,
     "JobManagerCrashedError": DEFAULT_MAX_FAILED_RUNS,
+    EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE: DEFAULT_MAX_FAILED_RUNS,
     "StreamingRowsError": DEFAULT_MAX_FAILED_RUNS,
     # "always" retry
     "CreateCommitError": LARGE_MAX_FAILED_RUNS,
@@ -103,6 +112,23 @@ LONG_DURATION_PROMETHEUS_HISTOGRAM_BUCKETS = (
     1000.0,
     2500.0,
     5000.0,
+    float("inf"),
+)
+TIME_TO_FIRST_PREVIEW_PROMETHEUS_HISTOGRAM_BUCKETS = (
+    10.0,
+    30.0,
+    60.0,
+    90.0,
+    120.0,
+    180.0,
+    300.0,
+    600.0,
+    900.0,
+    1800.0,
+    3600.0,
+    7200.0,
+    21600.0,
+    86400.0,
     float("inf"),
 )
 

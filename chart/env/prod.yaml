@@ -75,6 +75,9 @@ secrets:
   infisical:
     enabled: true
     env: "prod-us-east-1"
+    csi:
+      workloads:
+        clean-shared-index-cache: [MONGO_URL, SHARED_INDEX_CACHE_HF_TOKEN]
   mongoUrl:
     fromSecret: true
     secretName: ""
@@ -181,7 +184,7 @@ mongodbMigration:
 backfill:
   enabled: true
   log:
-    level: "debug"
+    level: "info"
   action: "backfill"
   schedule: "05 12 * * *"
   # every day
@@ -202,7 +205,7 @@ backfill:
 backfillRetryableErrors:
   enabled: true
   log:
-    level: "debug"
+    level: "info"
   action: "backfill-retryable-errors"
   schedule: "0 */2 * * *"
   # every 30 minutes
@@ -232,6 +235,20 @@ queueMetricsCollector:
   action: "collect-queue-metrics"
   schedule: "*/10 * * * *"
   # every ten minutes
+  nodeSelector:
+    role-datasets-server: "true"
+  tolerations:
+    - key: "huggingface.co/datasets-server"
+      operator: "Exists"
+      effect: "NoSchedule"
+  resources:
+    requests:
+      cpu: 1
+    limits:
+      cpu: 1
+      memory: "512Mi"
+
+cleanSharedIndexCache:
   nodeSelector:
     role-datasets-server: "true"
   tolerations:
@@ -389,10 +406,10 @@ rows:
   resources:
     requests:
       cpu: 1
-      memory: "8192Mi"
+      memory: "12288Mi"
     limits:
       cpu: 4
-      memory: "8192Mi"
+      memory: "12288Mi"
 
 search:
   # Number of uvicorn workers for running the application
@@ -409,7 +426,15 @@ search:
     - key: "huggingface.co/datasets-server-search"
       operator: "Exists"
       effect: "NoSchedule"
-  replicas: 3
+  replicas: 5
+  # The pod has the node disk to itself (3.8 TB on r6id.16xlarge, evicted below 380 GB free) and filled it with indexes
+  # in about 2 hours. The 900 GB left are for the files written between two cleanings (up to 125 GB a minute) and the
+  # query temporary files in /tmp (35 GB).
+  indexCacheMaxBytes: "2_500_000_000_000"
+  sharedIndexCache:
+    bucket: "huggingface/dataset-viewer-duckdb-index-cache"
+    secretName: "search-shared-index-cache"
+    infisicalSecretKey: "SHARED_INDEX_CACHE_HF_TOKEN"
   service:
     type: NodePort
   ingress:
@@ -483,6 +508,7 @@ workers:
     workerDifficultyMax: 100
     workerDifficultyMin: 70
     maxMemoryPct: 60
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 80
     nodeSelector:
       role-datasets-server-worker: "true"
@@ -515,6 +541,7 @@ workers:
     workerDifficultyMax: 70
     workerDifficultyMin: 40
     maxMemoryPct: 70
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 80
     nodeSelector:
       role-datasets-server-worker: "true"
@@ -526,15 +553,18 @@ workers:
     autoscaling:
       enabled: true
       minReplicas: 10
-      maxReplicas: 80
+      maxReplicas: 130
       targets:
         - targetQueueName: "worker_size_jobs_count"
           targetQueueLength: 150
           targetWorkerSize: "medium"
+    # The medium jobs wait on I/O: a pod uses ~0.5 CPU and ~3Gi on average (6Gi before the jobs ran in a child
+    # process). The requests follow that usage, so 130 pods request less than 80 pods did with 1200m/10Gi. Keep the
+    # limits: the memory guards (maxMemoryPct, killJobMemoryPct, the job child size) are shares of the limit.
     resources:
       requests:
-        cpu: "1200m"
-        memory: "10Gi"
+        cpu: "600m"
+        memory: "6Gi"
       limits:
         cpu: 2
         memory: "14Gi"
@@ -547,6 +577,7 @@ workers:
     workerDifficultyMax: 40
     workerDifficultyMin: 0
     maxMemoryPct: 0
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 0
     # The small CPU request packs a dozen light workers per node, so recreating them all at
     # once starves their cold start. Roll gradually instead, and keep maxSurge at 0 so the
@@ -622,10 +653,11 @@ webhook:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+  # 9 uvicorn workers of about 500 MiB each: at 4Gi the pods were OOM killed 50 to 130 times a day
   resources:
     requests:
       cpu: 4
-      memory: "4Gi"
+      memory: "8Gi"
     limits:
       cpu: 4
-      memory: "4Gi"
+      memory: "8Gi"

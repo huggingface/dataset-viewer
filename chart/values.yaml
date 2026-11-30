@@ -268,6 +268,9 @@ worker:
   # Max system (node) memory (%) relative to total node RAM - if reached, refuses new jobs
   # to prevent system-wide pressure that triggers K8s SIGTERM eviction of ALL pods.
   maxSystemMemoryPct: 0
+  # Run each job in a child process, killed when the pod memory reaches this share (%) of the pod limit, before the
+  # kernel kills the whole pod. Set to 0 to run the jobs in the worker loop process.
+  killJobMemoryPct: 0
   # the number of heartbeats a job must have missed to be considered a zombie job.
   maxMissingHeartbeats: 5
   # Number of seconds a worker will sleep before trying to process a new job
@@ -358,6 +361,13 @@ duckDBIndex:
 rowsIndex:
   # Maximum number of bytes to load in memory from parquet row groups to avoid OOM
   maxArrowDataInMemory: "300_000_000"
+  # Bytes of Arrow data that the queries of a uvicorn worker of rows hold at once, the others wait. A response takes 5
+  # to 7 times the size of its Arrow table while it is built: keep maxArrowDataPerWorker x 7 x rows.uvicornNumWorkers
+  # under the pod memory.
+  maxArrowDataPerWorker: "500_000_000"
+  # Queries that each uvicorn worker of rows runs at once, when their tables are small: each one holds at least
+  # maxArrowDataPerWorker / maxConcurrentQueries of the budget.
+  maxConcurrentQueries: 8
 
 descriptiveStatistics:
   # Directory used temporarily to download dataset locally in .parquet to compute statistics
@@ -442,6 +452,20 @@ queueMetricsCollector:
   enabled: true
   action: "collect-queue-metrics"
   schedule: "14 00 * * *"
+  nodeSelector: {}
+  resources:
+    requests:
+      cpu: 0
+    limits:
+      cpu: 0
+  tolerations: []
+
+# Deletes from the bucket of search.sharedIndexCache the indexes no search pod served for expiredTimeIntervalSeconds
+# (the next search pod that needs one builds it again), and the copies interrupted more than an hour ago.
+cleanSharedIndexCache:
+  enabled: true
+  schedule: "17 * * * *"
+  expiredTimeIntervalSeconds: 172_800 # 48 hours
   nodeSelector: {}
   resources:
     requests:
@@ -621,8 +645,24 @@ search:
   cleanCacheProba: 0.05
   # Retention period for downloads.
   expiredTimeIntervalSeconds: 43_200 # 12 hours
+  # Disk space the local index cache (duckDBIndex.cacheDirectory) can take: above it, the least recently used files are
+  # deleted every minute. 0 for no limit.
+  indexCacheMaxBytes: "0"
   # Seconds the kubelet waits for /healthcheck before counting a liveness failure
   livenessProbeTimeoutSeconds: 1
+  # HF bucket shared by the search pods through hf-csi-driver (hf-mount): an index built by one pod is copied there, the
+  # other pods copy it from there instead of building it again. Disabled when bucket is empty.
+  sharedIndexCache:
+    bucket: ""
+    mountPath: "/mnt/duckdb-index-shared"
+    # Kubernetes Secret holding the HF token that can write to the bucket, and its key
+    secretName: ""
+    tokenKey: "token"
+    # Infisical secret holding that token. When set (with secrets.infisical.csi), the chart has the Secrets
+    # Store CSI driver create secretName from it, which needs syncSecret enabled on the driver.
+    infisicalSecretKey: ""
+    memoryRequest: "2Gi"
+    memoryLimit: "4Gi"
 
   nodeSelector: {}
   replicas: 1

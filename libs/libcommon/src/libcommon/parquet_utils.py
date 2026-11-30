@@ -59,6 +59,18 @@ class ParquetFileMetadataItem(TypedDict):
     parquet_metadata_subpath: str
 
 
+def get_split_parquet_files(
+    parquet_files: list[ParquetFileMetadataItem], config: str, split: str
+) -> list[ParquetFileMetadataItem]:
+    """The parquet files of one split, sorted by filename. Raises EmptyParquetMetadataError if the split has none."""
+    split_parquet_files = sorted(
+        (f for f in parquet_files if f["config"] == config and f["split"] == split), key=lambda f: f["filename"]
+    )
+    if not split_parquet_files:
+        raise EmptyParquetMetadataError("No parquet files found.")
+    return split_parquet_files
+
+
 def parquet_export_is_partial(parquet_file_url: str) -> bool:
     """
     Check if the Parquet export is the full dataset or if it's partial.
@@ -119,7 +131,7 @@ def get_num_parquet_files_to_process(
     num_parquet_files_to_process, num_bytes, num_rows = 0, 0, 0
     for parquet_file_id, parquet_file in enumerate(parquet_files):
         parquet_metadata_path = os.path.join(parquet_metadata_directory, parquet_file["parquet_metadata_subpath"])
-        parquet_metadata = pq.read_metadata(parquet_metadata_path)  # type: ignore
+        parquet_metadata = pq.read_metadata(parquet_metadata_path)
         raise_if_brotli_compressed(parquet_metadata)
         num_parquet_files_to_process += 1
         num_rows += parquet_metadata.num_rows
@@ -133,7 +145,7 @@ def get_num_parquet_files_to_process(
 def is_list_pa_type(parquet_file_path: Path, feature_name: str) -> bool:
     # Check if (Sequence) feature is internally a List, because it can also be Struct in datasets<4, see
     # https://huggingface.co/docs/datasets/v2.18.0/en/package_reference/main_classes#datasets.Features
-    feature_arrow_type = pq.read_schema(parquet_file_path).field(feature_name).type  # type: ignore
+    feature_arrow_type = pq.read_schema(parquet_file_path).field(feature_name).type
     is_list: bool = pa.types.is_list(feature_arrow_type) or pa.types.is_large_list(feature_arrow_type)
     return is_list
 
@@ -148,7 +160,7 @@ def truncate_binary_columns(table: pa.Table, max_binary_length: int, features: F
     truncated_column_names: list[str] = []
     for field_idx, field in enumerate(table.schema):  # noqa: F402
         if features[field.name] == Value("binary") and table[field_idx].nbytes > max_binary_length:
-            truncated_array = pc.binary_slice(table[field_idx], 0, max_binary_length // len(table))  # type: ignore
+            truncated_array = pc.binary_slice(table[field_idx], 0, max_binary_length // len(table))
             columns[field.name] = truncated_array
             truncated_column_names.append(field.name)
         else:
@@ -188,14 +200,9 @@ class RowsIndex:
         # set the revision of the dataset
         self.revision = response["dataset_git_revision"]
 
-        # get the list of parquet files
-        parquet_files = response["content"]["parquet_files_metadata"]
-        # filter only files for the current split and config
-        parquet_files = [f for f in parquet_files if f["split"] == self.split and f["config"] == self.config]
-        # sort by filename to have a deterministic order
-        parquet_files = sorted(parquet_files, key=lambda x: x["filename"])
-        if not parquet_files:
-            raise EmptyParquetMetadataError("No parquet files found.")
+        parquet_files = get_split_parquet_files(
+            response["content"]["parquet_files_metadata"], config=self.config, split=self.split
+        )
         self.parquet_files = parquet_files
 
         # calculate the total number of rows, required for the `first_rows` response
@@ -210,7 +217,7 @@ class RowsIndex:
         else:
             # config-parquet version<6 didn't have features
             first_metadata_file = self.parquet_metadata_directory / parquet_files[0]["parquet_metadata_subpath"]
-            arrow_schema = pq.read_schema(first_metadata_file)  # type: ignore
+            arrow_schema = pq.read_schema(first_metadata_file)
             self.features = Features.from_arrow_schema(arrow_schema)
 
     def _init_viewer_index(
@@ -240,6 +247,11 @@ class RowsIndex:
             data_store=data_store,
             metadata_store=f"file://{self.parquet_metadata_directory}",
         )
+
+    async def scan_size(self, offset: int, length: int) -> int:
+        """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them."""
+        size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        return size
 
     # note that this cache size is global for the class, not per instance
     @alru_cache(maxsize=1)

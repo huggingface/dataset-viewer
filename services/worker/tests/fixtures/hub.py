@@ -16,6 +16,7 @@ import pytest
 import requests
 from datasets import Dataset, Features, Value
 from huggingface_hub import HfApi
+from huggingface_hub.errors import BadRequestError
 from libcommon.viewer_utils.asset import DATASET_GIT_REVISION_PLACEHOLDER
 
 from ..constants import ASSETS_BASE_URL, CI_HUB_ENDPOINT, CI_URL_TEMPLATE, CI_USER, CI_USER_TOKEN
@@ -25,11 +26,26 @@ hf_api = HfApi(endpoint=CI_HUB_ENDPOINT)
 
 ANOTHER_CONFIG_NAME = "another_config_name"  # starts with "a" to be able to test ordre wrt "default" config
 
+# Just after a Xet upload, hub-ci can reject the commit because its Xet index doesn't list the file yet.
+XET_INDEX_LAG_ERROR = "LFS pointer pointed to a file that does not exist"
+UPLOAD_ATTEMPTS = 4
+
 
 def get_default_config_split() -> tuple[str, str]:
     config = "default"
     split = "train"
     return config, split
+
+
+def upload_file(**kwargs: Any) -> None:
+    for attempt in range(UPLOAD_ATTEMPTS):
+        try:
+            hf_api.upload_file(**kwargs)
+            return
+        except BadRequestError as err:
+            if XET_INDEX_LAG_ERROR not in str(err) or attempt == UPLOAD_ATTEMPTS - 1:
+                raise
+            time.sleep(2**attempt)
 
 
 def create_hub_dataset_repo(
@@ -67,7 +83,7 @@ def create_hub_dataset_repo(
 
     if file_paths is not None:
         for file_path in file_paths:
-            hf_api.upload_file(
+            upload_file(
                 token=CI_USER_TOKEN,
                 path_or_fileobj=file_path,
                 path_in_repo=Path(file_path).name.replace("{dataset_name}", dataset_name),
@@ -384,7 +400,7 @@ def hub_public_parquet_splits_empty_rows(tmp_path_factory: pytest.TempPathFactor
 @pytest.fixture(scope="session")
 def hub_public_brotli_parquet(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     path = str(tmp_path_factory.mktemp("data") / "train.parquet")
-    pq.write_table(pa.table({"col": ["a", "b", "c"]}), path, compression="brotli")  # type: ignore
+    pq.write_table(pa.table({"col": ["a", "b", "c"]}), path, compression="brotli")
     repo_id = create_hub_dataset_repo(prefix="hub_public_brotli_parquet", file_paths=[path])
     yield repo_id
     delete_hub_dataset_repo(repo_id=repo_id)

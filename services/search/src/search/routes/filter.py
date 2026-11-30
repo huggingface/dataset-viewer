@@ -19,6 +19,7 @@ from libapi.duckdb import (
 from libapi.exceptions import (
     ApiError,
     InvalidParameterError,
+    ResponseNotFoundError,
     UnexpectedApiError,
     UnprocessableIndexError,
 )
@@ -36,6 +37,7 @@ from libapi.utils import (
 )
 from libcommon.constants import ROW_IDX_COLUMN
 from libcommon.duckdb_utils import duckdb_connect, key_sql
+from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
 from libcommon.storage import StrPath, clean_dir
 from libcommon.storage_client import StorageClient
@@ -99,6 +101,7 @@ def create_filter_endpoint(
     max_age_short: int = 0,
     storage_clients: Optional[list[StorageClient]] = None,
     extensions_directory: Optional[str] = None,
+    shared_index_directory: Optional[str] = None,
     clean_cache_proba: float = 0.0,
     expiredTimeIntervalSeconds: int = 60,
     max_split_size_bytes: int = 5_000_000_000,
@@ -160,11 +163,12 @@ def create_filter_endpoint(
                             revision=revision,
                         )
                     content_parquet_metadata = parquet_metadata_response["content"]
-                    split_parquet_files = [
-                        parquet_file
-                        for parquet_file in content_parquet_metadata["parquet_files_metadata"]
-                        if parquet_file["config"] == config and parquet_file["split"] == split
-                    ]
+                    try:
+                        split_parquet_files = get_split_parquet_files(
+                            content_parquet_metadata["parquet_files_metadata"], config=config, split=split
+                        )
+                    except EmptyParquetMetadataError:
+                        raise ResponseNotFoundError("Not found.") from None
                     index_file_location, partial = await get_index_file_location_and_build_if_missing(
                         duckdb_index_file_directory=duckdb_index_file_directory,
                         dataset=dataset,
@@ -177,6 +181,7 @@ def create_filter_endpoint(
                         parquet_metadata_directory=parquet_metadata_directory,
                         split_parquet_files=split_parquet_files,
                         features=content_parquet_metadata["features"],
+                        shared_index_directory=shared_index_directory,
                     )
                     # features must contain the row idx column for full_text_search
                     features = Features.from_dict(content_parquet_metadata["features"])
