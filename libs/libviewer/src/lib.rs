@@ -1,4 +1,5 @@
 mod dataset;
+mod hub;
 mod parquet;
 
 use arrow::pyarrow::IntoPyArrow;
@@ -17,7 +18,7 @@ create_exception!(libviewer, PyDatasetError, pyo3::exceptions::PyException);
 
 impl From<DatasetError> for PyErr {
     fn from(err: DatasetError) -> Self {
-        PyDatasetError::new_err(err.to_string())
+        PyDatasetError::new_err(hub::error_chain(&err))
     }
 }
 

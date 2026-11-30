@@ -463,7 +463,7 @@ pub async fn read_metadata_from_hub(
         builder = builder.token(token);
     }
 
-    let operator = opendal::Operator::new(builder)
+    let operator = crate::hub::hub_operator(builder)
         .map_err(|e| ParquetError::General(format!("opendal: {}", e)))?;
     let store = Arc::new(object_store_opendal::OpendalStore::new(operator));
 
