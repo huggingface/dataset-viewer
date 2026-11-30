@@ -17,6 +17,7 @@ use url::Url;
 use crate::hub::hub_operator;
 use crate::parquet::{
     read_batch_stream, read_metadata, scan_size, scan_size_exceeded, write_metadata,
+    ScanSizeExceeded,
 };
 use crate::IndexedFile;
 
@@ -54,17 +55,20 @@ impl DatasetError {
     /// The parquet crate returns the errors of the store and of the scan size limit as
     /// `ParquetError::External`, and the errors of decoding the fetched bytes as the other variants.
     pub fn is_unreadable_parquet(&self) -> bool {
-        match self {
-            DatasetError::Parquet(err) => matches!(
-                err,
+        matches!(
+            self,
+            DatasetError::Parquet(
                 ParquetError::General(_)
                     | ParquetError::NYI(_)
                     | ParquetError::EOF(_)
                     | ParquetError::ArrowError(_)
                     | ParquetError::IndexOutOfBound(_, _)
-            ),
-            _ => false,
-        }
+            )
+        )
+    }
+
+    pub fn is_scan_size_exceeded(&self) -> bool {
+        matches!(self, DatasetError::Parquet(ParquetError::External(err)) if err.is::<ScanSizeExceeded>())
     }
 }
 
@@ -440,6 +444,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.is_unreadable_parquet(), "{err}");
+        assert!(!err.is_scan_size_exceeded(), "{err}");
     }
 
     #[tokio::test]
@@ -448,10 +453,7 @@ mod tests {
         let (dataset, _) = dataset(dir.path());
 
         let err = scan_error(&dataset, 1).await;
-        assert!(
-            err.to_string().contains("Scan size limit exceeded"),
-            "{err}"
-        );
+        assert!(err.is_scan_size_exceeded(), "{err}");
         assert!(!err.is_unreadable_parquet(), "{err}");
     }
 }

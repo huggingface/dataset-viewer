@@ -6,6 +6,7 @@ from huggingface_hub import HfApi, hf_hub_download, list_repo_files
 
 from ._internal import PyDataset  # noqa: F401
 from ._internal import PyDatasetError as DatasetError  # noqa: F401
+from ._internal import PyScanSizeExceededError as ScanSizeExceededError  # noqa: F401
 from ._internal import PyUnreadableParquetError as UnreadableParquetError  # noqa: F401
 
 

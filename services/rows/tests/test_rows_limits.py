@@ -98,24 +98,6 @@ async def test_a_split_without_parquet_files_is_not_found(tmp_path: Any) -> None
     assert response.headers["X-Error-Code"] == "ResponseNotFound"
 
 
-class TooBigRowsIndex(FakeRowsIndex):
-    async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
-        raise TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes")
-
-
-@pytest.mark.anyio
-async def test_a_scan_over_the_limit_is_a_client_error_cached_long(tmp_path: Any) -> None:
-    with (
-        patch.object(rows, "RowsIndex", lambda **_: TooBigRowsIndex()),
-        patch.object(rows, "auth_check", no_auth_check),
-    ):
-        response = await endpoint(tmp_path, max_age_long=120, max_age_short=10)(request())
-
-    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert response.headers["X-Error-Code"] == "TooBigContentError"
-    assert response.headers["Cache-Control"] == "max-age=120"
-
-
 class FailingRowsIndex(FakeRowsIndex):
     def __init__(self, error: Exception):
         self.error = error
@@ -128,6 +110,12 @@ class FailingRowsIndex(FakeRowsIndex):
 @pytest.mark.parametrize(
     "error,expected_status,expected_error_code,expected_cache_control",
     [
+        (
+            TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes"),
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "TooBigContentError",
+            "max-age=120",
+        ),
         (
             UnreadableParquetError("Arrow: Parquet argument error: External: snappy: corrupt input"),
             HTTPStatus.NOT_IMPLEMENTED,
@@ -148,7 +136,7 @@ class FailingRowsIndex(FakeRowsIndex):
         ),
     ],
 )
-async def test_the_errors_of_the_parquet_files_are_not_supported(
+async def test_the_errors_of_the_parquet_files_are_cached_long(
     tmp_path: Any,
     error: Exception,
     expected_status: HTTPStatus,

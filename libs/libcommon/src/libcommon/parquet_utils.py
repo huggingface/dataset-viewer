@@ -48,8 +48,8 @@ class SchemaMismatchError(Exception):
     pass
 
 
-class UnreadableParquetError(Exception):
-    """A parquet file is corrupt, or uses a feature that the reader does not support."""
+# a parquet file is corrupt, or uses a feature that the reader does not support
+UnreadableParquetError = lv.UnreadableParquetError
 
 
 class ParquetFileMetadataItem(TypedDict):
@@ -254,10 +254,7 @@ class RowsIndex:
 
     async def scan_size(self, offset: int, length: int) -> int:
         """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them."""
-        try:
-            size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
-        except lv.UnreadableParquetError as e:
-            raise UnreadableParquetError(str(e)) from e
+        size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
         return size
 
     # note that this cache size is global for the class, not per instance
@@ -297,18 +294,13 @@ class RowsIndex:
             batches, _files_to_index = await self.viewer_index.scan(
                 offset=offset, limit=length, scan_size_limit=self.max_scan_size
             )
-        except lv.UnreadableParquetError as e:
-            raise UnreadableParquetError(str(e)) from e
-        except lv.DatasetError as e:
-            if "Scan size limit exceeded" in str(e):
-                raise TooBigRows(
-                    f"{e}\n\n"
-                    f"Make sure that\n\n"
-                    "1. the Parquet files contain a page index to enable random access without loading entire row groups"
-                    "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
-                ) from e
-            else:
-                raise
+        except lv.ScanSizeExceededError as e:
+            raise TooBigRows(
+                f"{e}\n\n"
+                f"Make sure that\n\n"
+                "1. the Parquet files contain a page index to enable random access without loading entire row groups"
+                "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
+            ) from e
 
         if len(batches) > 0:
             try:
