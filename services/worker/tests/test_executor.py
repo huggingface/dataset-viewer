@@ -3,10 +3,11 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import urlopen
 
 import orjson
@@ -492,6 +493,24 @@ def test_executor_stops_on_long_job(
     assert response.split == long_job.split
     assert response.content == expected_error
     assert response.details == expected_error
+
+
+@pytest.mark.parametrize("kill_job_memory_pct,killed", [(0, True), (90, False)])
+def test_kill_long_job_leaves_the_long_jobs_of_a_job_child_to_the_loop(
+    executor: WorkerExecutor, worker_state_file_path: str, kill_job_memory_pct: int, killed: bool
+) -> None:
+    executor.app_config = replace(
+        executor.app_config, worker=replace(executor.app_config.worker, kill_job_memory_pct=kill_job_memory_pct)
+    )
+    last_updated = get_datetime() - timedelta(seconds=executor.max_job_duration_seconds + 1)
+    write_worker_state(WorkerState(current_job_info=get_job_info(), last_updated=last_updated), worker_state_file_path)
+    worker_loop_executor = Mock()
+
+    with patch("worker.executor.JobManager") as job_manager_class:
+        executor.kill_long_job(worker_loop_executor)
+
+    assert worker_loop_executor.stop.called is killed
+    assert job_manager_class.return_value.set_exceeded_maximum_duration.called is killed
 
 
 def test_get_state_gives_back_the_types_of_the_job_info(executor: WorkerExecutor, worker_state_file_path: str) -> None:
