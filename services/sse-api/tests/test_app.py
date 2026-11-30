@@ -32,6 +32,8 @@ async def app_test(app_config: AppConfig) -> Starlette:
 
 
 TIMEOUT = 0.5
+# a slow runner can take seconds to publish the first change: wait for each expected event that long
+EVENT_TIMEOUT = 10
 
 
 @asynccontextmanager
@@ -40,7 +42,7 @@ async def serve(app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
     server = UvicornServer(uvicorn.Config(app=app, port=5555, log_level="warning", loop="asyncio"))
     await server.start()
     try:
-        async with httpx.AsyncClient(base_url=APP_HOST, timeout=TIMEOUT) as client:
+        async with httpx.AsyncClient(base_url=APP_HOST, timeout=EVENT_TIMEOUT) as client:
             yield client
     finally:
         await server.shutdown()
@@ -357,27 +359,27 @@ async def check(
     url: str,
     expected_events: EventsList,
     update: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
+    num_events_before_update: int = 0,
 ) -> None:
     async with client.sse(url) as event_source:
         # the endpoint subscribes to the changes before it sends the response headers
-        update_task = asyncio.create_task(update()) if update else None
+        update_task: Optional[asyncio.Task[None]] = None
         try:
             event_iter = aiter(event_source)
-            i = 0
-            while True:
-                try:
-                    event = await anext(event_iter)
-                    assert event.event == "message", event.data
-                    assert event.data == json.dumps(expected_events[i])
-                    i += 1
-                except httpx.ReadTimeout:
-                    break
+            for i, expected_event in enumerate(expected_events):
+                if update and i == num_events_before_update:
+                    update_task = asyncio.create_task(update())
+                event = await asyncio.wait_for(anext(event_iter), timeout=EVENT_TIMEOUT)
+                assert event.event == "message", event.data
+                assert event.data == json.dumps(expected_event)
             if update_task:
                 await update_task
+            with pytest.raises(TimeoutError):
+                extra_event = await asyncio.wait_for(anext(event_iter), timeout=TIMEOUT)
+                raise AssertionError(f"unexpected event: {extra_event.data}")
         finally:
             if update_task:
                 update_task.cancel()
-    assert i == len(expected_events)
 
 
 @pytest.mark.asyncio
@@ -416,7 +418,11 @@ async def test_hub_cache_initialization_and_updates(
     all: str,
     expected_events: EventsList,
 ) -> None:
-    # ^ We are not testing concurrency between the loop on the initial content and the loop on the updates
+    # the updates start once the initial content is sent: the two loops are not tested concurrently
     await check(
-        client_on_initial_hub_cache, f"{APP_HOST}/sse/hub-cache{all}", expected_events, update=update_hub_cache
+        client_on_initial_hub_cache,
+        f"{APP_HOST}/sse/hub-cache{all}",
+        expected_events,
+        update=update_hub_cache,
+        num_events_before_update=len(INIT_ONLY_EVENTS) if all == "?all=true" else 0,
     )
