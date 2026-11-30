@@ -22,8 +22,8 @@ import orjson
 import pyarrow as pa
 from filelock import FileLock
 from huggingface_hub import HfFileSystem
+from libcommon.constants import PREVIEW_PATH
 from libcommon.dtos import CachedJob, JobInfo, JobResult, Priority
-from libcommon.orchestrator import PREVIEW_PATH
 from libcommon.prometheus import START_JOB_NO_JOB_TOTAL, LongStepProfiler, StepProfiler
 from libcommon.queue.jobs import (
     FAIRNESS_CACHE_TTL_SECONDS,
