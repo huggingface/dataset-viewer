@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import trimesh
 from aiobotocore.response import StreamingBody
+from datasets import Image as ImageFeature
 from datasets import Mesh
 from datasets.table import embed_table_storage
 from moto import mock_aws
@@ -204,6 +205,36 @@ def test_infer_audio_file_extension(
     audio_file_bytes = (shared_datadir / audio_file_name).read_bytes()
     audio_file_extension = infer_audio_file_extension(audio_file_bytes)
     assert audio_file_extension == expected_audio_file_extension
+
+
+def test_get_image_cell_value_with_int32_image(storage_client_with_url_preparator: StorageClient) -> None:
+    """A mode I (int32) image, as a TIFF of a dataset gives it, is stored as a 16-bit PNG."""
+    buffer = BytesIO()
+    Image.fromarray(np.array([[0, 70_000], [-5, 300]], dtype=np.int32)).save(buffer, format="TIFF")
+    dataset = "image-int32"
+    value = get_cell_value(
+        dataset=dataset,
+        revision=DEFAULT_REVISION,
+        config=DEFAULT_CONFIG,
+        split=DEFAULT_SPLIT,
+        row_idx=DEFAULT_ROW_IDX,
+        cell={"path": None, "bytes": buffer.getvalue()},
+        featureName=DEFAULT_COLUMN_NAME,
+        fieldType=ImageFeature(),
+        storage_client=storage_client_with_url_preparator,
+        hf_endpoint=CI_HUB_ENDPOINT,
+        hf_token=None,
+    )
+    asset_path = (
+        f"{dataset}/--/{DEFAULT_REVISION}/--/{DEFAULT_CONFIG}/{DEFAULT_SPLIT}/{DEFAULT_ROW_IDX}/{DEFAULT_COLUMN_NAME}"
+    )
+    assert value == {"src": f"{ASSETS_BASE_URL}/{asset_path}/image.png", "height": 2, "width": 2}
+    with storage_client_with_url_preparator._fs.open(
+        storage_client_with_url_preparator.get_full_path(f"{asset_path}/image.png"), "rb"
+    ) as file:
+        png = Image.open(file)
+        assert png.format == "PNG"
+        assert list(png.getdata()) == [0, 65535, 0, 300]
 
 
 # --- 3D meshes ---

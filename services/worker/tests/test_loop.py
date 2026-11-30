@@ -5,20 +5,22 @@ from collections.abc import Iterator
 from dataclasses import replace
 from typing import Optional
 
+import orjson
 import pytest
 from huggingface_hub import HfFileSystem
-from libcommon.dtos import JobInfo
+from libcommon.dtos import JobInfo, Priority
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, NoWaitingJobError
+from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import get_response
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from worker import loop as loop_module
-from worker.config import AppConfig
+from worker.config import WORKER_MAX_JOB_DURATION_SECONDS, AppConfig
 from worker.dtos import CompleteJobResult
 from worker.job_runner import JobRunner
 from worker.job_runner_factory import BaseJobRunnerFactory
-from worker.loop import Loop
+from worker.loop import Loop, get_next_preview_job_types
 from worker.resources import LibrariesResource
 
 JOB_TYPE = "dataset-config-names"
@@ -111,18 +113,89 @@ def test_process_next_job_sleeps_when_the_queue_is_empty(
     assert loop.process_next_job()
 
 
+@pytest.mark.parametrize(
+    "job_type,shortcut_job_types,expected",
+    [
+        ("dataset-init", [], ["dataset-config-names"]),
+        ("dataset-init", ["dataset-config-names"], ["config-split-names"]),
+        ("dataset-config-names", [], ["config-split-names"]),
+        ("config-split-names", [], ["dataset-split-names", "split-first-rows"]),
+        ("split-first-rows", [], []),
+        ("config-parquet-and-info", [], []),
+    ],
+)
+def test_get_next_preview_job_types(job_type: str, shortcut_job_types: list[str], expected: list[str]) -> None:
+    assert get_next_preview_job_types(job_type, shortcut_job_types) == expected
+
+
+class ConfigNamesJobRunner(DummyJobRunner):
+    def compute(self) -> Iterator[CompleteJobResult]:
+        yield CompleteJobResult(
+            {"config_names": [{"dataset": self.job_info["params"]["dataset"], "config": "config"}]}
+        )
+
+
+class SplitNamesJobRunner(DummyJobRunner):
+    @staticmethod
+    def get_job_type() -> str:
+        return "config-split-names"
+
+
+@pytest.mark.parametrize("priority,dataset_left_waiting", [(Priority.NORMAL, "other"), (Priority.LOW, "dataset")])
+def test_the_loop_starts_the_next_preview_step_of_its_previous_job_first(
+    app_config: AppConfig,
+    libraries_resource: LibrariesResource,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+    priority: Priority,
+    dataset_left_waiting: str,
+) -> None:
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    loop.job_runner_factory._create_job_runner = lambda job_info: (  # type: ignore[method-assign]
+        ConfigNamesJobRunner if job_info["type"] == JOB_TYPE else SplitNamesJobRunner
+    )(job_info=job_info, app_config=loop.app_config)
+    loop.queue.add_job(job_type=JOB_TYPE, dataset="dataset", revision="revision", difficulty=50, priority=priority)
+    assert loop.process_next_job()
+    # created by the finished job
+    assert loop.queue.is_job_in_process(
+        job_type="config-split-names", dataset="dataset", revision="revision", config="config"
+    )
+    # the queue starts the jobs of higher priority first
+    loop.queue.add_job(
+        job_type="config-split-names",
+        dataset="other",
+        revision="revision",
+        config="config",
+        difficulty=60,
+        priority=Priority.HIGH,
+    )
+
+    assert loop.process_next_job()
+
+    assert [
+        dataset
+        for dataset in ["dataset", "other"]
+        if loop.queue.is_job_in_process(
+            job_type="config-split-names", dataset=dataset, revision="revision", config="config"
+        )
+    ] == [dataset_left_waiting]
+
+
 def make_loop(
     app_config: AppConfig,
     worker_state_file_path: str,
     max_seconds_blocked_by_pod_memory: float,
     sleep_seconds: float = 0,
     kill_job_memory_pct: int = 0,
+    max_job_duration_seconds: float = WORKER_MAX_JOB_DURATION_SECONDS,
 ) -> Loop:
     worker = replace(
         app_config.worker,
         max_seconds_blocked_by_pod_memory=max_seconds_blocked_by_pod_memory,
         sleep_seconds=sleep_seconds,
         kill_job_memory_pct=kill_job_memory_pct,
+        max_job_duration_seconds=max_job_duration_seconds,
     )
     config = replace(app_config, worker=worker)
     return Loop(
@@ -233,6 +306,14 @@ class SlowJobRunner(DummyJobRunner):
         yield from super().compute()
 
 
+class LockingSlowJobRunner(SlowJobRunner):
+    def compute(self) -> Iterator[CompleteJobResult]:
+        lock.git_branch(
+            dataset=self.job_info["params"]["dataset"], branch="refs/convert/parquet", owner=self.job_info["job_id"]
+        ).acquire()
+        yield from super().compute()
+
+
 class CrashingJobRunner(DummyJobRunner):
     def compute(self) -> Iterator[CompleteJobResult]:
         os._exit(3)
@@ -336,5 +417,43 @@ def test_a_job_after_a_killed_one_runs_in_a_new_child_process(
         loop.queue.add_job(job_type=JOB_TYPE, dataset="small2", revision="revision", difficulty=60)
         assert loop.process_next_job()
         assert get_response(kind=JOB_TYPE, dataset="small2")["content"]["pid"] not in (first_pid, os.getpid())
+    finally:
+        loop.stop_job_children()
+
+
+def test_a_job_over_the_maximum_duration_is_killed_and_the_loop_runs_the_next_job(
+    app_config: AppConfig,
+    libraries_resource: LibrariesResource,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+) -> None:
+    loop = make_loop(
+        app_config,
+        worker_state_file_path,
+        max_seconds_blocked_by_pod_memory=60,
+        kill_job_memory_pct=90,
+        max_job_duration_seconds=1,
+    )
+    loop.job_runner_factory._create_job_runner = lambda job_info: (  # type: ignore[method-assign]
+        LockingSlowJobRunner if job_info["params"]["dataset"] == "long" else PidJobRunner
+    )(job_info=job_info, app_config=loop.app_config)
+    loop._get_pod_memory_limit_bytes = lambda: 10 * 1024**3  # type: ignore[method-assign]
+    loop.pod_unreclaimable_memory_ratio = lambda: None  # type: ignore[method-assign]
+    try:
+        loop.queue.add_job(job_type=JOB_TYPE, dataset="long", revision="revision", difficulty=60)
+        started_at = time.monotonic()
+        assert loop.process_next_job()
+        assert time.monotonic() - started_at < 5
+        assert get_response(kind=JOB_TYPE, dataset="long")["error_code"] == "JobManagerExceededMaximumDurationError"
+        assert not loop.queue.is_job_in_process(job_type=JOB_TYPE, dataset="long", revision="revision")
+        assert Lock.objects(owner__ne=None).count() == 0
+        with open(worker_state_file_path, "rb") as worker_state_f:
+            assert orjson.loads(worker_state_f.read())["current_job_info"] is None
+        loop.queue.delete_dataset_waiting_jobs("long")
+
+        loop.queue.add_job(job_type=JOB_TYPE, dataset="next", revision="revision", difficulty=60)
+        assert loop.process_next_job()
+        assert get_response(kind=JOB_TYPE, dataset="next")["content"]["pid"] != os.getpid()
     finally:
         loop.stop_job_children()

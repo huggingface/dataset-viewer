@@ -2,7 +2,7 @@
 # Copyright 2023 The HuggingFace Authors.
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -10,7 +10,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
+from prometheus_client import REGISTRY
 
+from libcommon.constants import DATASET_CONFIG_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND
 from libcommon.dtos import JobInfo, JobOutput, JobResult, Priority, Status
 from libcommon.orchestrator import (
     AfterJobPlan,
@@ -33,6 +35,7 @@ from libcommon.simple_cache import (
     upsert_response,
     upsert_response_params,
 )
+from libcommon.utils import get_datetime
 
 from .utils import (
     ARTIFACT_CA_1,
@@ -318,6 +321,24 @@ def test_finish_job_preview_steps_keep_the_queue_place() -> None:
     # only the first config keeps the place, which is enough for a preview
     assert [job.created_at == queued_at for job in split_names_jobs] == [True] + [False] * (len(split_names_jobs) - 1)
     assert parquet_jobs and all(job.created_at > queued_at for job in parquet_jobs)
+
+
+def test_finish_job_high_preview_job_only_rushes_the_preview_path() -> None:
+    # on the real graph, config names triggers split names (a preview step) and the Parquet conversion
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type="dataset-config-names",
+        priority=Priority.HIGH,
+        difficulty=DIFFICULTY,
+    )
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+
+    priorities = {job.type: job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
+    assert priorities["config-split-names"] == Priority.HIGH
+    assert priorities["config-parquet-and-info"] == Priority.NORMAL
 
 
 def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:
@@ -708,3 +729,99 @@ def test_finish_job_plans_the_children_with_their_min_difficulty() -> None:
     finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_TWO_STEPS)
 
     assert JobDocument.objects(dataset=DATASET_NAME, type=STEP_DB).get().difficulty == 90
+
+
+def get_time_to_first_preview_sample(suffix: str) -> float:
+    return REGISTRY.get_sample_value(f"time_to_first_preview_seconds_{suffix}") or 0.0
+
+
+def save_config_names(revision: str, first_job_created_at: datetime) -> None:
+    upsert_response(
+        kind=DATASET_CONFIG_NAMES_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=revision,
+        content=CONFIG_NAMES_CONTENT,
+        http_status=HTTPStatus.OK,
+        first_job_created_at=first_job_created_at,
+    )
+
+
+def save_first_rows(
+    split: str,
+    first_job_created_at: Optional[datetime],
+    revision: str = REVISION_NAME,
+    http_status: HTTPStatus = HTTPStatus.OK,
+) -> None:
+    job_info = JobInfo(
+        job_id=str(ObjectId()),
+        type=SPLIT_HAS_PREVIEW_KIND,
+        params={"dataset": DATASET_NAME, "revision": revision, "config": CONFIG_NAME_1, "split": split},
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+        started_at=None,
+        first_job_created_at=first_job_created_at,
+    )
+    output = JobOutput(
+        content={},
+        http_status=http_status,
+        error_code=None if http_status == HTTPStatus.OK else "UnexpectedError",
+        details=None,
+        progress=1.0,
+    )
+    save_job_result(
+        JobResult(
+            job_info=job_info,
+            job_runner_version=JOB_RUNNER_VERSION,
+            is_success=http_status == HTTPStatus.OK,
+            output=output,
+            duration=1,
+        ),
+        failed_runs=0,
+    )
+
+
+def test_time_to_first_preview_is_measured_once_per_revision() -> None:
+    first_job_created_at = get_datetime().replace(tzinfo=None, microsecond=0) - timedelta(seconds=100)
+    save_config_names(REVISION_NAME, first_job_created_at)
+    count, total = get_time_to_first_preview_sample("count"), get_time_to_first_preview_sample("sum")
+
+    save_first_rows("split1", first_job_created_at, http_status=HTTPStatus.INTERNAL_SERVER_ERROR)
+    assert get_time_to_first_preview_sample("count") == count
+
+    # the preview is visible once a split-first-rows succeeds
+    save_first_rows("split1", first_job_created_at)
+    assert get_time_to_first_preview_sample("count") == count + 1
+    assert 100 <= get_time_to_first_preview_sample("sum") - total < 160
+
+    # the other splits, and the recomputes, are not measured
+    save_first_rows("split2", first_job_created_at)
+    save_first_rows("split1", first_job_created_at)
+    assert get_time_to_first_preview_sample("count") == count + 1
+
+    # the next revision is measured again
+    next_first_job_created_at = first_job_created_at + timedelta(seconds=50)
+    save_config_names(OTHER_REVISION_NAME, next_first_job_created_at)
+    save_first_rows("split1", next_first_job_created_at, revision=OTHER_REVISION_NAME)
+    assert get_time_to_first_preview_sample("count") == count + 2
+
+
+@pytest.mark.parametrize(
+    "config_names_revision,first_rows_first_job_created_at",
+    [
+        # the entries were moved to the revision by a smart update, nothing is recomputed
+        (REVISION_NAME, None),
+        # the job was planned later, by the backfill, not when the revision was set
+        (REVISION_NAME, datetime(2026, 1, 2)),
+        # the job of an old revision finished after the next revision was set
+        (OTHER_REVISION_NAME, datetime(2026, 1, 1)),
+    ],
+)
+def test_time_to_first_preview_is_not_measured(
+    config_names_revision: str, first_rows_first_job_created_at: Optional[datetime]
+) -> None:
+    save_config_names(config_names_revision, datetime(2026, 1, 1))
+    count = get_time_to_first_preview_sample("count")
+
+    save_first_rows("split1", first_rows_first_job_created_at)
+
+    assert get_time_to_first_preview_sample("count") == count

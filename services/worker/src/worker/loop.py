@@ -12,6 +12,7 @@ import signal
 import threading
 import time
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from multiprocessing.connection import Connection, Pipe
@@ -21,7 +22,8 @@ import orjson
 import pyarrow as pa
 from filelock import FileLock
 from huggingface_hub import HfFileSystem
-from libcommon.dtos import JobInfo, JobResult
+from libcommon.dtos import CachedJob, JobInfo, JobResult, Priority
+from libcommon.orchestrator import PREVIEW_PATH
 from libcommon.prometheus import START_JOB_NO_JOB_TOTAL, LongStepProfiler, StepProfiler
 from libcommon.queue.jobs import (
     FAIRNESS_CACHE_TTL_SECONDS,
@@ -30,6 +32,7 @@ from libcommon.queue.jobs import (
     NoWaitingJobError,
     Queue,
 )
+from libcommon.queue.lock import release_locks
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_datetime
 from psutil import cpu_count, getloadavg, swap_memory, virtual_memory
@@ -58,6 +61,29 @@ JOB_CHILD_MAX_JOBS = 200
 # When another worker started the job first, the loop asks for another job without sleeping, up to this many times in a
 # row: a persistent error must not make every worker call start_job in a loop.
 MAX_START_JOB_RETRIES_WITHOUT_SLEEP = 3
+# the jobs of these datasets get this many times the maximum duration
+MAX_JOB_DURATION_COEFFICIENTS = {"cerebras/SlimPajama-627B": 10}
+
+
+def get_max_job_duration_seconds(job_info: JobInfo, max_job_duration_seconds: float) -> float:
+    return MAX_JOB_DURATION_COEFFICIENTS.get(job_info["params"]["dataset"], 1) * max_job_duration_seconds
+
+
+def get_next_preview_job_types(job_type: str, shortcut_job_types: Iterable[str]) -> list[str]:
+    """The types of the next steps on the path to a first preview, after a job and the shortcut jobs it computed."""
+    done = {job_type, *shortcut_job_types}
+    return sorted({child for parent, child in PREVIEW_PATH if parent in done} - done)
+
+
+@dataclass
+class NextPreviewJobs:
+    """The next steps of a finished job on the path to a first preview, that the loop starts before the queue's next
+    job."""
+
+    job_types: list[str]
+    dataset: str
+    revision: str
+    priority: Priority
 
 
 def free_memory() -> None:
@@ -146,6 +172,7 @@ class Loop:
         self.blocked_by_pod_memory_deadline = 0.0
         self.current_job_info: Optional[JobInfo] = None
         self.current_job_started_at = 0.0
+        self.next_preview_jobs: Optional[NextPreviewJobs] = None
         self.job_child: Optional[JobChild] = None
         # the children that are replaced exit on their own: the loop reaps them later, instead of waiting for them
         self.exiting_job_children: set[int] = set()
@@ -377,10 +404,7 @@ class Loop:
 
         with StepProfiler("loop", "start_job"):
             try:
-                job_info = self.queue.start_job(
-                    difficulty_min=self.app_config.worker.difficulty_min,
-                    difficulty_max=self.app_config.worker.difficulty_max,
-                )
+                job_info = self.start_job()
                 self.start_job_retries_without_sleep = 0
                 self.set_worker_state(current_job_info=job_info)
                 logging.debug(f"job assigned: {job_info}")
@@ -412,6 +436,7 @@ class Loop:
         with StepProfiler("loop", "finish_job"):
             if job_results is not None:
                 job_manager.finish()
+                self.set_next_preview_jobs(job_info, shortcut_jobs=job_manager.shortcut_jobs_by_key.values())
             self.set_worker_state(current_job_info=None)
 
         # the memory of a job run in a child process goes back to the OS when the loop replaces the child
@@ -422,10 +447,49 @@ class Loop:
                 free_memory()
         return True
 
+    def start_job(self) -> JobInfo:
+        """Start the next preview step of the previous job if it's waiting, else the next job of the queue.
+
+        The previous job created its next steps when it finished: this worker starts one at once, while in the queue
+        it would wait for a worker to pick its namespace at random.
+        """
+        next_preview_jobs, self.next_preview_jobs = self.next_preview_jobs, None
+        if next_preview_jobs is not None:
+            try:
+                return self.queue.start_job_of_revision(
+                    job_types=next_preview_jobs.job_types,
+                    dataset=next_preview_jobs.dataset,
+                    revision=next_preview_jobs.revision,
+                    priority=next_preview_jobs.priority,
+                    difficulty_min=self.app_config.worker.difficulty_min,
+                    difficulty_max=self.app_config.worker.difficulty_max,
+                )
+            except (EmptyQueueError, AlreadyStartedJobError, NoWaitingJobError) as err:
+                logging.debug(f"no next preview step to start: {err}")
+        return self.queue.start_job(
+            difficulty_min=self.app_config.worker.difficulty_min,
+            difficulty_max=self.app_config.worker.difficulty_max,
+        )
+
+    def set_next_preview_jobs(self, job_info: JobInfo, shortcut_jobs: Iterable[CachedJob]) -> None:
+        # the backfill jobs (low priority) don't go before the jobs of higher priority of the queue
+        if job_info["priority"] == Priority.LOW:
+            return
+        job_types = get_next_preview_job_types(job_info["type"], [job["kind"] for job in shortcut_jobs])
+        if job_types:
+            params = job_info["params"]
+            self.next_preview_jobs = NextPreviewJobs(
+                job_types=job_types,
+                dataset=params["dataset"],
+                revision=params["revision"],
+                priority=job_info["priority"],
+            )
+
     def run_job_in_child_process(self, job_manager: JobManager) -> Optional[list[JobResult]]:
         """Compute the job in the child process of the loop, and return its results.
 
         When the pod memory gets close to its limit, the loop kills the child before the kernel kills the whole pod.
+        When the job exceeds its maximum duration, the loop kills the child too, and goes on with the next job.
 
         Returns:
             `list[JobResult]`, *optional*: the results of the job, or None if the child didn't compute them: the job has
@@ -436,8 +500,9 @@ class Loop:
         self.job_child = None
         # the child runs the job in the cache directory of the loop's job runner: the loop removes it if the child dies
         job_runner = job_manager.job_runner
+        job_info = job_manager.job_info
         job = (
-            job_manager.job_info,
+            job_info,
             job_runner.planned_cache_subdirectory if isinstance(job_runner, JobRunnerWithCache) else None,
         )
         try:
@@ -449,6 +514,9 @@ class Loop:
             child.connection.send(job)
         child.jobs += 1
         kill_ratio = self.app_config.worker.kill_job_memory_pct / 100
+        max_duration_seconds = get_max_job_duration_seconds(job_info, self.app_config.worker.max_job_duration_seconds)
+        deadline = time.monotonic() + max_duration_seconds
+        exceeded_maximum_duration = False
         try:
             while True:
                 if child.connection.poll(JOB_MEMORY_CHECK_INTERVAL_SECONDS):
@@ -466,6 +534,14 @@ class Loop:
                         " its limit"
                     )
                     break
+                if time.monotonic() >= deadline:
+                    os.kill(child.pid, signal.SIGKILL)
+                    exceeded_maximum_duration = True
+                    logging.warning(
+                        f"Job {job_info} exceeded maximum duration of {max_duration_seconds:.0f} seconds: killed the"
+                        " running job"
+                    )
+                    break
         except (EOFError, OSError):
             # the child died: the kernel killed it, or it crashed
             pass
@@ -473,9 +549,13 @@ class Loop:
         _, status = os.waitpid(child.pid, 0)
         _remove_prometheus_files(child.pid)
         exit_code = os.waitstatus_to_exitcode(status)
-        # the child didn't run the post_compute hook, which removes the cache directory of the job
+        # the child didn't release the locks of the job (the parquet branch), nor run the post_compute hook, which
+        # removes the cache directory of the job
+        release_locks(owner=job_info["job_id"])
         job_manager.job_runner.post_compute()
-        if exit_code == -signal.SIGKILL:
+        if exceeded_maximum_duration:
+            job_manager.set_exceeded_maximum_duration()
+        elif exit_code == -signal.SIGKILL:
             # killed by the loop, or by the kernel between two checks. The retryable errors backfill retries the job,
             # and its next jobs go to a bigger worker
             job_manager.set_exceeded_maximum_memory()
