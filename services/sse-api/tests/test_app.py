@@ -3,7 +3,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Any, Optional
@@ -153,7 +153,12 @@ def init_hub_cache() -> None:
     )
 
 
-async def update_hub_cache() -> None:
+WaitForPendingEvents = Callable[[int], Awaitable[None]]
+
+
+async def update_hub_cache(wait_for_pending_events: WaitForPendingEvents) -> None:
+    # the change stream reads the updated document when it returns the event (updateLookup): before the next write
+    # to the same document, wait for the event of the previous one. The last 5 writes send one event each.
     await sleep()
     upsert_response(
         kind=HUB_CACHE_KIND,
@@ -206,7 +211,7 @@ async def update_hub_cache() -> None:
         },
         http_status=HTTPStatus.OK,
     )
-    await sleep()
+    await wait_for_pending_events(5)
     upsert_response(
         kind=HUB_CACHE_KIND,
         dataset="dataset1",
@@ -219,7 +224,7 @@ async def update_hub_cache() -> None:
         },
         http_status=HTTPStatus.OK,
     )
-    await sleep()
+    await wait_for_pending_events(4)
     upsert_response(
         kind=HUB_CACHE_KIND,
         dataset="dataset1",
@@ -232,12 +237,12 @@ async def update_hub_cache() -> None:
         },  # ^ not important
         http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
     )
-    await sleep()
+    await wait_for_pending_events(3)
     delete_response(
         kind=HUB_CACHE_KIND,
         dataset="dataset1",
     )
-    await sleep()
+    await wait_for_pending_events(2)
     upsert_response(
         kind=HUB_CACHE_KIND,
         dataset="dataset1",
@@ -250,7 +255,7 @@ async def update_hub_cache() -> None:
         },  # ^ not important
         http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
     )
-    await sleep()
+    await wait_for_pending_events(1)
     upsert_response(
         kind=HUB_CACHE_KIND,
         dataset="dataset1",
@@ -358,9 +363,18 @@ async def check(
     client: httpx.AsyncClient,
     url: str,
     expected_events: EventsList,
-    update: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
+    update: Optional[Callable[[WaitForPendingEvents], Coroutine[Any, Any, None]]] = None,
     num_events_before_update: int = 0,
 ) -> None:
+    assert update is None or num_events_before_update < len(expected_events)
+    num_received_events = 0
+    event_received = asyncio.Event()
+
+    async def wait_for_pending_events(num_pending_events: int) -> None:
+        while len(expected_events) - num_received_events > num_pending_events:
+            event_received.clear()
+            await event_received.wait()
+
     async with client.sse(url) as event_source:
         # the endpoint subscribes to the changes before it sends the response headers
         update_task: Optional[asyncio.Task[None]] = None
@@ -368,10 +382,12 @@ async def check(
             event_iter = aiter(event_source)
             for i, expected_event in enumerate(expected_events):
                 if update and i == num_events_before_update:
-                    update_task = asyncio.create_task(update())
+                    update_task = asyncio.create_task(update(wait_for_pending_events))
                 event = await asyncio.wait_for(anext(event_iter), timeout=EVENT_TIMEOUT)
                 assert event.event == "message", event.data
                 assert event.data == json.dumps(expected_event)
+                num_received_events += 1
+                event_received.set()
             if update_task:
                 await update_task
             with pytest.raises(TimeoutError):

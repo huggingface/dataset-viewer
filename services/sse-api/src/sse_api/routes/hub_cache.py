@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -31,7 +32,7 @@ def create_hub_cache_endpoint(hub_cache_watcher: HubCacheWatcher) -> Endpoint:
         all = get_request_parameter(request, "all", default="false").lower() == "true"
         # ^ the values that trigger the initialization are "true", "True" and any other case-insensitive variant
 
-        uuid, event = hub_cache_watcher.subscribe()
+        uuid, queue = hub_cache_watcher.subscribe()
         logging.info(f"/hub-cache {all=} {uuid=}")
         if all:
             init_task = hub_cache_watcher.run_initialization(uuid)
@@ -47,12 +48,14 @@ def create_hub_cache_endpoint(hub_cache_watcher: HubCacheWatcher) -> Endpoint:
                         )
                         _last_time = time.time()
                         _count_since_last_time = 0
-                    new_value = await event.wait_value()
-                    event.clear()
-                    if new_value is not None:
-                        logging.debug(f"Sending new value: {new_value}")
-                        _count_since_last_time += 1
-                        yield ServerSentEvent(data=json.dumps(dataclasses.asdict(new_value)), event="message")
+                    try:
+                        new_value = await queue.get()
+                    except asyncio.QueueShutDown:
+                        return
+                    queue.task_done()
+                    logging.debug(f"Sending new value: {new_value}")
+                    _count_since_last_time += 1
+                    yield ServerSentEvent(data=json.dumps(dataclasses.asdict(new_value)), event="message")
             finally:
                 logging.info(
                     f"SSE events sent in the last {int(time.time() - _last_time)}s: {_count_since_last_time} ({uuid=})"

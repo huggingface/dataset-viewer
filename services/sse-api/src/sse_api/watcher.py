@@ -11,12 +11,15 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo.errors import PyMongoError
+from pymongo.errors import CollectionInvalid, OperationFailure, PyMongoError
 from pymongo.read_preferences import ReadPreference
 
 from sse_api.constants import HUB_CACHE_KIND
 
 DatasetHubCacheResponse = Mapping[str, Any]
+
+# ChangeStreamFatalError and ChangeStreamHistoryLost: the change stream cannot resume from the token
+RESUME_TOKEN_LOST_ERROR_CODES = {280, 286}
 
 
 class ChangeStreamInitError(Exception):
@@ -30,50 +33,61 @@ class HubCacheChangedEventValue:
     # ^ None if the dataset has been deleted, or the value is an error response
 
 
-class HubCacheChangedEvent(asyncio.Event):
-    """Subclass of asyncio.Event which is able to send a value to the waiter"""
+# a subscriber with this many changes not read yet is too slow: it is disconnected, so that it can reconnect
+MAX_PENDING_CHANGES = 10_000
+# the initialization waits for the subscriber to read this many entries before it sends more
+INIT_BATCH_SIZE = 100
 
-    _hub_cache_value: Optional[HubCacheChangedEventValue]
-
-    def __init__(self, *, hub_cache_value: Optional[HubCacheChangedEventValue] = None):
-        super().__init__()
-        self._hub_cache_value = hub_cache_value
-        super().set()
-
-    def set_value(self, *, hub_cache_value: Optional[HubCacheChangedEventValue] = None) -> None:
-        self._hub_cache_value = hub_cache_value
-        return super().set()
-
-    async def wait_value(self) -> Optional[HubCacheChangedEventValue]:
-        """The caller is responsible to call self.clear() when the event has been handled"""
-        await super().wait()
-        return self._hub_cache_value
+HubCacheChangesQueue = asyncio.Queue[HubCacheChangedEventValue]
 
 
 @dataclass
 class HubCachePublisher:
-    _watchers: dict[str, HubCacheChangedEvent]
+    _watchers: dict[str, HubCacheChangesQueue]
 
     def _notify_change(
         self,
         *,
         dataset: str,
         hub_cache: Optional[DatasetHubCacheResponse],
-        suscriber: Optional[str] = None,
     ) -> None:
         hub_cache_value = HubCacheChangedEventValue(dataset=dataset, hub_cache=hub_cache)
-        for watcher, event in self._watchers.items():
-            if suscriber is None or suscriber == watcher:
-                event.set_value(hub_cache_value=hub_cache_value)
+        for watcher, queue in list(self._watchers.items()):
+            if queue.qsize() >= MAX_PENDING_CHANGES:
+                logging.warning(f"the subscriber {watcher} does not read the hub-cache changes: disconnect it")
+                self._unsubscribe(watcher)
+                continue
+            queue.put_nowait(hub_cache_value)
+
+    async def _send_initial_value(
+        self,
+        *,
+        suscriber: str,
+        dataset: str,
+        hub_cache: Optional[DatasetHubCacheResponse],
+    ) -> bool:
+        """Returns False if the subscriber is gone."""
+        queue = self._watchers.get(suscriber)
+        if queue is None:
+            return False
+        if queue.qsize() >= INIT_BATCH_SIZE:
+            await queue.join()
+        try:
+            queue.put_nowait(HubCacheChangedEventValue(dataset=dataset, hub_cache=hub_cache))
+        except asyncio.QueueShutDown:
+            return False
+        return True
 
     def _unsubscribe(self, uuid: str) -> None:
-        self._watchers.pop(uuid)
+        queue = self._watchers.pop(uuid, None)
+        if queue is not None:
+            queue.shutdown(immediate=True)
 
-    def _subscribe(self) -> tuple[str, HubCacheChangedEvent]:
-        event = HubCacheChangedEvent()
+    def _subscribe(self) -> tuple[str, HubCacheChangesQueue]:
+        queue: HubCacheChangesQueue = asyncio.Queue()
         uuid = uuid4().hex
-        self._watchers[uuid] = event
-        return (uuid, event)
+        self._watchers[uuid] = queue
+        return (uuid, queue)
 
 
 class HubCacheWatcher:
@@ -86,7 +100,9 @@ class HubCacheWatcher:
     def __init__(self, client: AsyncIOMotorClient, db_name: str, collection_name: str) -> None:
         self._client = client
         # Offload change stream + initial scan from primary (hot collection; write conflicts).
-        self._collection = self._client[db_name][collection_name].with_options(
+        self._database = self._client[db_name]
+        self._collection_name = collection_name
+        self._collection = self._database[collection_name].with_options(
             read_preference=ReadPreference.SECONDARY_PREFERRED,
         )
         self._publisher = HubCachePublisher(_watchers={})
@@ -122,15 +138,15 @@ class HubCacheWatcher:
         with contextlib.suppress(asyncio.CancelledError):
             await self._watch_task
 
-    def subscribe(self) -> tuple[str, HubCacheChangedEvent]:
+    def subscribe(self) -> tuple[str, HubCacheChangesQueue]:
         """
-        Subscribe to random value changes for the given space.
+        Subscribe to the hub-cache changes.
         The caller is responsible for calling `self.unsubscribe` to release resources.
 
         Returns:
-            `tuple[str, HubCacheChangedEvent]`:
-                A 2-tuple containing a UUID and an instance of RandomValueChangedEvent.
-                RandomValueChangedEvent can be `await`ed to be notified of updates to the random value.
+            `tuple[str, HubCacheChangesQueue]`:
+                A 2-tuple containing a UUID and the queue of the changes. The caller must call `task_done()` after each
+                `get()`. The queue is shut down if the caller does not read it fast enough.
                 UUID must be passed when unsubscribing to release the associated resources.
         """
         return self._publisher._subscribe()
@@ -156,12 +172,18 @@ class HubCacheWatcher:
             batch_size=1,
         ):
             # ^ should we use batch_size=100 instead, and send a list of contents?
-            dataset = document["dataset"]
-            self._publisher._notify_change(
+            if not await self._publisher._send_initial_value(
                 suscriber=suscriber,
-                dataset=dataset,
+                dataset=document["dataset"],
                 hub_cache=(document["content"] if document["http_status"] == HTTPStatus.OK else None),
-            )
+            ):
+                return
+
+    async def _enable_pre_and_post_images(self) -> None:
+        # a collection created again by an upsert has no pre-images, which are required to report the delete events
+        with contextlib.suppress(CollectionInvalid):
+            await self._database.create_collection(self._collection_name)
+        await self._database.command("collMod", self._collection_name, changeStreamPreAndPostImages={"enabled": True})
 
     async def _watch_loop(self, stream_opened: asyncio.Future[None]) -> None:
         """
@@ -198,6 +220,9 @@ class HubCacheWatcher:
                 max_await_time_ms=30_000,
             )
             try:
+                if stream_opened.done():
+                    # the stream may have ended because the collection was dropped
+                    await self._enable_pre_and_post_images()
                 async with stream:
                     if not stream_opened.done():
                         stream_opened.set_result(None)
@@ -241,4 +266,9 @@ class HubCacheWatcher:
                 )
                 if not stream_opened.done():
                     raise ChangeStreamInitError() from exc
+                if isinstance(exc, OperationFailure) and exc.code in RESUME_TOKEN_LOST_ERROR_CODES:
+                    logging.error(
+                        "hub-cache change stream cannot resume: the changes since the error are not published"
+                    )
+                    resume_token = None
                 await asyncio.sleep(2.0)
