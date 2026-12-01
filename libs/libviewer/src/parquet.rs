@@ -24,6 +24,10 @@ use parquet::file::metadata::{
 
 type Result<T, E = ParquetError> = std::result::Result<T, E>;
 
+/// The decoded size of the rows is checked after each batch: a few rows of nested data can decode to
+/// gigabytes, so the batches are small (the default is 1024 rows, more than a page of the viewer)
+const BATCH_SIZE: usize = 16;
+
 pub fn scan_size_exceeded(num_bytes: u64, limit: u64) -> ParquetError {
     ParquetError::General(format!(
         "Scan size limit exceeded: attempted to read {num_bytes} bytes, limit is {limit} bytes"
@@ -270,6 +274,7 @@ pub fn read_batch_stream(
             .with_projection(parquet_fields)
             .with_offset(offset as usize)
             .with_limit(limit as usize)
+            .with_batch_size(BATCH_SIZE)
             .build()?;
     Ok(batch_stream)
 }
@@ -748,5 +753,26 @@ mod tests {
             scan_size(&metadata, 0, 100) >= 1_000_000,
             "the decoded rows take 1 MB"
         );
+    }
+
+    #[tokio::test]
+    async fn read_batch_stream_returns_small_batches() {
+        // one row group of 100 rows: the decoded size is checked before the whole row group is decoded
+        let data = paged_parquet();
+        let metadata = Arc::new(metadata_of(&data, PageIndexPolicy::Skip));
+        let file_size = data.len() as u64;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        store
+            .put(&Path::from("data.parquet"), data.into())
+            .await
+            .unwrap();
+        let batches =
+            read_batch_stream(store, "data.parquet", metadata, 0, 100, u64::MAX, file_size)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+        assert!(batches.iter().all(|b| b.num_rows() <= BATCH_SIZE));
     }
 }

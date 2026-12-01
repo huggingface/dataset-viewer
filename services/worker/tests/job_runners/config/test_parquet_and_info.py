@@ -23,6 +23,7 @@ from datasets.packaged_modules.generator.generator import (
     Generator as ParametrizedGeneratorBasedBuilder,
 )
 from datasets.utils.py_utils import asdict
+from huggingface_hub import hf_file_system
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
 from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
@@ -45,6 +46,7 @@ from worker.job_runners.config.parquet_and_info import (
     get_delete_operations,
     get_urlpaths_in_gen_kwargs,
     get_writer_batch_size_from_info,
+    hf_file_system_reads_with_timeout,
     limit_parquet_writes,
     list_generated_parquet_files,
     parse_repo_filename,
@@ -989,3 +991,13 @@ def test_disallow_embed_local_files(text_file: str, tmp_path: Path) -> None:
         builder.download_and_prepare(file_format="parquet")
         table = pq.read_table(list(Path(cache_dir).rglob("*.parquet"))[0])
         assert table.to_pydict() == {"image": [{"bytes": None, "path": text_file}]}
+
+
+def test_hf_file_system_reads_with_timeout() -> None:
+    # HfFileSystem reads the Xet files with the session that its module-level get_xet_session returns
+    with hf_file_system_reads_with_timeout():
+        session = hf_file_system.get_xet_session()
+        assert session is hf_file_system.get_xet_session()
+    assert hf_file_system.get_xet_session() is not session
+    assert "client.read_timeout=datetime.timedelta(seconds=10)" in repr(session)
+    assert "client.connect_timeout=datetime.timedelta(seconds=10)" in repr(session)
