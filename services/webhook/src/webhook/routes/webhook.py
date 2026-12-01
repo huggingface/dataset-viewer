@@ -102,13 +102,9 @@ def process_payload(
             logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
             return None
         revision = payload["repo"].get("headSha")
-        if (
-            event == "update"
-            and get_current_revision(dataset) == revision
-            and not (payload.get("updatedConfig") or {}).get("private", False)
-        ):
+        visibility_changed = "private" in (payload.get("updatedConfig") or {})
+        if event == "update" and get_current_revision(dataset) == revision and not visibility_changed:
             # ^ it filters out the webhook calls when the refs/convert/parquet branch is updated
-            # ^ it also filters switching from private to public if the headSha is in the cache (i.e. if the user is PRO/Enterprise)
             logging.warning(
                 f"Webhook revision for {dataset} is the same as the current revision in the db - skipping update."
             )
