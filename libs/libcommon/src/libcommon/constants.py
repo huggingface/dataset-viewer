@@ -67,11 +67,10 @@ MAX_FAILED_RUNS_PER_ERROR_CODE = {
     "CreateCommitError": LARGE_MAX_FAILED_RUNS,
     "HfHubError": LARGE_MAX_FAILED_RUNS,
     "LockedDatasetTimeoutError": LARGE_MAX_FAILED_RUNS,
-    # retried only once the parents are computed (see DatasetBackfillPlan)
     PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE: LARGE_MAX_FAILED_RUNS,
 }
-# The errors that make the backfill-retryable-errors cron select a dataset. A missing parent is not a failure of the job:
-# the job of the parent creates the job of the child when it finishes, and the daily backfill sees the other cases.
+# The errors that make the backfill-retryable-errors cron select a dataset. PreviousStepStillProcessingError is not a
+# failure of the job: the job of the parent creates the job of the child when it finishes.
 ERROR_CODES_TO_RETRY = [
     error_code
     for error_code in MAX_FAILED_RUNS_PER_ERROR_CODE

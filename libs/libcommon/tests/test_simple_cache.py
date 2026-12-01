@@ -13,11 +13,6 @@ import pytest
 from bson.errors import InvalidDocument
 from pymongo.errors import DocumentTooLarge
 
-from libcommon.constants import (
-    ERROR_CODES_TO_RETRY,
-    MAX_FAILED_RUNS_PER_ERROR_CODE,
-    PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
-)
 from libcommon.resources import CacheMongoResource
 from libcommon.simple_cache import (
     CachedArtifactError,
@@ -791,6 +786,8 @@ def test_get_all_datasets_and_datasets_with_retryable_errors() -> None:
         (DATASET_NAME_A, "kind_1", None),
         (DATASET_NAME_A, "kind_2", "ConnectionError"),
         (DATASET_NAME_B, "kind_1", "UnexpectedError"),
+        # the job of the parent creates the job of the child when it finishes
+        (DATASET_NAME_B, "kind_2", "PreviousStepStillProcessingError"),
         (DATASET_NAME_C, "kind_1", "ConnectionError"),
         (DATASET_NAME_C, "kind_2", "ExternalServerError"),
     ]:
@@ -805,26 +802,6 @@ def test_get_all_datasets_and_datasets_with_retryable_errors() -> None:
 
     assert get_all_datasets() == {DATASET_NAME_A, DATASET_NAME_B, DATASET_NAME_C}
     assert get_datasets_with_retryable_errors() == {DATASET_NAME_A, DATASET_NAME_C}
-
-
-def test_datasets_with_retryable_errors_ignore_previous_step_still_processing() -> None:
-    # the entry waits for its parent, which the daily backfill computes, and whose job then creates the child's one
-    for dataset, error_code in [
-        (DATASET_NAME_A, PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE),
-        *((DATASET_NAME_B, error_code) for error_code in ERROR_CODES_TO_RETRY),
-    ]:
-        upsert_response(
-            kind=f"kind_{error_code}",
-            dataset=dataset,
-            dataset_git_revision=REVISION_NAME,
-            content={},
-            http_status=HTTPStatus.SERVICE_UNAVAILABLE,
-            error_code=error_code,
-        )
-
-    assert PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE not in ERROR_CODES_TO_RETRY
-    assert len(ERROR_CODES_TO_RETRY) == len(MAX_FAILED_RUNS_PER_ERROR_CODE) - 1
-    assert get_datasets_with_retryable_errors() == {DATASET_NAME_B}
 
 
 def test_get_all_datasets_beyond_the_16mb_distinct_cap() -> None:

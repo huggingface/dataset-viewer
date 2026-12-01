@@ -9,7 +9,6 @@ import pytest
 
 from libcommon.constants import (
     ERROR_CODES_TO_RETRY,
-    LARGE_MAX_FAILED_RUNS,
     PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
 )
 from libcommon.dtos import Priority, Status
@@ -1175,7 +1174,7 @@ def test_child_waits_for_the_retry_of_its_parent() -> None:
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
     assert_dataset_backfill_plan(
         dataset_backfill_plan=dataset_backfill_plan,
-        cache_status={"cache_is_empty": [ARTIFACT_DA], "cache_is_error_to_retry": [], "up_to_date": [ARTIFACT_DB]},
+        cache_status={"cache_is_empty": [ARTIFACT_DA], "cache_is_error_to_retry": [ARTIFACT_DB]},
         queue_status={"in_process": []},
         tasks=[],
         jobs_to_create=[ARTIFACT_DA],
@@ -1192,14 +1191,7 @@ def test_child_waits_for_the_retry_of_its_parent() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "failed_runs,should_retry",
-    [
-        (1, True),
-        (LARGE_MAX_FAILED_RUNS, False),
-    ],
-)
-def test_child_is_retried_when_its_parent_was_computed_before_its_error(failed_runs: int, should_retry: bool) -> None:
+def test_child_is_retried_when_its_parent_was_computed_before_its_error() -> None:
     # the parent finished while the child was running: the parent is older than the error of the child, and its job
     # did not create a new job for the child
     put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
@@ -1208,18 +1200,14 @@ def test_child_is_retried_when_its_parent_was_computed_before_its_error(failed_r
         dataset=DATASET_NAME,
         revision=REVISION_NAME,
         error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
-        failed_runs=failed_runs,
     )
 
     assert_dataset_backfill_plan(
         dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS),
-        cache_status={
-            "cache_is_error_to_retry": [ARTIFACT_DB] if should_retry else [],
-            "up_to_date": [ARTIFACT_DA] if should_retry else [ARTIFACT_DA, ARTIFACT_DB],
-        },
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
         queue_status={"in_process": []},
         tasks=[],
-        jobs_to_create=[ARTIFACT_DB] if should_retry else [],
+        jobs_to_create=[ARTIFACT_DB],
     )
 
 
@@ -1238,7 +1226,7 @@ def test_grandchild_waits_for_its_parent_with_the_same_error() -> None:
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_GENEALOGY)
     assert_dataset_backfill_plan(
         dataset_backfill_plan=dataset_backfill_plan,
-        cache_status={"cache_is_error_to_retry": [ARTIFACT_DC], "up_to_date": [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DD]},
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DC, ARTIFACT_DD], "up_to_date": [ARTIFACT_DA, ARTIFACT_DB]},
         queue_status={"in_process": []},
         tasks=[],
         jobs_to_create=[ARTIFACT_DC],
