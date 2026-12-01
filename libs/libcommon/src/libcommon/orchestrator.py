@@ -24,6 +24,7 @@ from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
+    PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
     SPLIT_HAS_PREVIEW_KIND,
     YAML_FIELDS_TO_CHECK,
 )
@@ -50,7 +51,7 @@ from libcommon.simple_cache import (
     update_revision_of_dataset_responses,
     upsert_response_params,
 )
-from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
+from libcommon.state import ArtifactState, CacheState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
 
@@ -863,6 +864,26 @@ class DatasetBackfillPlan(Plan):
             for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
         )
 
+    def _waits_for_a_parent(self, artifact_state: ArtifactState) -> bool:
+        # The entry is an error because a parent had no cache entry when the job ran. A retry is useless while a
+        # parent has no entry (it is computed by this plan, and its job creates this one when it finishes), or has the
+        # same error (it is retried first). Once all the parents are computed, the entry is retried: a parent that
+        # finished while the job was running is older than the entry, and its job did not create a new one.
+        def is_waiting(cache_state: CacheState) -> bool:
+            return (
+                cache_state.cache_entry_metadata is None
+                or cache_state.cache_entry_metadata["error_code"] == PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE
+            )
+
+        return (
+            artifact_state.cache_state.exists
+            and is_waiting(artifact_state.cache_state)
+            and any(
+                is_waiting(parent_artifact_state.cache_state)
+                for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
+            )
+        )
+
     def _get_cache_status(self) -> CacheStatus:
         cache_status = CacheStatus()
 
@@ -890,7 +911,7 @@ class DatasetBackfillPlan(Plan):
                     continue
 
                 # is an error that can be retried?
-                if artifact_state.cache_state.is_error_to_retry():
+                if artifact_state.cache_state.is_error_to_retry() and not self._waits_for_a_parent(artifact_state):
                     cache_status.cache_is_error_to_retry[artifact_state.id] = artifact_state
                     continue
 
