@@ -11,6 +11,7 @@ from functools import lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
 
+import httpx2
 import pandas as pd
 from bson import ObjectId
 from huggingface_hub import DatasetCard, HfApi, HfFileSystem, get_session
@@ -266,6 +267,9 @@ def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> Ta
         # nothing writes to refs/convert/duckdb anymore), and the Hub returns 500s for about an hour after a
         # concurrent deletion left a lock on the ref
         logging.warning(f"Could not delete the {branch} branch of {dataset}: {err}")
+        return TasksStatistics(num_deleted_ref_branches=0)
+    except httpx2.TransportError as err:
+        logging.warning(f"Could not delete the {branch} branch of {dataset}: {type(err).__name__} {err}")
         return TasksStatistics(num_deleted_ref_branches=0)
     return TasksStatistics(num_deleted_ref_branches=1)
 
@@ -1060,11 +1064,21 @@ def get_impacted_files_from_diff(diff_chunks: Iterable[bytes]) -> set[str]:
         `set[str]`: the impacted files
     """
     impacted_files: set[str] = set()
+    unparsed_header: Optional[bytes] = None
     for line in _iter_diff_lines(diff_chunks):
-        if (impacted_file := _get_impacted_file(line)) is not None:
+        if line.startswith(b"diff --git "):
+            if unparsed_header is not None:
+                break
+            unparsed_header = line
+        elif (impacted_file := _get_impacted_file(line)) is not None:
+            unparsed_header = None
             impacted_files.add(impacted_file)
             if impacted_file not in SMART_UPDATE_FILES:
                 break
+    if unparsed_header is not None:
+        # the diff of a binary file, of a file with a quoted (non-ASCII) name or of a mode change has no line that
+        # gives the name of the file: the header stands for it, and it is not in SMART_UPDATE_FILES
+        impacted_files.add(unparsed_header.decode("utf-8", errors="replace"))
     return impacted_files
 
 
@@ -1152,7 +1166,7 @@ class SmartDatasetUpdatePlan(Plan):
         headers = build_hf_headers(token=self.hf_token, library_name="dataset-viewer")
         with get_session().stream(
             "GET",
-            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.revision}^..{self.revision}",
+            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.old_revision}..{self.revision}",
             timeout=10,
             headers=headers,
         ) as resp:
@@ -1490,16 +1504,18 @@ def finish_job(
     # ^ change the priority of children jobs if the priority was updated during the job
     # trigger the next steps before removing the job from the queue: in between, the API would find the cache entry
     # of the job and no pending job for the next steps, and answer that their responses don't exist
-    plan = AfterJobPlan(
-        job_info=job_info,
-        shortcut_jobs_by_key=shortcut_jobs_by_key.copy(),
-        processing_graph=processing_graph,
-    )
-    with StepProfiler("orchestrator.finish_job", "after_job_plan_run"):
-        statistics = plan.run()
-    # finish the job
-    with StepProfiler("orchestrator.finish_job", "finish_job"):
-        Queue().finish_job(job_id=job_info["job_id"])
+    try:
+        plan = AfterJobPlan(
+            job_info=job_info,
+            shortcut_jobs_by_key=shortcut_jobs_by_key.copy(),
+            processing_graph=processing_graph,
+        )
+        with StepProfiler("orchestrator.finish_job", "after_job_plan_run"):
+            statistics = plan.run()
+    finally:
+        # a job left in the started status would be marked as crashed, which overwrites its cache entry
+        with StepProfiler("orchestrator.finish_job", "finish_job"):
+            Queue().finish_job(job_id=job_info["job_id"])
     logging.debug("jobs have been created for the next steps, and the job has been finished.")
     return statistics
 

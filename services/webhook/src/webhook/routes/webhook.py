@@ -95,11 +95,26 @@ def process_payload(
         if (
             event == "update"
             and updated_refs
-            and all(updated_ref.get("ref", "").startswith("refs/convert/") for updated_ref in updated_refs)
+            and all((updated_ref.get("ref") or "").startswith("refs/convert/") for updated_ref in updated_refs)
         ):
             # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
             # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
-            logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
+            revision = payload["repo"].get("headSha")
+            if revision is None or get_current_revision(dataset) == revision:
+                logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
+                return None
+            # the webhook of the last commit on main was missed: update the dataset, but keep its contents and
+            # its refs/convert/* branches
+            logging.info(f"Webhook for {dataset} only updates refs/convert/* branches, but main moved - updating.")
+            update_dataset(
+                dataset=dataset,
+                priority=Priority.NORMAL,
+                blocked_datasets=blocked_datasets,
+                hf_endpoint=hf_endpoint,
+                hf_token=hf_token,
+                hf_timeout_seconds=hf_timeout_seconds,
+                storage_clients=storage_clients,
+            )
             return None
         revision = payload["repo"].get("headSha")
         if (

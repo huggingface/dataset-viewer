@@ -14,6 +14,8 @@ from libcommon.storage_client import StorageClient
 
 MAX_BACKFILL_WORKERS = 8
 LOG_BATCH = 100
+# without a timeout, a Hub request that stalls blocks its thread, and the run, forever
+HF_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -90,7 +92,7 @@ def try_backfill_dataset(
                 blocked_datasets=blocked_datasets,
                 hf_token=hf_token,
                 priority=Priority.LOW,
-                hf_timeout_seconds=None,
+                hf_timeout_seconds=HF_TIMEOUT_SECONDS,
                 storage_clients=storage_clients,
             ),
         )

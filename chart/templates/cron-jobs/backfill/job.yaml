@@ -14,6 +14,7 @@ spec:
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
+      activeDeadlineSeconds: {{ .Values.backfill.activeDeadlineSeconds }}
       ttlSecondsAfterFinished: 3600
       template:
         spec:

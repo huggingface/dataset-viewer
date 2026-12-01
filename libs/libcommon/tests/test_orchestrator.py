@@ -7,6 +7,7 @@ from http import HTTPStatus
 from typing import Any, Optional, Union
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
@@ -257,6 +258,24 @@ def test_finish_job_plans_the_next_jobs_before_the_job_leaves_the_queue() -> Non
         finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_GENEALOGY)
 
     assert waiting_jobs_when_the_job_leaves == [1]
+    assert JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED).count() == 0
+
+
+def test_finish_job_finishes_the_job_when_the_plan_fails() -> None:
+    # a job left in the started status is later marked as crashed, which overwrites its cache entry
+    Queue().add_job(
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        config=None,
+        split=None,
+        job_type=STEP_DA,
+        priority=Priority.NORMAL,
+        difficulty=DIFFICULTY,
+    )
+    job_info = Queue().start_job()
+    with patch.object(AfterJobPlan, "run", side_effect=RuntimeError("database error")):
+        with pytest.raises(RuntimeError):
+            finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_GENEALOGY)
     assert JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED).count() == 0
 
 
@@ -598,6 +617,17 @@ def test_remove_dataset() -> None:
     pending_jobs_df = Queue().get_pending_jobs_df(dataset=DATASET_NAME)
     assert len(pending_jobs_df) == 1
     assert has_some_cache(dataset=DATASET_NAME) is False
+
+
+@pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])
+@pytest.mark.parametrize("error", [httpx2.ReadTimeout("timed out"), httpx2.ConnectError("connection refused")])
+def test_delete_ref_branch_transport_error(
+    task_class: type[Union[DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask]],
+    error: httpx2.TransportError,
+) -> None:
+    task = task_class(dataset=DATASET_NAME, committer_hf_token="token")
+    with patch("libcommon.orchestrator.HfApi.delete_branch", side_effect=error):
+        assert task.run().num_deleted_ref_branches == 0
 
 
 @pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])
