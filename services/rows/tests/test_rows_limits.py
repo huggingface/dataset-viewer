@@ -38,8 +38,8 @@ class FakeRowsIndex:
         return pa.table({"a": [offset]}).slice(0, length), []
 
 
-def request(split: str = "train") -> Request:
-    query = f"dataset=ds&config=default&split={split}&offset=0&length=1".encode()
+def request(split: str = "train", dataset: str = "ds") -> Request:
+    query = f"dataset={dataset}&config=default&split={split}&offset=0&length=1".encode()
     return Request({"type": "http", "method": "GET", "path": "/rows", "query_string": query, "headers": []})
 
 
@@ -153,16 +153,12 @@ def no_parquet_metadata(**_: Any) -> FakeRowsIndex:
 
 @pytest.mark.anyio
 async def test_a_cyberharem_dataset_without_cache_is_not_found_and_not_backfilled(tmp_path: Any) -> None:
-    query = b"dataset=CyberHarem/ds&config=default&split=train&offset=0&length=1"
-    cyberharem_request = Request(
-        {"type": "http", "method": "GET", "path": "/rows", "query_string": query, "headers": []}
-    )
     with (
         patch.object(rows, "RowsIndex", no_parquet_metadata),
         patch.object(rows, "auth_check", no_auth_check),
         patch("libapi.utils.update_dataset") as update_dataset,
     ):
-        response = await endpoint(tmp_path)(cyberharem_request)
+        response = await endpoint(tmp_path)(request(dataset="CyberHarem/ds"))
 
     assert response.status_code == HTTPStatus.NOT_FOUND
     assert response.headers["X-Error-Code"] == "ResponseNotFound"
