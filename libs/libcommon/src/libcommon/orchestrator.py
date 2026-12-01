@@ -55,9 +55,11 @@ from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
 
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
-# (created_at) instead of joining the back, so a preview waits in line once, and the other children get the LOW
-# priority. dataset-config-names lists the default config first, so the Hub gets the preview of the config it shows.
-# Re-runs from other parents (e.g. config-info, config-parquet-metadata) join the back as before.
+# (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
+# (e.g. config-info, config-parquet-metadata) join the back as before.
+# In a fan-out (one job per config, or per split), only the first child gets the priority of the plan: the other ones
+# are LOW. dataset-config-names lists the default config first, and the splits are ordered as the Hub orders them
+# (order_split_names), so the Hub gets the preview of the config and the split it shows.
 # The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
 PREVIEW_PATH = {
     ("dataset-init", DATASET_CONFIG_NAMES_KIND),
@@ -66,6 +68,14 @@ PREVIEW_PATH = {
     (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
 }
 PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
+HUB_DEFAULT_SPLITS = ["train", "validation", "test"]
+
+
+def order_split_names(split_names: list[str]) -> list[str]:
+    """Order the split names as the Hub does: train, validation, test when they are all in this set, else unchanged."""
+    ordered = [split for split in HUB_DEFAULT_SPLITS if split in split_names]
+    return ordered if len(ordered) == len(split_names) else split_names
+
 
 # TODO: clean dangling cache entries
 
@@ -181,6 +191,31 @@ class CreateJobsTask(Task):
                     f" created, but {num_created_jobs} were created."
                 )
             return TasksStatistics(num_created_jobs=num_created_jobs)
+
+
+@dataclass
+class PromoteWaitingJobTask(Task):
+    job_id: str
+    priority: Priority
+
+    def __post_init__(self) -> None:
+        # for debug and testing
+        self.id = f"PromoteWaitingJob,{self.priority.value}"
+        self.long_id = f"PromoteWaitingJob,{self.job_id},{self.priority.value}"
+
+    def run(self) -> TasksStatistics:
+        """
+        Raise the priority of a waiting job.
+
+        Returns:
+            `TasksStatistics`: The statistics of the job promotion.
+        """
+        with StepProfiler(
+            method="PromoteWaitingJobTask.run",
+            step="all",
+        ):
+            Queue().raise_waiting_job_priority(job_id=self.job_id, priority=self.priority)
+            return TasksStatistics()
 
 
 @dataclass
@@ -411,6 +446,7 @@ class UpdateRevisionOfDatasetStorageTask(Task):
 
 
 SupportedTask = Union[
+    PromoteWaitingJobTask,
     CreateJobsTask,
     DeleteWaitingJobsTask,
     DeleteDatasetWaitingJobsTask,
@@ -491,6 +527,7 @@ class AfterJobPlan(Plan):
     revision: str = field(init=False)
     priority: Priority = field(init=False)
     queue_place_kept_for: set[str] = field(init=False, default_factory=set)
+    fan_out_priority_given_to: set[str] = field(init=False, default_factory=set)
     min_difficulties: dict[tuple[str, Optional[str], Optional[str]], int] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -524,6 +561,8 @@ class AfterJobPlan(Plan):
                         next_processing_steps.append((shortcut_job, next_processing_step))
                 except ProcessingStepDoesNotExist as e:
                     raise ValueError(f"Processing step with job type: {job_type} does not exist") from e
+
+        self.hand_over_the_priority_of_a_failed_config()
 
         if len(next_processing_steps) == 0:
             # no next processing step, nothing to do
@@ -583,7 +622,7 @@ class AfterJobPlan(Plan):
                             name_field="config",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
                 for config_name in config_names:
-                    self.update(next_processing_step, config_name, None, cached_job["kind"])
+                    self.update(next_processing_step, config_name, None, cached_job["kind"], fan_out=True)
             elif cached_job_input_type == "config" and next_processing_step.input_type == "split":
                 # going to lower level (fan-out), one job is expected per split, we need the list of splits
                 # C -> S
@@ -596,8 +635,11 @@ class AfterJobPlan(Plan):
                             names_field="splits",
                             name_field="split",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
+                    split_names = order_split_names(split_names)
                 for split_name in split_names:
-                    self.update(next_processing_step, cached_job["config"], split_name, cached_job["kind"])
+                    self.update(
+                        next_processing_step, cached_job["config"], split_name, cached_job["kind"], fan_out=True
+                    )
             else:
                 raise NotImplementedError(
                     f"Unsupported input types: {cached_job_input_type} -> {next_processing_step.input_type}"
@@ -611,12 +653,50 @@ class AfterJobPlan(Plan):
         if self.job_infos_to_create:
             self.add_task(CreateJobsTask(job_infos=list(self.job_infos_to_create.values())))
 
+    def hand_over_the_priority_of_a_failed_config(self) -> None:
+        """When the split names of the config that got the priority (the first one) fail, give the priority to the
+        next config: the Hub shows the first config that is not failed, and its /splits answer lists the pending configs
+        with a 200 status, which does not promote the preview jobs (see promote_preview_jobs)."""
+        if self.job_info["type"] != CONFIG_SPLIT_NAMES_KIND or self.priority == Priority.LOW:
+            return
+        config = self.job_info["params"]["config"]
+        try:
+            response = get_response_metadata(kind=CONFIG_SPLIT_NAMES_KIND, dataset=self.dataset, config=config)
+        except CachedArtifactNotFoundError:
+            return
+        if response["http_status"] == HTTPStatus.OK or response["dataset_git_revision"] != self.revision:
+            return
+        config_names = fetch_names(
+            dataset=self.dataset,
+            config=None,
+            cache_kind=DATASET_CONFIG_NAMES_KIND,
+            names_field="config_names",
+            name_field="config",
+        )
+        waiting_jobs_df = Queue().get_pending_jobs_df(dataset=self.dataset, job_types=[self.job_info["type"]])
+        waiting_jobs_df = waiting_jobs_df[
+            (waiting_jobs_df["status"] == Status.WAITING.value) & (waiting_jobs_df["revision"] == self.revision)
+        ]
+        for next_config in config_names[config_names.index(config) + 1 :] if config in config_names else []:
+            next_jobs_df = waiting_jobs_df[waiting_jobs_df["config"] == next_config]
+            if next_jobs_df.empty:
+                # computed (or started) already: the next config is the one after it, if any
+                continue
+            # the priority column is an ordered categorical (LOW < NORMAL < HIGH)
+            lower_jobs_df = next_jobs_df[next_jobs_df["priority"] < self.priority.value]
+            if not lower_jobs_df.empty:
+                self.add_task(
+                    PromoteWaitingJobTask(job_id=str(lower_jobs_df.iloc[0]["job_id"]), priority=self.priority)
+                )
+            return
+
     def update(
         self,
         next_processing_step: ProcessingStep,
         config: Optional[str],
         split: Optional[str],
         parent_kind: str,
+        fan_out: bool = False,
     ) -> None:
         # ignore if job was done using a shortcut
         job_key = get_shortcut_job_key(
@@ -647,15 +727,18 @@ class AfterJobPlan(Plan):
         job_type = next_processing_step.job_type
         on_preview_path = (parent_kind, job_type) in PREVIEW_PATH
         keep_queue_place = on_preview_path and job_type not in self.queue_place_kept_for
-        priority = self.priority
         if keep_queue_place:
             self.queue_place_kept_for.add(job_type)
-        elif on_preview_path:
-            # the Hub needs one config and one split to show a preview: the other ones don't hold the workers
-            priority = Priority.LOW
-        elif self.priority == Priority.HIGH and self.job_info["type"] in PREVIEW_JOB_TYPES:
+        priority = self.priority
+        if priority == Priority.HIGH and self.job_info["type"] in PREVIEW_JOB_TYPES and not on_preview_path:
             # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
             priority = Priority.NORMAL
+        if fan_out:
+            if job_type in self.fan_out_priority_given_to:
+                # the Hub needs one config and one split to show a preview: the other ones don't hold the workers
+                priority = Priority.LOW
+            else:
+                self.fan_out_priority_given_to.add(job_type)
         first_ok_job = ok_jobs_mask.idxmax() if ok_jobs_mask.any() else None
         # dataset-config-names also triggers dataset-split-names, so it is usually already waiting at the back of the
         # line when split names finishes. Such a waiting job stays in pending_jobs_df, to be deleted, and is replaced
