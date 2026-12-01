@@ -470,9 +470,12 @@ def test_plan_retry_streaming_rows_error_stored_as_501(failed_runs: int, should_
         config_names=[],
         cache_status={
             "cache_is_error_to_retry": cache_is_error_to_retry,
+            "cache_is_outdated_by_parent": [ARTIFACT_DC],
         },
         queue_status={"in_process": []},
-        tasks=[f"CreateJobs,{1 + len(cache_is_error_to_retry)}"],
+        tasks=[],
+        # DC waits for the retry of DA. When DA is not retried, DC copies its error.
+        jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
     )
 
 
