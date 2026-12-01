@@ -193,7 +193,14 @@ async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("error,builds", [(OutOfMemoryException("Out of Memory Error"), 1), (RuntimeError("Hub"), 2)])
+@pytest.mark.parametrize(
+    "error,builds",
+    [
+        (OutOfMemoryException("Out of Memory Error"), 1),
+        (ParquetBrotliCompressionNotSupportedError("Brotli"), 1),
+        (RuntimeError("Hub"), 2),
+    ],
+)
 async def test_failed_index_builds_are_not_retried_right_away(tmp_path: Path, error: Exception, builds: int) -> None:
     parquet_metadata_directory = tmp_path / "parquet-metadata"
     (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
@@ -407,3 +414,54 @@ def test_index_build_refuses_a_downloaded_brotli_file(tmp_path: Path) -> None:
             {"text": {"dtype": "string", "_type": "Value"}},
         )
     duckdb_connect.assert_not_called()
+
+
+def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
+    # a file already in the hub cache keeps the time of its first download
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    parquet_file = parquet_metadata_directory / "ds/default/train/0000.parquet"
+    pq.write_table(pa.table({"a": [1]}), parquet_file)
+    os.utime(parquet_file, (0, 0))
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 1,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    last_used_at_build = None
+
+    def duckdb_connect(**_: Any) -> None:
+        nonlocal last_used_at_build
+        last_used_at_build = parquet_file.stat().st_mtime
+        raise RuntimeError("stop the build")
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(parquet_file)),
+        patch.object(duckdb, "duckdb_connect", duckdb_connect),
+        pytest.raises(RuntimeError),
+    ):
+        duckdb.build_index_file(
+            tmp_path / "cache",
+            tmp_path / "index",
+            "ds",
+            "revision",
+            "default",
+            "train",
+            "default/train/index.duckdb",
+            None,
+            10**9,
+            None,
+            parquet_metadata_directory,
+            split_parquet_files,
+            {"a": {"dtype": "int64", "_type": "Value"}},
+        )
+
+    assert last_used_at_build is not None
+    assert last_used_at_build > time.time() - 60

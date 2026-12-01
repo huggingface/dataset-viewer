@@ -142,6 +142,10 @@ def clean_dir(root_folder: StrPath, expired_time_interval_seconds: int) -> None:
     for root, _, files in os.walk(root_folder, topdown=False):
         try:
             for name in files:
+                # filelock does not read its file, so the atime of a held lock can be old: removing it would let a
+                # second build of the index start
+                if name.endswith(".lock"):
+                    continue
                 path = os.path.join(root, name)
                 last_access_time_value = os.path.getatime(path)
                 last_access_datetime = datetime.fromtimestamp(last_access_time_value).replace(tzinfo=None)

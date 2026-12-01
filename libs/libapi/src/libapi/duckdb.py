@@ -13,7 +13,7 @@ import traceback
 from collections.abc import Coroutine
 from hashlib import sha1
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from typing import Any, Optional, TypeVar, Union
 
 import anyio
 import duckdb
@@ -38,6 +38,7 @@ from libcommon.duckdb_utils import (
     key_sql,
     varchar_sql,
 )
+from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_compression import raise_if_brotli_compressed
 from libcommon.parquet_utils import (
     ParquetFileMetadataItem,
@@ -80,10 +81,11 @@ _shared_index_marker_limiter = anyio.CapacityLimiter(2)
 # a queued build that nobody requested for this long is dropped when its turn comes: the next request starts it again.
 # The last request time is the mtime of a file next to the index, so that every uvicorn worker of the pod sees it.
 INDEX_BUILD_STALE_SECONDS = 120
-# a build that failed in DuckDB (out of memory...) fails again the same way: its requests get the same error for this
-# long instead of starting another build. Other errors (Hub downloads...) can be transient and are retried right away.
+# a build that failed in DuckDB (out of memory...) or on a Brotli file fails again the same way: its requests get the
+# same error for this long instead of starting another build. Other errors (Hub downloads...) can be transient and are
+# retried right away.
 FAILED_INDEX_BUILD_RETRY_SECONDS = 600
-_failed_index_builds: dict[str, tuple[float, duckdb.Error]] = {}
+_failed_index_builds: dict[str, tuple[float, Union[duckdb.Error, ParquetBrotliCompressionNotSupportedError]]] = {}
 
 
 def _handle_errors(task: asyncio.Task[Any]) -> None:
@@ -156,21 +158,24 @@ def build_index_file(
 
     all_split_parquets: list[Path] = []
     for parquet_file in parquet_file_names:
-        all_split_parquets.append(
-            Path(
-                download_file_from_hub(
-                    repo_type="dataset",
-                    revision=PARQUET_REVISION,
-                    repo_id=dataset,
-                    filename=f"{config}/{split_directory}/{parquet_file}",
-                    hf_token=hf_token,
-                    cache_dir=cache_folder,
-                )
+        parquet_path = Path(
+            download_file_from_hub(
+                repo_type="dataset",
+                revision=PARQUET_REVISION,
+                repo_id=dataset,
+                filename=f"{config}/{split_directory}/{parquet_file}",
+                hf_token=hf_token,
+                cache_dir=cache_folder,
             )
         )
-    # the check above reads the cached footers, but the head of the parquet branch can have changed since then
-    for parquet_path in all_split_parquets:
+        # A file already in the hub cache keeps the time of its first download, and the index cache cleaning removes
+        # the files idle for a few minutes: mark it as used, and again once all the files are downloaded.
+        os.utime(parquet_path)
+        # the check above reads the cached footers, but the head of the parquet branch can have changed since then
         raise_if_brotli_compressed(pq.read_metadata(parquet_path))
+        all_split_parquets.append(parquet_path)
+    for parquet_path in all_split_parquets:
+        os.utime(parquet_path)
 
     transformed_df = None
     complete = True
@@ -326,7 +331,7 @@ async def _build_index_file_once(
 def _end_index_build(index_file_location: str, build: asyncio.Task[None]) -> None:
     _index_builds.pop(index_file_location, None)
     error = None if build.cancelled() else build.exception()
-    if isinstance(error, duckdb.Error):
+    if isinstance(error, (duckdb.Error, ParquetBrotliCompressionNotSupportedError)):
         _failed_index_builds[index_file_location] = (time.time(), error)
 
 

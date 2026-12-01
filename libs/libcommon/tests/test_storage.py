@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import os
 import time
 from pathlib import Path
 from typing import Optional
@@ -114,3 +115,16 @@ def test_clean_dir_keeps_new_empty_directories(tmp_path_factory: TempPathFactory
     clean_dir(root_folder, expired_time_interval_seconds=0)
 
     assert new_snapshot.is_dir()
+
+
+def test_clean_dir_keeps_lock_files(tmp_path_factory: TempPathFactory) -> None:
+    root_folder = tmp_path_factory.mktemp("test_clean_dir_keeps_lock_files")
+    # filelock does not read the file, so a held lock keeps the atime of its creation
+    lock_file = root_folder / "ds/default/train/index.duckdb.lock"
+    lock_file.parent.mkdir(parents=True)
+    lock_file.touch()
+    os.utime(lock_file, (0, 0))
+
+    clean_dir(root_folder, expired_time_interval_seconds=0)
+
+    assert lock_file.is_file()

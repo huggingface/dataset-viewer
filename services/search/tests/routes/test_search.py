@@ -170,3 +170,59 @@ def test_search_split_without_string_columns(
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.headers["X-Error-Code"] == "SearchFeatureNotAvailableError"
+
+
+def test_search_split_with_a_brotli_file(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    dataset, config, split = "brotli-dataset", "default", "train"
+    parquet_file = tmp_path / "0000.parquet"
+    pq.write_table(pa.table({"text": ["a"]}), parquet_file)
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(pa.table({"text": ["a"]}), downloaded_file, compression="brotli")
+    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(downloaded_file))
+    upsert_response(
+        kind=CONFIG_PARQUET_METADATA_KIND,
+        dataset=dataset,
+        config=config,
+        dataset_git_revision="revision",
+        http_status=HTTPStatus.OK,
+        content={
+            "parquet_files_metadata": [
+                {
+                    "dataset": dataset,
+                    "config": config,
+                    "split": split,
+                    "url": f"https://huggingface.co/datasets/{dataset}/resolve/refs%2Fconvert%2Fparquet/{config}/{split}/0000.parquet",
+                    "filename": "0000.parquet",
+                    "size": 100,
+                    "num_rows": 1,
+                    "parquet_metadata_subpath": parquet_file.name,
+                }
+            ],
+            "features": {"text": {"dtype": "string", "_type": "Value"}},
+        },
+    )
+    endpoint = create_search_endpoint(
+        duckdb_index_file_directory=duckdb_index_cache_directory,
+        cached_assets_storage_client=StorageClient(
+            protocol="file", storage_root=str(tmp_path), base_url=app_config.cached_assets.base_url
+        ),
+        parquet_metadata_directory=tmp_path,
+        hf_endpoint=hf_endpoint,
+        blocked_datasets=[],
+    )
+    client = TestClient(Starlette(routes=[Route(search_endpoint, endpoint=endpoint)]))
+
+    response = client.get(
+        search_endpoint, params={"dataset": dataset, "config": config, "split": split, "query": "foo"}
+    )
+
+    assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+    assert response.headers["X-Error-Code"] == "ParquetBrotliCompressionNotSupportedError"
