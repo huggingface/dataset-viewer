@@ -27,7 +27,6 @@ from datasets import (
     IterableDataset,
     IterableDatasetDict,
     Json,
-    load_dataset,
 )
 from datasets.features.features import decode_nested_example
 from datasets.packaged_modules.json.json import Json as JsonBuilder
@@ -493,12 +492,6 @@ def safe_load_dataset_builder(
 MAX_JSON_FILE_SIZE_BYTES = 1_000_000_000
 
 
-JSON_FILE_EXTENSIONS = (
-    ".json",
-    *(f".json.{extension}" for extension in SINGLE_FILE_COMPRESSION_EXTENSION_TO_PROTOCOL),
-)
-
-
 def raise_if_too_big_json_files(builder: DatasetBuilder, split: Optional[str] = None) -> None:
     """Refuse the JSON data files that datasets could read whole, before reading any of them.
 
@@ -512,7 +505,12 @@ def raise_if_too_big_json_files(builder: DatasetBuilder, split: Optional[str] = 
         if split is not None and str(split_name) != split:
             continue
         for path in files:
-            if path.lower().endswith(JSON_FILE_EXTENSIONS) and path.startswith("hf://datasets/") and "@" in path:
+            file_extension = get_file_extension(path, clean=False)
+            if (
+                (file_extension.uncompressed_extension or file_extension.extension) == ".json"
+                and path.startswith("hf://datasets/")
+                and "@" in path
+            ):
                 uri = parse_hf_uri(path)
                 paths_in_repo.setdefault((uri.id, uri.revision), []).append(uri.path_in_repo)
     hf_api = HfApi(token=builder.token)
@@ -569,22 +567,11 @@ def safe_load_dataset(
     # disallow non-streaming to not have to allow reading local files for downloaded files
     if not streaming:
         raise ValueError("Safely loading a dataset is only available in streaming mode")
-
-    def load_dataset_builder_and_check_json_files(*args: Any, **kwargs: Any) -> DatasetBuilder:
-        builder = safe_load_dataset_builder(*args, **kwargs)
-        raise_if_too_big_json_files(builder, split=split)
-        return builder
-
-    with patch("datasets.load.load_dataset_builder", load_dataset_builder_and_check_json_files):
-        return load_dataset(
-            path,
-            name=name,
-            revision=revision,
-            split=split,
-            streaming=streaming,
-            download_config=download_config,
-            token=token,
-        )
+    builder = safe_load_dataset_builder(
+        path=path, name=name, revision=revision, download_config=download_config, token=token
+    )
+    raise_if_too_big_json_files(builder, split=split)
+    return builder.as_streaming_dataset(split=split)
 
 
 def safe_iter(ds: IterableDataset, dataset: str) -> Iterator[dict[str, Any]]:

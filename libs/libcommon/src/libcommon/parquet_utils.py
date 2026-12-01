@@ -150,14 +150,27 @@ def is_list_pa_type(arrow_schema: pa.Schema, feature_name: str) -> bool:
     return is_list
 
 
+def _uuid_to_storage_type(arrow_type: pa.DataType) -> pa.DataType:
+    if isinstance(arrow_type, pa.UuidType):
+        return arrow_type.storage_type
+    if pa.types.is_struct(arrow_type):
+        return pa.struct([field.with_type(_uuid_to_storage_type(field.type)) for field in arrow_type])
+    if pa.types.is_list(arrow_type):
+        return pa.list_(arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)))
+    if pa.types.is_large_list(arrow_type):
+        return pa.large_list(arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)))
+    if pa.types.is_fixed_size_list(arrow_type):
+        return pa.list_(
+            arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)), arrow_type.list_size
+        )
+    return arrow_type
+
+
 def features_from_arrow_schema(arrow_schema: pa.Schema) -> Features:
     # datasets has no feature for the arrow.uuid extension type, that pyarrow>=26 reads from the UUID logical type
     return Features.from_arrow_schema(
         pa.schema(
-            [
-                field.with_type(field.type.storage_type) if isinstance(field.type, pa.UuidType) else field
-                for field in arrow_schema
-            ],
+            [field.with_type(_uuid_to_storage_type(field.type)) for field in arrow_schema],
             metadata=arrow_schema.metadata,
         )
     )

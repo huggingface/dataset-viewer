@@ -337,20 +337,16 @@ def test_raise_if_too_big_json_files_checks_only_the_split() -> None:
 
 def test_raise_if_too_big_json_files_retries_hub_errors() -> None:
     builder = _get_json_builder({"train": ["hf://datasets/namespace/dataset@revision/big.json"]})
-    responses: list[Any] = [
-        HfHubHTTPError("503", response=MagicMock()),
-        [RepoFile(path="big.json", size=2_000_000_000, oid="0")],
-    ]
-
-    def get_paths_info(repo_id: str, paths: list[str], **kwargs: Any) -> list[RepoFile]:
-        response = responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        return response  # type: ignore[no-any-return]
-
     with (
         patch("libcommon.utils.time.sleep"),
-        patch.object(HfApi, "get_paths_info", side_effect=get_paths_info),
+        patch.object(
+            HfApi,
+            "get_paths_info",
+            side_effect=[
+                HfHubHTTPError("503", response=MagicMock()),
+                [RepoFile(path="big.json", size=2_000_000_000, oid="0")],
+            ],
+        ),
         pytest.raises(TooBigContentError),
     ):
         raise_if_too_big_json_files(builder)
