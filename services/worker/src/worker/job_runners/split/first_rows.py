@@ -113,16 +113,17 @@ def compute_first_rows_from_parquet_response(
     # get the rows
     def get_rows_content(rows_max_number: int) -> RowsContent:
         try:
-            num_rows = rows_max_number
-            try:
-                # Some datasets have very long binary data that we truncate
-                pa_table, truncated_columns = anyio.run(functools.partial(rows_index.query, offset=0, length=num_rows))
-            except TooBigRows:
-                if rows_min_number >= num_rows:
-                    raise
-                logging.info(f"The first {num_rows} rows are too big, fetching the first {rows_min_number} rows")
-                num_rows = rows_min_number
-                pa_table, truncated_columns = anyio.run(functools.partial(rows_index.query, offset=0, length=num_rows))
+            for num_rows in dict.fromkeys([rows_max_number, rows_min_number]):
+                try:
+                    # Some datasets have very long binary data that we truncate
+                    pa_table, truncated_columns = anyio.run(
+                        functools.partial(rows_index.query, offset=0, length=num_rows)
+                    )
+                    break
+                except TooBigRows:
+                    if rows_min_number >= num_rows:
+                        raise
+                    logging.info(f"The first {num_rows} rows are too big, fetching the first {rows_min_number} rows")
             return RowsContent(
                 rows=pa_table.to_pylist(),
                 all_fetched=rows_index.num_rows_total <= num_rows,

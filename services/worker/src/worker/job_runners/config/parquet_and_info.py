@@ -112,18 +112,21 @@ def http_backoff_with_timeout(method: HTTP_METHOD_T, url: str, **kwargs: Any) ->
 
 
 # HfFileSystem reads the Xet files through hf_xet, not through http_backoff. A session is not fork-safe: one per process.
-_xet_sessions_with_timeout: dict[int, Any] = {}
+_xet_session_with_timeout: tuple[int, Any] | None = None
 
 
 def get_xet_session_with_timeout() -> Any:
+    global _xet_session_with_timeout
     from hf_xet import XetConfig, XetSession
 
-    pid = os.getpid()
-    if pid not in _xet_sessions_with_timeout:
-        _xet_sessions_with_timeout[pid] = XetSession(
-            config=XetConfig().with_config({"client.connect_timeout": "10s", "client.read_timeout": "10s"})
+    if _xet_session_with_timeout is None or _xet_session_with_timeout[0] != os.getpid():
+        _xet_session_with_timeout = (
+            os.getpid(),
+            XetSession(
+                config=XetConfig().with_config({"client.connect_timeout": "10s", "client.read_timeout": "10s"})
+            ),
         )
-    return _xet_sessions_with_timeout[pid]
+    return _xet_session_with_timeout[1]
 
 
 @contextmanager

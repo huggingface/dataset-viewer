@@ -1,5 +1,3 @@
-import math
-
 import pytest
 import pyarrow as pa
 from pathlib import Path
@@ -137,20 +135,22 @@ def test_sync_scan(
         use_pyarrow_metadata=use_pyarrow_metadata,
     )
 
-    # Calculate expected number of batches: each file read returns batches of at most 16 rows
+    # Calculate expected number of files to be read
     partition_size = 1000 // num_partitions
-    expected_num_batches = 0
-    for start in range(0, 1000, partition_size):
-        num_rows = max(
-            0, min(offset + limit, start + partition_size) - max(offset, start)
+    if limit == 0:
+        expected_files_to_read = 0
+    else:
+        start_partition = offset // partition_size
+        end_partition = (offset + limit - 1) // partition_size
+        expected_files_to_read = min(
+            end_partition - start_partition + 1, num_partitions
         )
-        expected_num_batches += math.ceil(num_rows / 16)
 
     # Perform synchronous scan, the returned batches should match
-    # the scanned files
+    # the number of scanned files
     batches, files_to_index = dataset.sync_scan(limit=limit, offset=offset)
     was_able_to_use_page_pruning = len(files_to_index) == 0
-    assert len(batches) == expected_num_batches
+    assert len(batches) == expected_files_to_read
     assert was_able_to_use_page_pruning == (
         with_offset_index and not use_pyarrow_metadata
     )
