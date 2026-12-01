@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import pyarrow as pa
 from pathlib import Path
@@ -142,7 +144,7 @@ def test_sync_scan(
         num_rows = max(
             0, min(offset + limit, start + partition_size) - max(offset, start)
         )
-        expected_num_batches += -(-num_rows // 16)
+        expected_num_batches += math.ceil(num_rows / 16)
 
     # Perform synchronous scan, the returned batches should match
     # the scanned files
