@@ -184,15 +184,13 @@ fn is_hub_read_error(err: &ParquetError) -> bool {
             return true;
         }
         // the source() of an io::Error skips the error it wraps
-        if let Some(inner) = cause
+        source = match cause
             .downcast_ref::<std::io::Error>()
             .and_then(|io_err| io_err.get_ref())
         {
-            if inner.is::<opendal::Error>() {
-                return true;
-            }
-        }
-        source = cause.source();
+            Some(inner) => Some(inner),
+            None => cause.source(),
+        };
     }
     false
 }
