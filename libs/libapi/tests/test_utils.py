@@ -303,8 +303,17 @@ def test_not_ready_response_is_a_503_with_retry_after() -> None:
 @pytest.mark.parametrize(
     "content,expected_priority",
     [
-        # no config has split names yet: the Hub shows the first pending config, someone waits for it
-        ({"splits": [], "pending": [{"dataset": "dataset", "config": "config2"}], "failed": []}, Priority.HIGH),
+        # the config that got the priority failed, and no config has split names: someone waits for a pending one
+        (
+            {
+                "splits": [],
+                "pending": [{"dataset": "dataset", "config": "config2"}],
+                "failed": [{"dataset": "dataset", "config": "config1", "error": {}}],
+            },
+            Priority.HIGH,
+        ),
+        # the config that got the priority still runs: the other pending ones stay as they are
+        ({"splits": [], "pending": [{"dataset": "dataset", "config": "config2"}], "failed": []}, Priority.LOW),
         # the Hub shows a config that has split names: the pending ones stay as they are
         (
             {
