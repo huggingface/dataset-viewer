@@ -35,7 +35,7 @@ class HubCacheChangedEventValue:
 
 # a subscriber with this many changes not read yet is too slow: it is disconnected, so that it can reconnect
 MAX_PENDING_CHANGES = 10_000
-# the initialization waits for the subscriber to read this many entries before it sends more
+# when the queue of the subscriber has this many entries, the initialization waits for the subscriber to read them
 INIT_BATCH_SIZE = 100
 
 HubCacheChangesQueue = asyncio.Queue[HubCacheChangedEventValue]
