@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use arrow::compute::concat_batches;
 use futures::future;
 use futures::stream;
 use futures::stream::{StreamExt, TryStreamExt};
@@ -90,10 +89,7 @@ impl ParquetScan {
             }
             batches.push(batch);
         }
-        if batches.len() <= 1 {
-            return Ok(batches);
-        }
-        Ok(vec![concat_batches(&batches[0].schema(), &batches)?])
+        Ok(batches)
     }
 }
 

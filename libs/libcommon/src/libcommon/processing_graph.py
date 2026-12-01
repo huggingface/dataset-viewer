@@ -702,7 +702,7 @@ specification: ProcessingGraphSpecification = {
     "dataset-filetypes": {
         "input_type": "dataset",
         "triggered_by": "dataset-init",
-        "job_runner_version": 2,
+        "job_runner_version": 1,
         "difficulty": 50,
     },
 }
