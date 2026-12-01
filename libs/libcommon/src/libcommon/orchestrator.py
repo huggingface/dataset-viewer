@@ -1412,10 +1412,12 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
 
     if output["http_status"] != HTTPStatus.OK:
         failed_runs += 1
-    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker
+    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker. A job
+    # that copies the memory error of a parent (CachedArtifactError) was not killed.
     min_difficulty = (
         WorkerSizeJobsCountDocument.get_next_worker_size_difficulty(job_info["difficulty"])
         if output["error_code"] == EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE
+        and "copied_from_artifact" not in (output["details"] or {})
         else None
     )
 

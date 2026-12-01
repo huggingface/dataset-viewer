@@ -816,14 +816,18 @@ class Queue:
                 )
         raise EmptyQueueError("no job available")
 
-    def _start_newest_job_and_delete_others(self, job: JobDocument) -> JobDocument:
-        """Start a job (the newest one for unicity_id) and delete the other ones.
+    def _start_newest_job_and_delete_others(
+        self, job: JobDocument, difficulty_min: Optional[int] = None, difficulty_max: Optional[int] = None
+    ) -> JobDocument:
+        """Start a job (the newest one for unicity_id in the difficulty range) and delete the older ones.
 
         The job is started with one conditional update: only a waiting job can be started, and the unique index on
         the started jobs rejects a second started job for the same unicity_id.
 
         Args:
             job (`JobDocument`): the job to start
+            difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater than this value are started.
+            difficulty_max (`int`, *optional*): if not None, only jobs with a difficulty lower or equal to this value are started.
 
         Raises:
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id.
@@ -832,6 +836,12 @@ class Queue:
         Returns:
             `JobDocument`: the started job
         """
+        difficulty_filter = {
+            "$" + key.removeprefix("difficulty__"): value
+            for key, value in _get_difficulty_filters(
+                difficulty_min=difficulty_min, difficulty_max=difficulty_max
+            ).items()
+        }
         with StepProfiler("queue.start_job", "start_newest_job"):
             # the mongo-types stubs miss the WriteConcern arguments and type ReturnDocument.AFTER as a bool
             collection = JobDocument._get_collection().with_options(
@@ -840,7 +850,11 @@ class Queue:
             try:
                 # most recently queued first: created_at can be inherited (PREVIEW_PATH)
                 started_job_son = collection.find_one_and_update(
-                    {"unicity_id": job.unicity_id, "status": Status.WAITING.value},
+                    {
+                        "unicity_id": job.unicity_id,
+                        "status": Status.WAITING.value,
+                        **({"difficulty": difficulty_filter} if difficulty_filter else {}),
+                    },
                     {"$set": {"status": Status.STARTED.value, "started_at": get_datetime()}},
                     sort=[("_id", DESCENDING)],
                     return_document=ReturnDocument.AFTER,  # type: ignore[arg-type]
@@ -898,7 +912,9 @@ class Queue:
         )
         logging.debug(f"job found: {next_waiting_job}")
         # ^ can raise EmptyQueueError
-        started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
+        started_job = self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        )
         return started_job.info()
 
     def start_job_of_revision(
@@ -952,7 +968,9 @@ class Queue:
             )
         if next_waiting_job is None:
             raise EmptyQueueError(f"no waiting job of types {job_types} for {dataset} at {revision}")
-        return self._start_newest_job_and_delete_others(job=next_waiting_job).info()
+        return self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        ).info()
 
     def get_job_with_id(self, job_id: str) -> JobDocument:
         """Get the job for a given job id.

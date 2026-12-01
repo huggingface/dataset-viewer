@@ -595,7 +595,10 @@ class Loop:
                 if isinstance(job_runner, JobRunnerWithCache) and cache_subdirectory is not None:
                     job_runner.planned_cache_subdirectory = cache_subdirectory
                 job_manager = JobManager(job_info=job_info, app_config=self.app_config, job_runner=job_runner)
-                connection.send((list(job_manager.run_job()), job_manager.shortcut_jobs_by_key))
+                job_results = list(job_manager.run_job())
+                # the listings of the HfFileSystem dircache have no revision: the next job would read stale ones
+                HfFileSystem.clear_instance_cache()
+                connection.send((job_results, job_manager.shortcut_jobs_by_key))
         except BaseException:
             logging.exception("the child process of the jobs crashed")
             return 1

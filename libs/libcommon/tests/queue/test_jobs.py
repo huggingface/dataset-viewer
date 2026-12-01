@@ -1155,6 +1155,19 @@ def test_start_job_starts_the_newest_job_and_deletes_the_older_ones() -> None:
     assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
 
 
+def test_start_job_starts_only_a_job_in_the_difficulty_range_of_the_worker() -> None:
+    queue = Queue()
+    light_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=20)
+    # the same artifact queued later for a bigger worker (min_difficulty)
+    medium_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=41)
+
+    # a light worker selected the older job
+    started_job = queue._start_newest_job_and_delete_others(job=light_job, difficulty_min=0, difficulty_max=40)
+
+    assert started_job.pk == light_job.pk
+    assert medium_job.reload().status == Status.WAITING
+
+
 def test_start_job_keeps_a_job_queued_while_it_starts() -> None:
     queue = Queue()
     queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
