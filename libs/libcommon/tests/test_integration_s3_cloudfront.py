@@ -45,7 +45,8 @@ def test_real_cloudfront(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     if not has_s3_credentials or not url_signer:
         message = "the S3 and/or CloudFront credentials are not set in environment variables"
-        if os.environ.get("REQUIRE_REAL_CLOUDFRONT") == "true":
+        # the CI job sets S3_USE_IRSA: a missing secret or role must fail it, not skip its only test
+        if os.environ.get("S3_USE_IRSA") == "true":
             pytest.fail(message)
         pytest.skip(f"{message}, so we skip the test")
 

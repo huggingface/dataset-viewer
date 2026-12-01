@@ -146,17 +146,26 @@ pub async fn read_metadata(
     // configure the metadata reader with optionally reading the offset index if present
     #[allow(deprecated)]
     let mut object_reader = ParquetObjectReader::new(store.clone(), path.clone());
-    let mut metadata_reader = ParquetMetaDataReader::new()
+    let metadata_reader = ParquetMetaDataReader::new()
         .with_column_index_policy(PageIndexPolicy::Skip)
         .with_offset_index_policy(PageIndexPolicy::Optional)
         .with_prefetch_hint(prefetch_hint);
 
-    // first try to read the metadata with offset index but if it fails, retry without
-    // reading the offset index; this is necessary because pyarrow writes metadata only
-    // parquet files without adjusting offset_index_offset to correspond to the actual
-    // location in the newly written metadata only file
+    Ok(Arc::new(
+        load_metadata(metadata_reader, &mut object_reader).await?,
+    ))
+}
+
+/// Reads the metadata with the offset index, and reads it again without the offset index if that fails.
+#[allow(deprecated)]
+async fn load_metadata(
+    mut metadata_reader: ParquetMetaDataReader,
+    object_reader: &mut ParquetObjectReader,
+) -> Result<ParquetMetaData> {
+    // pyarrow writes metadata only parquet files without adjusting offset_index_offset to
+    // correspond to the actual location in the newly written metadata only file
     if let Err(err) = metadata_reader
-        .try_load_via_suffix(&mut object_reader)
+        .try_load_via_suffix(&mut *object_reader)
         .await
     {
         // expecting a External(Generic { source: InvalidRange { source: StartTooLarge { .. } } })
@@ -166,12 +175,10 @@ pub async fn read_metadata(
         }
         metadata_reader = metadata_reader.with_offset_index_policy(PageIndexPolicy::Skip);
         metadata_reader
-            .try_load_via_suffix(&mut object_reader)
+            .try_load_via_suffix(&mut *object_reader)
             .await?;
     }
-    let metadata = metadata_reader.finish()?;
-
-    Ok(Arc::new(metadata))
+    metadata_reader.finish()
 }
 
 /// Whether a metadata read failed on a request to the Hub (a timeout, a reset connection, a 5xx after the
@@ -503,25 +510,13 @@ pub async fn read_metadata_from_hub(
         .with_file_size(file_size)
         .with_preload_offset_index(true);
 
-    // Try loading with offset index, fall back to suffix requests if it fails
-    let mut metadata_reader = ParquetMetaDataReader::new()
+    let metadata_reader = ParquetMetaDataReader::new()
         .with_column_index_policy(PageIndexPolicy::Skip)
         .with_offset_index_policy(PageIndexPolicy::Optional);
 
-    if let Err(err) = metadata_reader
-        .try_load_via_suffix(&mut object_reader)
-        .await
-    {
-        if is_hub_read_error(&err) {
-            return Err(err);
-        }
-        metadata_reader = metadata_reader.with_offset_index_policy(PageIndexPolicy::Skip);
-        metadata_reader
-            .try_load_via_suffix(&mut object_reader)
-            .await?;
-    }
-
-    Ok(Arc::new(metadata_reader.finish()?))
+    Ok(Arc::new(
+        load_metadata(metadata_reader, &mut object_reader).await?,
+    ))
 }
 
 #[cfg(test)]
@@ -776,7 +771,7 @@ mod tests {
     }
 
     /// An in-memory store whose bounded range reads (the offset index, after the footer read
-    /// by suffix) fail as a request to the Hub fails after its retries.
+    /// by suffix) fail as a body read from the Hub fails after its retries.
     #[derive(Debug)]
     struct FailingRangeStore(object_store::memory::InMemory);
 
@@ -813,9 +808,10 @@ mod tests {
             if let Some(object_store::GetRange::Bounded(_)) = options.range {
                 let err = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request")
                     .set_persistent();
+                // the error OpendalStore gives when a chunk of the body fails
                 return Err(object_store::Error::Generic {
-                    store: "Unexpected",
-                    source: Box::new(err),
+                    store: "IoError",
+                    source: Box::new(std::io::Error::other(err)),
                 });
             }
             self.0.get_opts(location, options).await

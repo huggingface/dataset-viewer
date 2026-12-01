@@ -69,8 +69,6 @@ jobs:
       - name: Run the S3 and CloudFront test
         env:
           S3_USE_IRSA: "true"
-          # a missing secret or role must fail this job, not skip its only test
-          REQUIRE_REAL_CLOUDFRONT: "true"
           CLOUDFRONT_KEY_PAIR_ID: "K1MTLUUQ6YN2UZ"
           CLOUDFRONT_PRIVATE_KEY: ${{ secrets.CLOUDFRONT_PRIVATE_KEY }}
         run: poetry run python -m pytest -s tests/test_integration_s3_cloudfront.py
