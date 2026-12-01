@@ -104,14 +104,15 @@ def get_job_runner(
 
 
 @pytest.mark.parametrize(
-    "rows_max_bytes,columns_max_number,has_parquet_files,error_code",
+    "rows_max_bytes,columns_max_number,has_parquet_files,corrupt_page,error_code",
     [
-        (0, 10, True, "TooBigContentError"),  # too small limit, even with truncation
-        (1_000, 1, True, "TooManyColumnsError"),  # too small columns limit
-        (1_000, 10, True, None),
+        (0, 10, True, False, "TooBigContentError"),  # too small limit, even with truncation
+        (1_000, 1, True, False, "TooManyColumnsError"),  # too small columns limit
+        (1_000, 10, True, False, None),
         # "ParquetResponseEmptyError" -> triggers first-rows from streaming which fails with a
         # different error ("InfoError")
-        (1_000, 10, False, "InfoError"),
+        (1_000, 10, False, False, "InfoError"),
+        (1_000, 10, True, True, "UnreadableParquetFileError"),
     ],
 )
 def test_compute_from_parquet_libviewer(
@@ -123,6 +124,7 @@ def test_compute_from_parquet_libviewer(
     rows_max_bytes: int,
     columns_max_number: int,
     has_parquet_files: bool,
+    corrupt_page: bool,
     error_code: str,
 ) -> None:
     # duplicate of test_compute_from_parquet but forces the use of libviewer
@@ -166,6 +168,11 @@ def test_compute_from_parquet_libviewer(
     # copy the parquet file over to the parquet metadata directory where Dataset looks for the metadata file
     parquet_metadata_path = Path(parquet_metadata_directory) / fake_metadata_subpath
     ds_fs.get(f"{config}/{split}/0000.parquet", str(parquet_metadata_path))
+    if corrupt_page:
+        # the page header of the first column chunk follows the 4 bytes of the "PAR1" magic
+        with ds_fs.open(f"{config}/{split}/0000.parquet", "r+b") as f:
+            f.seek(4)
+            f.write(b"\xff" * 16)
 
     with patch("libviewer.Dataset", new=LocalDataset):
         job_runner = get_job_runner(

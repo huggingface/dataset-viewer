@@ -456,4 +456,57 @@ mod tests {
         assert!(err.is_scan_size_exceeded(), "{err}");
         assert!(!err.is_unreadable_parquet(), "{err}");
     }
+
+    /// A Hub that answers every request with `response`
+    async fn hub(response: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = socket.write_all(response).await;
+                });
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_short_hub_read_is_not_an_unreadable_parquet() {
+        let failed = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n";
+        // the range of the column chunk is longer than 4 bytes
+        let short =
+            b"HTTP/1.1 206 Partial Content\r\ncontent-length: 4\r\ncontent-range: bytes 4-7/4448\r\n\r\nPAR1";
+        for response in [&failed[..], &short[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (local, _) = dataset(dir.path());
+            let dataset = Dataset::from_hub(
+                "user/dataset",
+                local.files,
+                &format!("file://{}/metadata", dir.path().display()),
+                None,
+                None,
+                Some(&hub(response).await),
+            )
+            .unwrap();
+
+            let err = scan_error(&dataset, u64::MAX).await;
+            assert!(
+                matches!(err, DatasetError::Parquet(ParquetError::External(_))),
+                "{err}"
+            );
+            assert!(!err.is_unreadable_parquet(), "{err}");
+            assert!(!err.is_scan_size_exceeded(), "{err}");
+        }
+    }
 }

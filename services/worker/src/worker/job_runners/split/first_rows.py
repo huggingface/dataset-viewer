@@ -19,8 +19,15 @@ from libcommon.exceptions import (
     ParquetResponseEmptyError,
     SplitParquetSchemaMismatchError,
     TooBigContentError,
+    UnreadableParquetFileError,
 )
-from libcommon.parquet_utils import EmptyParquetMetadataError, RowsIndex, SchemaMismatchError, TooBigRows
+from libcommon.parquet_utils import (
+    EmptyParquetMetadataError,
+    RowsIndex,
+    SchemaMismatchError,
+    TooBigRows,
+    UnreadableParquetError,
+)
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
 from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
@@ -88,6 +95,8 @@ def compute_first_rows_from_parquet_response(
           If the parquet files have different schemas.
         [~`libcommon.exceptions.TooBigContentError`]:
           If the first rows content exceeds the maximum supported size of bytes.
+        [~`libcommon.exceptions.UnreadableParquetFileError`]:
+          If a parquet file is corrupt, or uses a feature that the viewer does not support.
 
     Returns:
         `SplitFirstRowsResponse`: The list of first rows of the split.
@@ -128,6 +137,11 @@ def compute_first_rows_from_parquet_response(
                 "Split parquet files being processed have different schemas. Ensure all files have identical column names.",
                 cause=err,
             )
+        except UnreadableParquetError as err:
+            raise UnreadableParquetFileError(
+                "A parquet file of the split is corrupt, or uses a feature that the viewer does not support.",
+                cause=err,
+            ) from err
 
     return create_first_rows_response(
         dataset=dataset,
