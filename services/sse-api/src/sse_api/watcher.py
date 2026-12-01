@@ -3,18 +3,15 @@
 
 import asyncio
 import contextlib
-import dataclasses
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
 from http import HTTPStatus
-from typing import Any, Optional, cast
+from typing import Any, Optional
 from uuid import uuid4
 
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-from pymongo.errors import CollectionInvalid, OperationFailure, PyMongoError
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import OperationFailure, PyMongoError
 from pymongo.read_preferences import ReadPreference
 
 from sse_api.constants import HUB_CACHE_KIND
@@ -34,10 +31,6 @@ class HubCacheChangedEventValue:
     dataset: str
     hub_cache: Optional[DatasetHubCacheResponse]
     # ^ None if the dataset has been deleted, or the value is an error response
-
-    @cached_property
-    def payload(self) -> str:
-        return json.dumps(dataclasses.asdict(self))
 
 
 # a subscriber with this many changes not read yet is too slow: it is disconnected, so that it can reconnect
@@ -202,18 +195,6 @@ class HubCacheWatcher:
             ):
                 return
 
-    async def _enable_pre_and_post_images(self) -> None:
-        # required to report the delete events and the documents of the update events. A collection created again by
-        # an upsert has none
-        options = await self._collection.options()
-        if options.get("changeStreamPreAndPostImages", {}).get("enabled"):
-            return
-        database = cast(AsyncIOMotorDatabase, self._collection.database)
-        name = self._collection.name
-        with contextlib.suppress(CollectionInvalid):
-            await database.create_collection(name)
-        await database.command("collMod", name, changeStreamPreAndPostImages={"enabled": True})
-
     async def _watch_loop(self, stream_opened: asyncio.Future[None]) -> None:
         """
         publish a new event, on every change in a dataset-hub-cache cache entry.
@@ -244,12 +225,11 @@ class HubCacheWatcher:
                 # unlike resume_after, start_after also resumes after an invalidate event (the collection was
                 # dropped or renamed), which ends the stream
                 start_after=resume_token,
-                full_document="whenAvailable",
+                full_document="updateLookup",
                 full_document_before_change="whenAvailable",
                 max_await_time_ms=30_000,
             )
             try:
-                await self._enable_pre_and_post_images()
                 async with stream:
                     if not stream_opened.done():
                         stream_opened.set_result(None)

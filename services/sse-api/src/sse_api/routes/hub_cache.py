@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
+import dataclasses
+import json
 import logging
 import time
 from asyncio import CancelledError
@@ -47,7 +49,7 @@ def create_hub_cache_endpoint(hub_cache_watcher: HubCacheWatcher) -> Endpoint:
                         _count_since_last_time = 0
                     logging.debug(f"Sending new value: {new_value}")
                     _count_since_last_time += 1
-                    yield ServerSentEvent(data=new_value.payload, event="message")
+                    yield ServerSentEvent(data=json.dumps(dataclasses.asdict(new_value)), event="message")
             finally:
                 logging.info(
                     f"SSE events sent in the last {int(time.time() - _last_time)}s: {_count_since_last_time} ({uuid=})"

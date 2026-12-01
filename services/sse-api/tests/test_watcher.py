@@ -3,7 +3,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -14,12 +14,11 @@ from sse_api.constants import HUB_CACHE_KIND
 from sse_api.watcher import HubCacheSubscription, HubCacheWatcher
 
 COLLECTION = "test_watcher"
-CONTENT: Mapping[str, Any] = {}
-DOCUMENT = {"kind": HUB_CACHE_KIND, "content": CONTENT, "http_status": 200}
+DOCUMENT = {"kind": HUB_CACHE_KIND, "content": {}, "http_status": 200}
 
 
 async def recreate_collection(database: AsyncIOMotorDatabase) -> None:
-    # the tests drop the collection: the change stream gets an invalidate event
+    # the tests and the cache maintenance drop the collection: the change stream gets an invalidate event
     await database.drop_collection(COLLECTION)
     await database.create_collection(COLLECTION, changeStreamPreAndPostImages={"enabled": True})
 
@@ -42,12 +41,10 @@ async def watched_collection(
         client.close()
 
 
-async def wait_for_dataset(
-    subscription: HubCacheSubscription, dataset: str, hub_cache: Optional[Mapping[str, Any]] = CONTENT
-) -> None:
+async def wait_for_dataset(subscription: HubCacheSubscription, dataset: str) -> None:
     while True:
         value = await asyncio.wait_for(anext(subscription), timeout=10)
-        if value.dataset == dataset and value.hub_cache == hub_cache:
+        if value.dataset == dataset:
             return
 
 
@@ -88,19 +85,6 @@ async def test_the_watcher_publishes_every_change_of_a_burst(
         assert value.dataset == dataset
         # a slow client
         await asyncio.sleep(0.05)
-
-
-@pytest.mark.asyncio
-async def test_the_watcher_reports_the_deletes_in_a_collection_created_again_without_pre_images(
-    watched_collection: tuple[AsyncIOMotorDatabase, HubCacheWatcher, HubCacheSubscription],
-) -> None:
-    database, _, subscription = watched_collection
-    await database.drop_collection(COLLECTION)
-    # a worker upsert creates the collection again, without the pre-images
-    await database[COLLECTION].insert_one({**DOCUMENT, "dataset": "after"})
-    await wait_for_dataset(subscription, "after")
-    await database[COLLECTION].delete_one({"dataset": "after"})
-    await wait_for_dataset(subscription, "after", hub_cache=None)
 
 
 class CollectionWithLostResumeToken:

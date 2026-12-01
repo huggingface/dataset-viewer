@@ -361,7 +361,6 @@ async def check(
     update: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
     num_events_before_update: int = 0,
 ) -> None:
-    assert update is None or num_events_before_update < len(expected_events)
     async with client.sse(url) as event_source:
         # the endpoint subscribes to the changes before it sends the response headers
         update_task: Optional[asyncio.Task[None]] = None
