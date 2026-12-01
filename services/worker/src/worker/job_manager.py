@@ -16,6 +16,7 @@ from libcommon.exceptions import (
     JobManagerCrashedError,
     JobManagerExceededMaximumDurationError,
     JobManagerExceededMaximumMemoryError,
+    JobManagerTerminatedError,
     PreviousStepStillProcessingError,
     ResponseNotStorableError,
     TooBigContentError,
@@ -273,6 +274,14 @@ class JobManager:
 
     def set_stuck(self, message: str, reason: str, cause: Optional[BaseException] = None) -> None:
         self.save_error(JobManagerCrashedError(message=message, cause=cause), reason=f"'{reason}'")
+
+    def set_terminated(self) -> None:
+        self.save_error(
+            JobManagerTerminatedError(
+                message="The worker was restarted while running this job. The job will be retried later."
+            ),
+            reason="terminated",
+        )
 
     def set_exceeded_maximum_memory(self) -> None:
         self.save_error(

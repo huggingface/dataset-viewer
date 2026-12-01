@@ -378,10 +378,10 @@ def test_executor_kill_terminated_jobs(
     responses = CachedResponseDocument.objects()
     assert len(responses) == 1
     response = responses[0]
-    expected_message = "Job has been terminated due to a temporary spike in resource usage and may be restarted later."
+    expected_message = "The worker was restarted while running this job. The job will be retried later."
     expected_error = {"error": expected_message}
     assert response.http_status == HTTPStatus.NOT_IMPLEMENTED
-    assert response.error_code == "JobManagerCrashedError"
+    assert response.error_code == "JobManagerTerminatedError"
     assert response.dataset == terminated_job.dataset
     assert response.config == terminated_job.config
     assert response.split == terminated_job.split
@@ -442,6 +442,30 @@ def test_executor_sigterm_stop_creates_sigterm_file(
 
     # Cleanup
     os.remove(sigterm_file_path)
+
+
+def test_executor_sigterm_stop_when_idle_creates_sigterm_file(
+    app_config: AppConfig,
+    executor: WorkerExecutor,
+    worker_state_file_path: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An idle worker loop must stop too, else it starts a job that the SIGKILL interrupts."""
+    write_worker_state(WorkerState(current_job_info=None, last_updated=get_datetime()), worker_state_file_path)
+    sigterm_file_path = os.path.join(os.path.dirname(worker_state_file_path), "sigterm")
+
+    with patch.object(executor, "is_webapp_alive", return_value=True):
+        executor.sigterm_stop(web_app_executor=None)  # type: ignore[arg-type]
+
+    assert os.path.exists(sigterm_file_path)
+    caplog.set_level(logging.WARNING)
+    Loop(
+        job_runner_factory=executor.job_runner_factory, app_config=app_config, state_file_path=worker_state_file_path
+    ).run()
+    assert "gracefully" in caplog.text
+
+    os.remove(sigterm_file_path)
+    os.remove(worker_state_file_path)
 
 
 @pytest.mark.parametrize(

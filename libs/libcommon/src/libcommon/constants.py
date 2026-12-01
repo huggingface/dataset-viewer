@@ -66,6 +66,8 @@ MAX_FAILED_RUNS_PER_ERROR_CODE = {
     "CreateCommitError": LARGE_MAX_FAILED_RUNS,
     "HfHubError": LARGE_MAX_FAILED_RUNS,
     "LockedDatasetTimeoutError": LARGE_MAX_FAILED_RUNS,
+    # a deploy restarts the workers several times a day, whatever the job
+    "JobManagerTerminatedError": LARGE_MAX_FAILED_RUNS,
     "PreviousStepStillProcessingError": LARGE_MAX_FAILED_RUNS,
 }
 ERROR_CODES_TO_RETRY = list(MAX_FAILED_RUNS_PER_ERROR_CODE.keys())
