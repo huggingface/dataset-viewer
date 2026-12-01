@@ -34,12 +34,10 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     init_logging(level=app_config.log.level)
     # ^ set first to have logs as soon as possible
 
-    # ensure the collection has changeStreamPreAndPostImages enabled (required to report the delete events)
     with CacheMongoResource(database=app_config.cache.mongo_database, host=app_config.cache.mongo_url) as resource:
         if not resource.is_available():
             raise Exception("MongoDB is not available")
         resource.create_collection(CachedResponseDocument)
-        resource.enable_pre_and_post_images(CACHE_COLLECTION_RESPONSES)
 
     hub_cache_watcher = HubCacheWatcher(
         client=AsyncIOMotorClient(host=app_config.cache.mongo_url, io_loop=asyncio.get_running_loop()),
