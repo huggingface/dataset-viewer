@@ -44,6 +44,15 @@ class TooBigRows(Exception):
     pass
 
 
+def too_big_rows(reason: str) -> TooBigRows:
+    return TooBigRows(
+        f"{reason}\n\n"
+        f"Make sure that\n\n"
+        "1. the Parquet files contain a page index to enable random access without loading entire row groups"
+        "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
+    )
+
+
 class SchemaMismatchError(Exception):
     pass
 
@@ -249,8 +258,17 @@ class RowsIndex:
         )
 
     async def scan_size(self, offset: int, length: int) -> int:
-        """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them."""
+        """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them.
+
+        Raises:
+            [~`libcommon.parquet_utils.TooBigRows`]:
+              if the size is above max_scan_size, as query() would.
+        """
         size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        if self.max_scan_size is not None and size > self.max_scan_size:
+            raise too_big_rows(
+                f"Scan size limit exceeded: attempted to read {size} bytes, limit is {self.max_scan_size} bytes"
+            )
         return size
 
     # note that this cache size is global for the class, not per instance
@@ -292,12 +310,7 @@ class RowsIndex:
             )
         except lv.DatasetError as e:
             if "Scan size limit exceeded" in str(e):
-                raise TooBigRows(
-                    f"{e}\n\n"
-                    f"Make sure that\n\n"
-                    "1. the Parquet files contain a page index to enable random access without loading entire row groups"
-                    "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
-                ) from e
+                raise too_big_rows(str(e)) from e
             else:
                 raise
 

@@ -30,6 +30,7 @@ from libapi.utils import (
     try_backfill_dataset_then_raise,
 )
 from libcommon.constants import CONFIG_PARQUET_METADATA_KIND
+from libcommon.exceptions import NotSupportedError
 from libcommon.parquet_utils import EmptyParquetMetadataError, RowsIndex, TooBigRows
 from libcommon.prometheus import StepProfiler
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
@@ -143,8 +144,11 @@ def create_rows_endpoint(
                         rows_index = get_rows_index(dataset=dataset, config=config, split=split)
                         revision = rows_index.revision
                     with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
-                        scan_size = await rows_index.scan_size(offset=offset, length=length)
-                    query_bytes = max(min(scan_size, max_arrow_data_in_memory), query_slot_bytes)
+                        try:
+                            scan_size = await rows_index.scan_size(offset=offset, length=length)
+                        except TooBigRows as err:
+                            raise TooBigContentError(str(err)) from None
+                    query_bytes = max(scan_size, query_slot_bytes)
                     async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
                         with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
                             with StepProfiler(method="rows_endpoint", step="query the rows"):
@@ -198,7 +202,9 @@ def create_rows_endpoint(
                     revision=revision,
                 )
             except Exception as e:
-                error = e if isinstance(e, ApiError) else UnexpectedApiError("Unexpected error.", e)
+                error = (
+                    e if isinstance(e, (ApiError, NotSupportedError)) else UnexpectedApiError("Unexpected error.", e)
+                )
                 # the scan size only depends on the parquet files, so a retry gets the same error
                 max_age = max_age_long if isinstance(error, TooBigContentError) else max_age_short
                 with StepProfiler(method="rows_endpoint", step="generate API error response"):
