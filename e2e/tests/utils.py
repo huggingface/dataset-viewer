@@ -5,7 +5,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
@@ -195,10 +195,10 @@ XET_INDEX_LAG_ERROR = "LFS pointer pointed to a file that does not exist"
 UPLOAD_ATTEMPTS = 4
 
 
-def upload_file(hf_api: HfApi, **kwargs: Any) -> None:
+def retry_on_xet_index_lag(upload: Callable[[], Any]) -> None:
     for attempt in range(UPLOAD_ATTEMPTS):
         try:
-            hf_api.upload_file(**kwargs)
+            upload()
             return
         except BadRequestError as err:
             if XET_INDEX_LAG_ERROR not in str(err) or attempt == UPLOAD_ATTEMPTS - 1:
@@ -222,12 +222,13 @@ def tmp_dataset(
         repo_type="dataset",
     )
     for path_in_repo, path in files.items():
-        upload_file(
-            hf_api,
-            path_or_fileobj=path,
-            path_in_repo=path_in_repo,
-            repo_id=dataset,
-            repo_type="dataset",
+        retry_on_xet_index_lag(
+            lambda: hf_api.upload_file(
+                path_or_fileobj=path,
+                path_in_repo=path_in_repo,
+                repo_id=dataset,
+                repo_type="dataset",
+            )
         )
     if repo_settings:
         path = f"{hf_api.endpoint}/api/datasets/{dataset}/settings"

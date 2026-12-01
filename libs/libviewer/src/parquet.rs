@@ -155,13 +155,15 @@ pub async fn read_metadata(
     // reading the offset index; this is necessary because pyarrow writes metadata only
     // parquet files without adjusting offset_index_offset to correspond to the actual
     // location in the newly written metadata only file
-    if metadata_reader
+    if let Err(err) = metadata_reader
         .try_load_via_suffix(&mut object_reader)
         .await
-        .is_err()
     {
         // expecting a External(Generic { source: InvalidRange { source: StartTooLarge { .. } } })
         // error here if the offset index is corrupted; retry without reading the offset index
+        if is_hub_read_error(&err) {
+            return Err(err);
+        }
         metadata_reader = metadata_reader.with_offset_index_policy(PageIndexPolicy::Skip);
         metadata_reader
             .try_load_via_suffix(&mut object_reader)
@@ -170,6 +172,29 @@ pub async fn read_metadata(
     let metadata = metadata_reader.finish()?;
 
     Ok(Arc::new(metadata))
+}
+
+/// Whether a metadata read failed on a request to the Hub (a timeout, a reset connection, a 5xx after the
+/// retries), not on a corrupt offset index: reading the file again without the offset index would succeed and
+/// keep metadata without the page index, so the scans of the file would count whole row groups.
+fn is_hub_read_error(err: &ParquetError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = source {
+        if cause.is::<opendal::Error>() {
+            return true;
+        }
+        // the source() of an io::Error skips the error it wraps
+        if let Some(inner) = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io_err| io_err.get_ref())
+        {
+            if inner.is::<opendal::Error>() {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
 }
 
 // TODO(kszucs): consider to return with the PutResult's ETag
@@ -473,7 +498,7 @@ pub async fn read_metadata_from_hub(
     let file_size = store
         .head(&obj)
         .await
-        .map_err(|e| ParquetError::General(format!("head: {}", e)))?
+        .map_err(|e| ParquetError::General(format!("head: {}", crate::hub::error_chain(&e))))?
         .size as u64;
     #[allow(deprecated)]
     let mut object_reader = ParquetObjectReader::new(store, obj)
@@ -485,11 +510,13 @@ pub async fn read_metadata_from_hub(
         .with_column_index_policy(PageIndexPolicy::Skip)
         .with_offset_index_policy(PageIndexPolicy::Optional);
 
-    if metadata_reader
+    if let Err(err) = metadata_reader
         .try_load_via_suffix(&mut object_reader)
         .await
-        .is_err()
     {
+        if is_hub_read_error(&err) {
+            return Err(err);
+        }
         metadata_reader = metadata_reader.with_offset_index_policy(PageIndexPolicy::Skip);
         metadata_reader
             .try_load_via_suffix(&mut object_reader)
@@ -748,5 +775,120 @@ mod tests {
             scan_size(&metadata, 0, 100) >= 1_000_000,
             "the decoded rows take 1 MB"
         );
+    }
+
+    /// An in-memory store whose bounded range reads (the offset index, after the footer read
+    /// by suffix) fail as a request to the Hub fails after its retries.
+    #[derive(Debug)]
+    struct FailingRangeStore(object_store::memory::InMemory);
+
+    impl std::fmt::Display for FailingRangeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FailingRangeStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingRangeStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if let Some(object_store::GetRange::Bounded(_)) = options.range {
+                let err = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request")
+                    .set_persistent();
+                return Err(object_store::Error::Generic {
+                    store: "Unexpected",
+                    source: Box::new(err),
+                });
+            }
+            self.0.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn read_metadata_fails_when_the_offset_index_read_fails() {
+        let store = FailingRangeStore(object_store::memory::InMemory::new());
+        store
+            .put(&Path::from("file.parquet"), paged_parquet().into())
+            .await
+            .unwrap();
+
+        let result = read_metadata(Arc::new(store), "file.parquet", None).await;
+
+        let err = result.expect_err("the metadata must not be kept without the page index");
+        assert!(is_hub_read_error(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_metadata_skips_an_offset_index_beyond_the_file() {
+        // a footer written without its offset index, which points at the offsets of the
+        // original file, like the metadata only files of pyarrow
+        let metadata = metadata_of(&paged_parquet(), PageIndexPolicy::Skip);
+        let mut buffer = Vec::new();
+        ParquetMetaDataWriter::new(&mut buffer, &metadata)
+            .finish()
+            .unwrap();
+        let store = object_store::memory::InMemory::new();
+        store
+            .put(&Path::from("file.parquet"), Bytes::from(buffer).into())
+            .await
+            .unwrap();
+
+        let metadata = read_metadata(Arc::new(store), "file.parquet", None)
+            .await
+            .unwrap();
+
+        assert_eq!(metadata.file_metadata().num_rows(), 400);
+        assert!(metadata.offset_index().is_none());
     }
 }

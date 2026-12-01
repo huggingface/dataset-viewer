@@ -11,10 +11,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest wait for the response headers or for the next chunk of the body. The ranges are page or column
 /// chunk reads of a few MB, which the CDN serves in less than a second: without a bound, a stuck connection holds
 /// the query, its memory and its slot of the rows budget for minutes, until something else drops the connection.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Retries of the temporary errors (connection errors, read timeouts, 5xx): the first after 0.5 to 1 s, the second
-/// after 1 to 1.5 s. A read stuck on every attempt fails after about 90 s, half the 180 s seen in production, and a
-/// retry gets another connection of the pool, as the stuck one is still busy.
+/// after 1 to 1.5 s. A request stuck on every attempt fails after about 50 s, under the 60 s idle timeout of the
+/// load balancer, so the query frees its slot before the client gets a 504. A retry gets another connection of the
+/// pool, as the stuck one is still busy. Each chunk of a body gets its own retries, so a body that stalls again and
+/// again can take longer.
 const RETRY_MAX_TIMES: usize = 2;
 const RETRY_MIN_DELAY: Duration = Duration::from_millis(500);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(4);

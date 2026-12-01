@@ -37,10 +37,10 @@ def get_default_config_split() -> tuple[str, str]:
     return config, split
 
 
-def upload_file(**kwargs: Any) -> None:
+def retry_on_xet_index_lag(upload: Callable[[], Any]) -> None:
     for attempt in range(UPLOAD_ATTEMPTS):
         try:
-            hf_api.upload_file(**kwargs)
+            upload()
             return
         except BadRequestError as err:
             if XET_INDEX_LAG_ERROR not in str(err) or attempt == UPLOAD_ATTEMPTS - 1:
@@ -60,15 +60,21 @@ def create_hub_dataset_repo(
     dataset_name = f"{prefix}-{int(time.time() * 10e3)}"
     repo_id = f"{CI_USER}/{dataset_name}"
     if dataset is not None:
-        dataset.push_to_hub(repo_id=repo_id, private=private, token=CI_USER_TOKEN, embed_external_files=True)
+        retry_on_xet_index_lag(
+            lambda: dataset.push_to_hub(
+                repo_id=repo_id, private=private, token=CI_USER_TOKEN, embed_external_files=True
+            )
+        )
     elif configs is not None:
-        for config_name, dataset in configs.items():
-            dataset.push_to_hub(
-                repo_id=repo_id,
-                private=private,
-                token=CI_USER_TOKEN,
-                embed_external_files=True,
-                config_name=config_name,
+        for config_name, config_dataset in configs.items():
+            retry_on_xet_index_lag(
+                lambda: config_dataset.push_to_hub(
+                    repo_id=repo_id,
+                    private=private,
+                    token=CI_USER_TOKEN,
+                    embed_external_files=True,
+                    config_name=config_name,
+                )
             )
     else:
         hf_api.create_repo(repo_id=repo_id, token=CI_USER_TOKEN, repo_type=DATASET, private=private)
@@ -83,12 +89,14 @@ def create_hub_dataset_repo(
 
     if file_paths is not None:
         for file_path in file_paths:
-            upload_file(
-                token=CI_USER_TOKEN,
-                path_or_fileobj=file_path,
-                path_in_repo=Path(file_path).name.replace("{dataset_name}", dataset_name),
-                repo_id=repo_id,
-                repo_type=DATASET,
+            retry_on_xet_index_lag(
+                lambda: hf_api.upload_file(
+                    token=CI_USER_TOKEN,
+                    path_or_fileobj=file_path,
+                    path_in_repo=Path(file_path).name.replace("{dataset_name}", dataset_name),
+                    repo_id=repo_id,
+                    repo_type=DATASET,
+                )
             )
     return repo_id
 
