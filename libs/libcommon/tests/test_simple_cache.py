@@ -155,9 +155,10 @@ def test_upsert_response_not_storable_keeps_the_metrics() -> None:
     assert_metric_entries_per_kind(http_status=HTTPStatus.OK, error_code=None, kind=CACHE_KIND, total=1)
 
 
-def test_upsert_response_does_not_read_the_entry_back() -> None:
-    # the entry can be deleted right after the write, by a deletion of the dataset's cache: reading it back raised, and
-    # stopped the worker loop
+# the entry can be deleted right after the write, by a deletion of the dataset's cache, and the metric by the metrics
+# collector: reading them back raised, and stopped the worker loop
+@pytest.mark.parametrize("document_class", [CachedResponseDocument, CacheTotalMetricDocument])
+def test_upsert_response_does_not_read_back(document_class: Any) -> None:
     upsert_response(
         kind=CACHE_KIND,
         dataset=DATASET_NAME,
@@ -165,45 +166,15 @@ def test_upsert_response_does_not_read_the_entry_back() -> None:
         content={},
         http_status=HTTPStatus.OK,
     )
-    queryset_class: Any = type(CachedResponseDocument.objects())
+    queryset_class: Any = type(document_class.objects())
     get = queryset_class.get
 
-    def delete_the_dataset_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
-        if queryset._document is CachedResponseDocument:
-            CachedResponseDocument._get_collection().delete_many({"dataset": DATASET_NAME})
+    def delete_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
+        if queryset._document is document_class:
+            document_class._get_collection().delete_many({})
         return get(queryset, *args, **kwargs)
 
-    with patch.object(queryset_class, "get", delete_the_dataset_then_get):
-        upsert_response(
-            kind=CACHE_KIND,
-            dataset=DATASET_NAME,
-            dataset_git_revision=REVISION_NAME,
-            content={"a": 1},
-            http_status=HTTPStatus.OK,
-        )
-
-    assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["content"] == {"a": 1}
-
-
-def test_upsert_response_does_not_read_the_metric_back() -> None:
-    # the metrics collector can delete a metric right after the write: reading it back raised, and stopped the worker
-    # loop
-    upsert_response(
-        kind=CACHE_KIND,
-        dataset=DATASET_NAME,
-        dataset_git_revision=REVISION_NAME,
-        content={},
-        http_status=HTTPStatus.OK,
-    )
-    queryset_class: Any = type(CacheTotalMetricDocument.objects())
-    get = queryset_class.get
-
-    def delete_the_metrics_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
-        if queryset._document is CacheTotalMetricDocument:
-            CacheTotalMetricDocument._get_collection().delete_many({})
-        return get(queryset, *args, **kwargs)
-
-    with patch.object(queryset_class, "get", delete_the_metrics_then_get):
+    with patch.object(queryset_class, "get", delete_then_get):
         upsert_response(
             kind=CACHE_KIND,
             dataset=DATASET_NAME,

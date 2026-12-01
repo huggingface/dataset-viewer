@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from multiprocessing.connection import Connection, Pipe
-from typing import Optional, TypedDict
+from typing import NotRequired, Optional, TypedDict
 
 import orjson
 import pyarrow as pa
@@ -133,6 +133,8 @@ class JobChild:
 class WorkerState(TypedDict):
     current_job_info: Optional[JobInfo]
     last_updated: datetime
+    # the job saved its results in the cache: it only has to be finished
+    results_saved: NotRequired[bool]
 
 
 class SigtermNotified(Exception):
@@ -172,6 +174,7 @@ class Loop:
         self.blocked_by_pod_memory_deadline = 0.0
         self.current_job_info: Optional[JobInfo] = None
         self.current_job_started_at = 0.0
+        self.current_job_last_updated = get_datetime()
         self.next_preview_jobs: Optional[NextPreviewJobs] = None
         self.job_child: Optional[JobChild] = None
         # the children that are replaced exit on their own: the loop reaps them later, instead of waiting for them
@@ -439,6 +442,7 @@ class Loop:
 
         with StepProfiler("loop", "finish_job"):
             if job_results is not None:
+                self.set_job_results_saved(job_manager.job_info)
                 job_manager.finish()
                 self.set_next_preview_jobs(job_info, shortcut_jobs=job_manager.shortcut_jobs_by_key.values())
             self.set_worker_state(current_job_info=None)
@@ -525,11 +529,6 @@ class Loop:
             while True:
                 if child.connection.poll(JOB_MEMORY_CHECK_INTERVAL_SECONDS):
                     job_results, job_manager.shortcut_jobs_by_key = child.connection.recv()
-                    # the results hold a copy of the job info: save_job_result writes the start kept on the cache
-                    # entry into it, and finish() plans the children from the job manager's one
-                    for job_result in job_results:
-                        if job_result["job_info"]["job_id"] == job_info["job_id"]:
-                            job_result["job_info"] = job_info
                     if self.can_run_more_jobs(child):
                         self.job_child = child
                     else:
@@ -642,7 +641,16 @@ class Loop:
     def set_worker_state(self, current_job_info: Optional[JobInfo]) -> None:
         self.current_job_info = current_job_info
         self.current_job_started_at = time.monotonic()
-        worker_state: WorkerState = {"current_job_info": current_job_info, "last_updated": get_datetime()}
+        self.current_job_last_updated = get_datetime()
+        self.write_worker_state({"current_job_info": current_job_info, "last_updated": self.current_job_last_updated})
+
+    def set_job_results_saved(self, job_info: JobInfo) -> None:
+        # same last_updated: the executor still stops the loop at the maximum duration of the job
+        self.write_worker_state(
+            {"current_job_info": job_info, "last_updated": self.current_job_last_updated, "results_saved": True}
+        )
+
+    def write_worker_state(self, worker_state: WorkerState) -> None:
         with FileLock(f"{self.state_file_path}.lock"):
             with open(self.state_file_path, "wb") as worker_state_f:
                 worker_state_f.write(orjson.dumps(worker_state))

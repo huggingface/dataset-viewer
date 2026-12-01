@@ -15,9 +15,7 @@ from typing import Any, Optional, Union
 import orjson
 from filelock import FileLock
 from libcommon.dtos import JobInfo, Priority
-from libcommon.processing_graph import processing_graph
 from libcommon.queue.jobs import Queue
-from libcommon.simple_cache import CachedArtifactNotFoundError, get_response_metadata
 from libcommon.utils import get_datetime, get_duration
 from mirakuru import OutputExecutor, ProcessExitedWithError, TCPExecutor
 
@@ -84,28 +82,6 @@ def _parse_job_info(job_info: Optional[dict[str, Any]]) -> Optional[JobInfo]:
     if "first_job_created_at" in job_info:
         parsed["first_job_created_at"] = _parse_datetime(job_info["first_job_created_at"])
     return parsed
-
-
-def _has_saved_its_result(job_info: JobInfo) -> bool:
-    started_at = job_info["started_at"]
-    if started_at is None:
-        return False
-    params = job_info["params"]
-    try:
-        entry = get_response_metadata(
-            kind=processing_graph.get_processing_step_by_job_type(job_info["type"]).cache_kind,
-            dataset=params["dataset"],
-            config=params["config"],
-            split=params["split"],
-        )
-    except CachedArtifactNotFoundError:
-        return False
-    # the dates read from mongo are naive UTC. A partial result (progress < 1) means the job was still computing
-    return (
-        entry["dataset_git_revision"] == params["revision"]
-        and entry["progress"] in (None, 1.0)
-        and entry["updated_at"] >= started_at.replace(tzinfo=None)
-    )
 
 
 class WorkerExecutor:
@@ -233,6 +209,7 @@ class WorkerExecutor:
                     return WorkerState(
                         current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
+                        results_saved=worker_state.get("results_saved", False),
                     )
             except (orjson.JSONDecodeError, KeyError) as err:
                 raise BadWorkerState(f"Failed to read worker state at {worker_state_file_path}") from err
@@ -287,7 +264,7 @@ class WorkerExecutor:
                     # older than the end of the job: the result must not be overwritten with an error
                     if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:
                         logging.info(f"The long job is not started anymore. Job info = {long_job}")
-                    elif _has_saved_its_result(long_job):
+                    elif worker_state.get("results_saved"):
                         logging.info(f"Finishing a long job that saved its result. Job info = {long_job}")
                         job_manager.finish()
                     else:

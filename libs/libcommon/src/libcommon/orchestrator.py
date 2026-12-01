@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
@@ -1397,10 +1398,11 @@ def get_failed_runs(job_info: JobInfo) -> int:
         return 0
 
 
-def save_job_result(job_result: JobResult, failed_runs: int) -> None:
+def save_job_result(job_result: JobResult, failed_runs: int) -> Optional[datetime]:
+    """Returns the first_job_created_at kept on the cache entry, that finish_job must give to the children of the job."""
     if not job_result["output"]:
         logging.debug("the job raised an exception, don't update the cache")
-        return
+        return job_result["job_info"].get("first_job_created_at")
     job_info = job_result["job_info"]
     # update the cache
     output = job_result["output"]
@@ -1419,9 +1421,8 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
         else None
     )
 
-    # finish_job plans the children from job_info: give them the start kept on the entry, not a retry's
     with StepProfiler("orchestrator.save_job_result", "upsert_response"):
-        job_info["first_job_created_at"], is_first_success = upsert_response_params(
+        first_job_created_at, is_first_success = upsert_response_params(
             # inputs
             kind=processing_step.cache_kind,
             job_params=params,
@@ -1443,7 +1444,6 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
             first_job_created_at=job_info.get("first_job_created_at"),
         )
     logging.debug("the job output has been written to the cache.")
-    first_job_created_at = job_info["first_job_created_at"]
     if (
         processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
         # a recompute of a split that succeeded before (eg. before the claims existed) is not the first preview
@@ -1457,6 +1457,7 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
         )
     ):
         TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
+    return first_job_created_at
 
 
 def finish_job(

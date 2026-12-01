@@ -278,7 +278,7 @@ def test_finish_job_of_a_retried_step_passes_on_the_original_start() -> None:
     output = JobOutput(
         content=CONFIG_NAMES_CONTENT, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0
     )
-    save_job_result(
+    job_info["first_job_created_at"] = save_job_result(
         JobResult(
             job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=True, output=output, duration=1
         ),

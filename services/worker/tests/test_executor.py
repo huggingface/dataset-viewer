@@ -106,7 +106,7 @@ def start_worker_loop_with_long_job() -> None:
 @fixture
 def set_worker_state(worker_state_file_path: str) -> Iterator[WorkerState]:
     job_info = get_job_info()
-    worker_state = WorkerState(current_job_info=job_info, last_updated=get_datetime())
+    worker_state = WorkerState(current_job_info=job_info, last_updated=get_datetime(), results_saved=False)
     write_worker_state(worker_state, worker_state_file_path)
     yield worker_state
     os.remove(worker_state_file_path)
@@ -551,7 +551,10 @@ def test_kill_long_job_does_not_overwrite_a_saved_result(
     if not job_is_started:
         Queue().finish_job(job_id=job_info["job_id"])
     last_updated = get_datetime() - timedelta(seconds=executor.max_job_duration_seconds + 1)
-    write_worker_state(WorkerState(current_job_info=job_info, last_updated=last_updated), worker_state_file_path)
+    write_worker_state(
+        WorkerState(current_job_info=job_info, last_updated=last_updated, results_saved=result_is_saved),
+        worker_state_file_path,
+    )
 
     executor.kill_long_job(Mock())
 
