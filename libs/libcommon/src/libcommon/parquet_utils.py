@@ -142,12 +142,25 @@ def get_num_parquet_files_to_process(
     return num_parquet_files_to_process, num_bytes, num_rows
 
 
-def is_list_pa_type(parquet_file_path: Path, feature_name: str) -> bool:
+def is_list_pa_type(arrow_schema: pa.Schema, feature_name: str) -> bool:
     # Check if (Sequence) feature is internally a List, because it can also be Struct in datasets<4, see
     # https://huggingface.co/docs/datasets/v2.18.0/en/package_reference/main_classes#datasets.Features
-    feature_arrow_type = pq.read_schema(parquet_file_path).field(feature_name).type
+    feature_arrow_type = arrow_schema.field(feature_name).type
     is_list: bool = pa.types.is_list(feature_arrow_type) or pa.types.is_large_list(feature_arrow_type)
     return is_list
+
+
+def features_from_arrow_schema(arrow_schema: pa.Schema) -> Features:
+    # datasets has no feature for the arrow.uuid extension type, that pyarrow>=26 reads from the UUID logical type
+    return Features.from_arrow_schema(
+        pa.schema(
+            [
+                field.with_type(field.type.storage_type) if isinstance(field.type, pa.UuidType) else field
+                for field in arrow_schema
+            ],
+            metadata=arrow_schema.metadata,
+        )
+    )
 
 
 def truncate_binary_columns(table: pa.Table, max_binary_length: int, features: Features) -> tuple[pa.Table, list[str]]:
@@ -218,7 +231,7 @@ class RowsIndex:
             # config-parquet version<6 didn't have features
             first_metadata_file = self.parquet_metadata_directory / parquet_files[0]["parquet_metadata_subpath"]
             arrow_schema = pq.read_schema(first_metadata_file)
-            self.features = Features.from_arrow_schema(arrow_schema)
+            self.features = features_from_arrow_schema(arrow_schema)
 
     def _init_viewer_index(
         self, hf_token: Optional[str], hf_endpoint: Optional[str], data_store: Optional[str]
