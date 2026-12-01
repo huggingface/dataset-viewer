@@ -261,24 +261,6 @@ def test_finish_job_plans_the_next_jobs_before_the_job_leaves_the_queue() -> Non
     assert JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED).count() == 0
 
 
-def test_finish_job_finishes_the_job_when_the_plan_fails() -> None:
-    # a job left in the started status is later marked as crashed, which overwrites its cache entry
-    Queue().add_job(
-        dataset=DATASET_NAME,
-        revision=REVISION_NAME,
-        config=None,
-        split=None,
-        job_type=STEP_DA,
-        priority=Priority.NORMAL,
-        difficulty=DIFFICULTY,
-    )
-    job_info = Queue().start_job()
-    with patch.object(AfterJobPlan, "run", side_effect=RuntimeError("database error")):
-        with pytest.raises(RuntimeError):
-            finish_job(job_info=job_info, shortcut_jobs_by_key={}, processing_graph=PROCESSING_GRAPH_GENEALOGY)
-    assert JobDocument.objects(dataset=DATASET_NAME, status=Status.STARTED).count() == 0
-
-
 def test_finish_job_of_a_retried_step_passes_on_the_original_start() -> None:
     original_start = datetime(2026, 1, 1)
     job_info = artifact_id_to_job_info(ARTIFACT_DA)

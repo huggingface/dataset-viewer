@@ -1501,18 +1501,16 @@ def finish_job(
     # ^ change the priority of children jobs if the priority was updated during the job
     # trigger the next steps before removing the job from the queue: in between, the API would find the cache entry
     # of the job and no pending job for the next steps, and answer that their responses don't exist
-    try:
-        plan = AfterJobPlan(
-            job_info=job_info,
-            shortcut_jobs_by_key=shortcut_jobs_by_key.copy(),
-            processing_graph=processing_graph,
-        )
-        with StepProfiler("orchestrator.finish_job", "after_job_plan_run"):
-            statistics = plan.run()
-    finally:
-        # a job left in the started status would be marked as crashed, which overwrites its cache entry
-        with StepProfiler("orchestrator.finish_job", "finish_job"):
-            Queue().finish_job(job_id=job_info["job_id"])
+    plan = AfterJobPlan(
+        job_info=job_info,
+        shortcut_jobs_by_key=shortcut_jobs_by_key.copy(),
+        processing_graph=processing_graph,
+    )
+    with StepProfiler("orchestrator.finish_job", "after_job_plan_run"):
+        statistics = plan.run()
+    # finish the job
+    with StepProfiler("orchestrator.finish_job", "finish_job"):
+        Queue().finish_job(job_id=job_info["job_id"])
     logging.debug("jobs have been created for the next steps, and the job has been finished.")
     return statistics
 
