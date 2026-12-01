@@ -38,7 +38,12 @@ from libcommon.constants import (
 )
 from libcommon.dtos import FlatJobInfo, JobInfo, Priority, Status, WorkerSize
 from libcommon.prometheus import StepProfiler
-from libcommon.queue.dataset_blockages import DATASET_STATUS_BLOCKED, DATASET_STATUS_NORMAL, get_blocked_datasets
+from libcommon.queue.dataset_blockages import (
+    DATASET_STATUS_BLOCKED,
+    DATASET_STATUS_NORMAL,
+    get_blocked_datasets,
+    is_blocked,
+)
 from libcommon.queue.metrics import (
     WorkerSizeJobsCountDocument,
     decrease_metric,
@@ -62,6 +67,7 @@ PROMOTE_JOBS_INDEX = "type_1_dataset_1_status_1"
 FAIRNESS_CACHE_TTL_SECONDS = 5.0
 # the namespaces tried one by one before querying the oldest waiting job among all of them
 NAMESPACE_RANDOM_PICKS = 3
+PRIORITIES = [Priority.HIGH, Priority.NORMAL, Priority.LOW]
 
 
 def no_op(self, _):  # type: ignore
@@ -533,28 +539,41 @@ class Queue:
                 )
         return job
 
-    def promote_jobs(self, dataset: str, job_types: list[str]) -> int:
-        """Set the HIGH priority on the NORMAL and LOW waiting and started jobs of a dataset, for the given job types.
+    def promote_jobs(
+        self,
+        dataset: str,
+        revision: str,
+        job_types: list[str],
+        excluded_unicity_ids: Optional[list[str]] = None,
+    ) -> int:
+        """Set the HIGH priority on the NORMAL and LOW waiting and started jobs of a dataset revision, for the given job
+        types.
 
-        A new revision deletes the waiting jobs of the other revisions, so the waiting jobs are the ones of the current
-        revision. A started job is promoted too: finish_job reads its priority again, so its children are created HIGH.
+        The waiting jobs of an old revision can stay in the queue after a new commit: they are not promoted.
+        A started job is promoted too: finish_job reads its priority again, so its children are created HIGH.
         The metrics do not depend on the priority, so they are left untouched.
 
         Args:
             dataset (`str`): the dataset name
+            revision (`str`): the revision of the jobs to promote
             job_types (`list[str]`): the job types to promote
+            excluded_unicity_ids (`list[str]`, *optional*): the jobs not to promote
 
         Returns:
             `int`: the number of promoted jobs
         """
+        query: dict[str, Any] = {
+            "type": {"$in": job_types},
+            "dataset": dataset,
+            "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
+            "revision": revision,
+            "priority": {"$in": [Priority.NORMAL.value, Priority.LOW.value]},
+        }
+        if excluded_unicity_ids:
+            query["unicity_id"] = {"$nin": excluded_unicity_ids}
         # mongoengine's update() drops the hint, so the update goes through pymongo
         result = JobDocument._get_collection().update_many(
-            {
-                "type": {"$in": job_types},
-                "dataset": dataset,
-                "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
-                "priority": {"$in": [Priority.NORMAL.value, Priority.LOW.value]},
-            },
+            query,
             {"$set": {"priority": Priority.HIGH.value}},
             hint=PROMOTE_JOBS_INDEX,
         )
@@ -807,7 +826,7 @@ class Queue:
         Returns:
             `JobDocument`: the next waiting job
         """
-        for priority in [Priority.HIGH, Priority.NORMAL, Priority.LOW]:
+        for priority in PRIORITIES:
             with contextlib.suppress(EmptyQueueError):
                 return self._get_next_waiting_job_for_priority(
                     priority=priority,
@@ -827,11 +846,16 @@ class Queue:
 
         Raises:
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id.
-            [`NoWaitingJobError`]: if no waiting job is left for the same unicity_id (another worker started it).
+            [`NoWaitingJobError`]: if no waiting job is left for the same unicity_id (another worker started it), or if
+              the dataset has been blocked since the blocked datasets were cached.
 
         Returns:
             `JobDocument`: the started job
         """
+        if is_blocked(job.dataset):
+            # finish_job blocks a dataset, then deletes its waiting jobs: the cached blocked datasets can miss it
+            self._fairness_cache.pop(("blocked_datasets",), None)
+            raise NoWaitingJobError(f"the dataset {job.dataset} has been blocked")
         with StepProfiler("queue.start_job", "start_newest_job"):
             # the mongo-types stubs miss the WriteConcern arguments and type ReturnDocument.AFTER as a bool
             collection = JobDocument._get_collection().with_options(
@@ -898,7 +922,19 @@ class Queue:
         )
         logging.debug(f"job found: {next_waiting_job}")
         # ^ can raise EmptyQueueError
-        started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
+        try:
+            started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
+        except AlreadyStartedJobError:
+            # the cached started jobs miss this one: else the next picks can select the same job until the cache expires
+            self._fairness_cache.clear()
+            raise
+        # the cache can hide a job of a higher priority queued since it was read (e.g. a promoted preview job)
+        higher_priorities = PRIORITIES[: PRIORITIES.index(started_job.priority)]
+        self._fairness_cache = {
+            key: value
+            for key, value in self._fairness_cache.items()
+            if not (key[0] == "waiting_namespaces" and key[1] in higher_priorities)
+        }
         return started_job.info()
 
     def start_job_of_revision(

@@ -21,6 +21,7 @@ from libcommon.orchestrator import (
     finish_job,
     get_failed_runs,
     has_pending_ancestor_jobs,
+    promote_preview_jobs,
     remove_dataset,
     save_job_result,
     set_revision,
@@ -61,6 +62,8 @@ from .utils import (
     PROCESSING_GRAPH_PARALLEL,
     PROCESSING_GRAPH_TWO_STEPS,
     REVISION_NAME,
+    SPLIT_NAME_1,
+    SPLIT_NAME_2,
     SPLIT_NAMES_CONTENT,
     STEP_CB,
     STEP_DA,
@@ -339,6 +342,72 @@ def test_finish_job_high_preview_job_only_rushes_the_preview_path() -> None:
     priorities = {job.type: job.priority for job in JobDocument.objects(dataset=DATASET_NAME, status=Status.WAITING)}
     assert priorities["config-split-names"] == Priority.HIGH
     assert priorities["config-parquet-and-info"] == Priority.NORMAL
+
+
+def test_promote_preview_jobs_only_promotes_the_first_previews_of_the_current_revision() -> None:
+    queue = Queue()
+
+    def add_job(job_type: str, revision: str, config: Optional[str] = None, split: Optional[str] = None) -> str:
+        return str(
+            queue.add_job(
+                job_type=job_type,
+                dataset=DATASET_NAME,
+                revision=revision,
+                config=config,
+                split=split,
+                difficulty=DIFFICULTY,
+                priority=Priority.NORMAL,
+            ).pk
+        )
+
+    upsert_response(
+        kind=SPLIT_HAS_PREVIEW_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=REVISION_NAME,
+        config=CONFIG_NAME_1,
+        split=SPLIT_NAME_1,
+        content={},
+        http_status=HTTPStatus.OK,
+    )
+    upsert_response(
+        kind="dataset-split-names",
+        dataset=DATASET_NAME,
+        dataset_git_revision=REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+        progress=0.5,
+    )
+    first_step = add_job("dataset-init", REVISION_NAME)
+    old_revision_job = add_job(SPLIT_HAS_PREVIEW_KIND, OTHER_REVISION_NAME, CONFIG_NAME_1, SPLIT_NAME_2)
+    # e.g. created by config-parquet-metadata: the preview exists
+    recompute_job = add_job(SPLIT_HAS_PREVIEW_KIND, REVISION_NAME, CONFIG_NAME_1, SPLIT_NAME_1)
+    first_preview_job = add_job(SPLIT_HAS_PREVIEW_KIND, REVISION_NAME, CONFIG_NAME_1, SPLIT_NAME_2)
+    incomplete_aggregate_job = add_job("dataset-split-names", REVISION_NAME)
+
+    assert promote_preview_jobs(dataset=DATASET_NAME) == 3
+
+    assert {str(job.pk): job.priority for job in JobDocument.objects(dataset=DATASET_NAME)} == {
+        first_step: Priority.HIGH,
+        old_revision_job: Priority.NORMAL,
+        recompute_job: Priority.NORMAL,
+        first_preview_job: Priority.HIGH,
+        incomplete_aggregate_job: Priority.HIGH,
+    }
+
+
+def test_promote_preview_jobs_uses_the_revision_of_a_new_commit() -> None:
+    upsert_response(
+        kind="dataset-init",
+        dataset=DATASET_NAME,
+        dataset_git_revision=OTHER_REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+    )
+    job = Queue().add_job(job_type="dataset-init", dataset=DATASET_NAME, revision=REVISION_NAME, difficulty=DIFFICULTY)
+
+    assert promote_preview_jobs(dataset=DATASET_NAME) == 1
+    job.reload()
+    assert job.priority == Priority.HIGH
 
 
 def finish_with_content(job_info: JobInfo, content: Mapping[str, Any]) -> None:

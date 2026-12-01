@@ -52,7 +52,7 @@ from libcommon.simple_cache import (
 )
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
-from libcommon.utils import get_duration
+from libcommon.utils import get_duration, inputs_to_string
 
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
 # (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
@@ -1543,16 +1543,52 @@ def has_pending_ancestor_jobs(
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
 
 
-def promote_preview_jobs(dataset: str) -> None:
+def promote_preview_jobs(dataset: str, processing_graph: ProcessingGraph = processing_graph) -> int:
     """
     Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
         that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
         path are created HIGH, so the rest of the preview path follows (see AfterJobPlan).
 
+    Only the jobs of the current revision are promoted: the one of a pending first step (a new commit), else the one
+        of the cache. A job that recomputes a complete response of this revision (e.g. split-first-rows after the
+        Parquet conversion) is not promoted.
+
     Args:
         dataset (`str`): The name of the dataset.
+        processing_graph (`ProcessingGraph`, *optional*): The processing graph.
+
+    Returns:
+        `int`: The number of promoted jobs.
     """
-    Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
+    queue = Queue()
+    first_job_types = [step.job_type for step in processing_graph.get_first_processing_steps()]
+    first_jobs_df = queue.get_pending_jobs_df(dataset=dataset, job_types=first_job_types)
+    revision = (
+        max(zip(first_jobs_df["job_id"], first_jobs_df["revision"]))[1]
+        if not first_jobs_df.empty
+        else get_revision(dataset=dataset)
+    )
+    if revision is None:
+        return 0
+    entries_df = get_cache_entries_df(dataset=dataset, cache_kinds=PREVIEW_JOB_TYPES)
+    complete_entries_df = entries_df[
+        (entries_df["dataset_git_revision"] == revision)
+        & (entries_df["http_status"] == HTTPStatus.OK)
+        & (entries_df["progress"].fillna(1.0) >= 1.0)
+    ]
+    recompute_unicity_ids = [
+        inputs_to_string(
+            dataset=dataset,
+            revision=revision,
+            config=entry["config"] if isinstance(entry["config"], str) else None,
+            split=entry["split"] if isinstance(entry["split"], str) else None,
+            prefix=str(entry["kind"]),
+        )
+        for entry in complete_entries_df.to_dict(orient="records")
+    ]
+    return queue.promote_jobs(
+        dataset=dataset, revision=revision, job_types=PREVIEW_JOB_TYPES, excluded_unicity_ids=recompute_unicity_ids
+    )
 
 
 def get_revision(dataset: str) -> Optional[str]:
