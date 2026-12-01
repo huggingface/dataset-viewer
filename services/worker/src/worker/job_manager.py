@@ -36,7 +36,7 @@ from worker.dtos import ShortcutJobResult
 from worker.job_runner import JobRunner
 
 # the server refuses a document over 16 MiB that the driver lets through: the command limit is 16 MiB + 16 KiB
-DOCUMENT_TOO_LARGE_ERROR_CODES = (17419, 17420)
+DOCUMENT_TOO_LARGE_ERROR_CODES = (10334, 17419, 17420)
 
 
 class JobManager:
