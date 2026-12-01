@@ -5,6 +5,7 @@ import logging
 from collections.abc import Iterator
 from typing import Optional
 
+import httpx2 as httpx
 from datasets import (
     get_dataset_config_names,
     get_dataset_default_config_name,
@@ -90,7 +91,15 @@ def compute_config_names_response(
         if "Couldn't infer the same data file format for all splits" in str(err):
             raise FileFormatMismatchBetweenSplitsError(str(err), cause=err) from err
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
-    except (HfHubHTTPError, BrokenPipeError, DatasetNotFoundError, PermissionError, ConnectionError) as err:
+    except (
+        HfHubHTTPError,
+        BrokenPipeError,
+        DatasetNotFoundError,
+        PermissionError,
+        ConnectionError,
+        TimeoutError,
+        httpx.TransportError,
+    ) as err:
         raise RetryableConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
     except Exception as err:
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err

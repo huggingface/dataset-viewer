@@ -1421,7 +1421,7 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
 
     # finish_job plans the children from job_info: give them the start kept on the entry, not a retry's
     with StepProfiler("orchestrator.save_job_result", "upsert_response"):
-        job_info["first_job_created_at"] = upsert_response_params(
+        job_info["first_job_created_at"], is_first_success = upsert_response_params(
             # inputs
             kind=processing_step.cache_kind,
             job_params=params,
@@ -1446,7 +1446,8 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
     first_job_created_at = job_info["first_job_created_at"]
     if (
         processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
-        and output["http_status"] == HTTPStatus.OK
+        # a recompute of a split that succeeded before (eg. before the claims existed) is not the first preview
+        and is_first_success
         and first_job_created_at is not None
         and claim_first_preview(
             kind=DATASET_CONFIG_NAMES_KIND,

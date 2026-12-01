@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
+from typing import Optional
 from unittest.mock import Mock, patch
 from urllib.request import urlopen
 
@@ -17,7 +18,7 @@ from filelock import FileLock
 from libcommon.dtos import JobInfo, Priority, Status
 from libcommon.queue.jobs import JobDocument, JobDoesNotExistError, Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
-from libcommon.simple_cache import CachedResponseDocument
+from libcommon.simple_cache import CachedResponseDocument, get_response, upsert_response
 from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_datetime
@@ -497,7 +498,11 @@ def test_executor_stops_on_long_job(
 
 @pytest.mark.parametrize("kill_job_memory_pct,killed", [(0, True), (90, False)])
 def test_kill_long_job_leaves_the_long_jobs_of_a_job_child_to_the_loop(
-    executor: WorkerExecutor, worker_state_file_path: str, kill_job_memory_pct: int, killed: bool
+    executor: WorkerExecutor,
+    worker_state_file_path: str,
+    set_just_started_job_in_queue: JobDocument,
+    kill_job_memory_pct: int,
+    killed: bool,
 ) -> None:
     executor.app_config = replace(
         executor.app_config, worker=replace(executor.app_config.worker, kill_job_memory_pct=kill_job_memory_pct)
@@ -511,6 +516,48 @@ def test_kill_long_job_leaves_the_long_jobs_of_a_job_child_to_the_loop(
 
     assert worker_loop_executor.stop.called is killed
     assert job_manager_class.return_value.set_exceeded_maximum_duration.called is killed
+
+
+@pytest.mark.parametrize(
+    "job_is_started,result_is_saved,expected_error_code",
+    [
+        (True, False, "JobManagerExceededMaximumDurationError"),
+        # the loop was stuck after the job saved its result (eg. in finish_job)
+        (True, True, None),
+        # the state is older than the end of the job
+        (False, True, None),
+    ],
+)
+def test_kill_long_job_does_not_overwrite_a_saved_result(
+    executor: WorkerExecutor,
+    worker_state_file_path: str,
+    set_long_running_job_in_queue: JobDocument,
+    job_is_started: bool,
+    result_is_saved: bool,
+    expected_error_code: Optional[str],
+) -> None:
+    long_job = set_long_running_job_in_queue
+    job_info = long_job.info()
+    if result_is_saved:
+        upsert_response(
+            kind=long_job.type,
+            dataset=long_job.dataset,
+            config=long_job.config,
+            split=long_job.split,
+            dataset_git_revision=long_job.revision,
+            content={"config_names": []},
+            http_status=HTTPStatus.OK,
+        )
+    if not job_is_started:
+        Queue().finish_job(job_id=job_info["job_id"])
+    last_updated = get_datetime() - timedelta(seconds=executor.max_job_duration_seconds + 1)
+    write_worker_state(WorkerState(current_job_info=job_info, last_updated=last_updated), worker_state_file_path)
+
+    executor.kill_long_job(Mock())
+
+    response = get_response(kind=long_job.type, dataset=long_job.dataset, config=long_job.config, split=long_job.split)
+    assert response["error_code"] == expected_error_code
+    assert JobDocument.objects(pk=long_job.pk).count() == 0
 
 
 def test_get_state_gives_back_the_types_of_the_job_info(executor: WorkerExecutor, worker_state_file_path: str) -> None:

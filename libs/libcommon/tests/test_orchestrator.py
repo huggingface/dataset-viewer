@@ -805,6 +805,18 @@ def test_time_to_first_preview_is_measured_once_per_revision() -> None:
     assert get_time_to_first_preview_sample("count") == count + 2
 
 
+def test_time_to_first_preview_is_not_measured_for_a_split_that_succeeded_before() -> None:
+    # eg. the first preview of the revision came before the claims existed: a recompute is not the first preview
+    first_job_created_at = datetime(2026, 1, 1)
+    save_first_rows("split1", first_job_created_at)
+    save_config_names(REVISION_NAME, first_job_created_at)
+    count = get_time_to_first_preview_sample("count")
+
+    save_first_rows("split1", first_job_created_at)
+
+    assert get_time_to_first_preview_sample("count") == count
+
+
 @pytest.mark.parametrize(
     "config_names_revision,first_rows_first_job_created_at",
     [

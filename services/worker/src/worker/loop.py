@@ -188,15 +188,19 @@ class Loop:
         last_log = float("-inf")
         while True:
             time.sleep(MEMORY_WATCHDOG_INTERVAL_SECONDS)
-            ratio = self.pod_memory_ratio()
-            now = time.monotonic()
-            if (
-                ratio is not None
-                and ratio >= MEMORY_WATCHDOG_THRESHOLD
-                and now - last_log >= MEMORY_WATCHDOG_LOG_INTERVAL_SECONDS
-            ):
-                self.log_memory_close_to_limit(ratio)
-                last_log = now
+            try:
+                ratio = self.pod_memory_ratio()
+                now = time.monotonic()
+                if (
+                    ratio is not None
+                    and ratio >= MEMORY_WATCHDOG_THRESHOLD
+                    and now - last_log >= MEMORY_WATCHDOG_LOG_INTERVAL_SECONDS
+                ):
+                    self.log_memory_close_to_limit(ratio)
+                    last_log = now
+            except Exception:
+                # eg. EMFILE when a job uses all the file descriptors: the thread must not end
+                logging.exception("the worker memory watchdog failed to check the pod memory")
 
     def log_memory_close_to_limit(self, ratio: float) -> None:
         job_info = self.current_job_info
@@ -521,6 +525,11 @@ class Loop:
             while True:
                 if child.connection.poll(JOB_MEMORY_CHECK_INTERVAL_SECONDS):
                     job_results, job_manager.shortcut_jobs_by_key = child.connection.recv()
+                    # the results hold a copy of the job info: save_job_result writes the start kept on the cache
+                    # entry into it, and finish() plans the children from the job manager's one
+                    for job_result in job_results:
+                        if job_result["job_info"]["job_id"] == job_info["job_id"]:
+                            job_result["job_info"] = job_info
                     if self.can_run_more_jobs(child):
                         self.job_child = child
                     else:

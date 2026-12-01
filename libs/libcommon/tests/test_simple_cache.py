@@ -185,6 +185,51 @@ def test_upsert_response_does_not_read_the_entry_back() -> None:
     assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["content"] == {"a": 1}
 
 
+def test_upsert_response_does_not_read_the_metric_back() -> None:
+    # the metrics collector can delete a metric right after the write: reading it back raised, and stopped the worker
+    # loop
+    upsert_response(
+        kind=CACHE_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+    )
+    queryset_class: Any = type(CacheTotalMetricDocument.objects())
+    get = queryset_class.get
+
+    def delete_the_metrics_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
+        if queryset._document is CacheTotalMetricDocument:
+            CacheTotalMetricDocument._get_collection().delete_many({})
+        return get(queryset, *args, **kwargs)
+
+    with patch.object(queryset_class, "get", delete_the_metrics_then_get):
+        upsert_response(
+            kind=CACHE_KIND,
+            dataset=DATASET_NAME,
+            dataset_git_revision=REVISION_NAME,
+            content={"a": 1},
+            http_status=HTTPStatus.OK,
+        )
+
+    assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["content"] == {"a": 1}
+
+
+def test_an_entry_with_an_unknown_field_can_be_loaded_and_deleted() -> None:
+    # the pods of the other version of a rollout (or a rollback) write fields that this version does not know
+    upsert_response(
+        kind=CACHE_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+    )
+    CachedResponseDocument._get_collection().update_one({"dataset": DATASET_NAME}, {"$set": {"unknown_field": "a"}})
+
+    assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["http_status"] == HTTPStatus.OK
+    assert delete_dataset_responses(dataset=DATASET_NAME) == 1
+
+
 @pytest.mark.parametrize(
     "config,split",
     [
@@ -299,7 +344,7 @@ def test_upsert_response(config: Optional[str], split: Optional[str]) -> None:
 
 def test_upsert_response_revision_timings() -> None:
     def upsert(revision: str, http_status: HTTPStatus, at: datetime) -> tuple[Optional[datetime], Optional[datetime]]:
-        kept = upsert_response(
+        kept, is_first_success = upsert_response(
             kind=CACHE_KIND,
             dataset=DATASET_NAME,
             dataset_git_revision=revision,
@@ -310,6 +355,7 @@ def test_upsert_response_revision_timings() -> None:
         )
         entry = CachedResponseDocument.objects(kind=CACHE_KIND, dataset=DATASET_NAME).get()
         assert kept == entry.first_job_created_at
+        assert is_first_success == (http_status == HTTPStatus.OK and entry.first_success_at == at)
         return entry.first_job_created_at, entry.first_success_at
 
     jan = [datetime(2026, 1, day) for day in range(1, 8)]

@@ -3,16 +3,18 @@ import os
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import datetime
+from http import HTTPStatus
 from typing import Optional
 
 import orjson
 import pytest
 from huggingface_hub import HfFileSystem
 from libcommon.dtos import JobInfo, Priority
-from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, NoWaitingJobError
+from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
 from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
-from libcommon.simple_cache import get_response
+from libcommon.simple_cache import get_response, upsert_response
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from worker import loop as loop_module
@@ -295,6 +297,32 @@ def test_the_memory_watchdog_logs_the_running_job_close_to_the_limit(
     assert "worker memory at 92% of the pod limit, running no job" in caplog.text
 
 
+def test_the_memory_watchdog_survives_an_unexpected_error(
+    app_config: AppConfig, worker_state_file_path: str, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    ratios: list[object] = [OSError(24, "Too many open files"), 0.95]
+
+    def pod_memory_ratio() -> float:
+        ratio = ratios.pop(0)
+        if isinstance(ratio, Exception):
+            raise ratio
+        assert isinstance(ratio, float)
+        return ratio
+
+    def sleep(seconds: float) -> None:
+        if not ratios:
+            raise SystemExit
+
+    loop.pod_memory_ratio = pod_memory_ratio  # type: ignore[method-assign]
+    monkeypatch.setattr("worker.loop.time.sleep", sleep)
+
+    with caplog.at_level(logging.WARNING), pytest.raises(SystemExit):
+        loop._watch_memory()
+
+    assert "worker memory at 95% of the pod limit, running no job" in caplog.text
+
+
 class PidJobRunner(DummyJobRunner):
     def compute(self) -> Iterator[CompleteJobResult]:
         yield CompleteJobResult({"pid": os.getpid()})
@@ -354,6 +382,44 @@ def test_a_job_runs_in_a_child_process(
     if expected_error_code is None:
         assert response["content"]["pid"] != os.getpid()
     assert not loop.queue.is_job_in_process(job_type=JOB_TYPE, dataset="dataset", revision="revision")
+
+
+class OneConfigJobRunner(DummyJobRunner):
+    def compute(self) -> Iterator[CompleteJobResult]:
+        yield CompleteJobResult({"config_names": [{"dataset": "dataset", "config": "config"}]})
+
+
+def test_the_children_of_a_job_run_in_a_child_process_keep_the_start_of_the_revision(
+    app_config: AppConfig,
+    libraries_resource: LibrariesResource,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+) -> None:
+    # a first job of the revision failed: its start is kept on the cache entry, not the one of the retry job
+    first_job_created_at = datetime(2026, 1, 1)
+    upsert_response(
+        kind=JOB_TYPE,
+        dataset="dataset",
+        dataset_git_revision="revision",
+        content={},
+        http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+        first_job_created_at=first_job_created_at,
+    )
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60, kill_job_memory_pct=90)
+    loop.job_runner_factory._create_job_runner = lambda job_info: OneConfigJobRunner(  # type: ignore[method-assign]
+        job_info=job_info, app_config=loop.app_config
+    )
+    loop.pod_unreclaimable_memory_ratio = lambda: None  # type: ignore[method-assign]
+    loop.queue.add_job(job_type=JOB_TYPE, dataset="dataset", revision="revision", difficulty=60)
+    try:
+        assert loop.process_next_job()
+    finally:
+        loop.stop_job_children()
+
+    children = JobDocument.objects(dataset="dataset", type__ne=JOB_TYPE)
+    assert children.count() > 0
+    assert {child.first_job_created_at for child in children} == {first_job_created_at}
 
 
 def test_the_jobs_reuse_the_child_process(

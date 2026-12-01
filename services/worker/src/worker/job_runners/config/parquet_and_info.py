@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import errno
 import functools
 import logging
 import os
@@ -1383,6 +1384,11 @@ def compute_config_parquet_and_info_response(
     except datasets.exceptions.DatasetGenerationCastError as err:
         raise DatasetGenerationCastError("The dataset generation failed because of a cast error", cause=err) from err
     except datasets.exceptions.DatasetGenerationError as err:
+        # the worker ran out of resources: the dataset is not at fault
+        if isinstance(err.__cause__, MemoryError) or (
+            isinstance(err.__cause__, OSError) and err.__cause__.errno == errno.ENOSPC
+        ):
+            raise err.__cause__ from err
         if err.__cause__:
             raise DatasetGenerationError("The dataset generation failed", cause=err.__cause__) from err
         raise DatasetGenerationError("The dataset generation failed") from err
