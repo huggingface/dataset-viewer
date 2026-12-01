@@ -350,6 +350,12 @@ def add_config_names_job(priority: Priority) -> None:
     )
 
 
+def start_config_split_names_job(priority: Priority) -> JobInfo:
+    return Queue().start_job_of_revision(
+        job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=priority
+    )
+
+
 def get_waiting_priorities(job_type: str) -> list[tuple[Optional[str], Optional[str], Priority]]:
     jobs = JobDocument.objects(dataset=DATASET_NAME, type=job_type, status=Status.WAITING).order_by("config", "split")
     return [(job.config, job.split, job.priority) for job in jobs]
@@ -379,6 +385,7 @@ def test_finish_job_only_the_first_config_rushes_the_preview(priority: Priority)
     )
     finish_with_content(split_names_job_info, SPLIT_NAMES_CONTENT)
 
+    assert get_waiting_priorities("config-split-names") == [(CONFIG_NAME_2, None, Priority.LOW)]
     assert get_waiting_priorities("split-first-rows") == [
         (CONFIG_NAME_1, SPLIT_NAME_1, priority),
         (CONFIG_NAME_1, SPLIT_NAME_2, Priority.LOW),
@@ -395,9 +402,7 @@ def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() 
     [fast_job] = JobDocument.objects(dataset=DATASET_NAME, type="dataset-split-names", status=Status.WAITING)
     assert fast_job.priority == Priority.NORMAL
 
-    low_split_names_job_info = Queue().start_job_of_revision(
-        job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.LOW
-    )
+    low_split_names_job_info = start_config_split_names_job(Priority.LOW)
     assert low_split_names_job_info["params"]["config"] == CONFIG_NAME_2
     finish_with_content(
         low_split_names_job_info,
@@ -410,55 +415,6 @@ def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() 
         (CONFIG_NAME_1, SPLIT_NAME_2, Priority.LOW),
         (CONFIG_NAME_2, SPLIT_NAME_1, Priority.LOW),
     ]
-
-
-def finish_with_error(job_info: JobInfo) -> None:
-    output = JobOutput(
-        content={"error": "failed"},
-        http_status=HTTPStatus.NOT_IMPLEMENTED,
-        error_code="ConfigNamesError",
-        details=None,
-        progress=None,
-    )
-    save_job_result(
-        JobResult(
-            job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=False, output=output, duration=1
-        ),
-        failed_runs=0,
-    )
-    finish_job(job_info=job_info, shortcut_jobs_by_key={})
-
-
-@pytest.mark.parametrize("priority", [Priority.NORMAL, Priority.HIGH])
-def test_finish_job_failed_first_config_hands_the_priority_to_the_next_config(priority: Priority) -> None:
-    # the Hub shows the first config whose split names are not failed: it gets the priority of the failed first one
-    add_config_names_job(priority)
-    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
-    assert get_waiting_priorities("config-split-names") == [
-        (CONFIG_NAME_1, None, priority),
-        (CONFIG_NAME_2, None, Priority.LOW),
-    ]
-
-    first_config_job_info = Queue().start_job_of_revision(
-        job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=priority
-    )
-    assert first_config_job_info["params"]["config"] == CONFIG_NAME_1
-    finish_with_error(first_config_job_info)
-
-    assert get_waiting_priorities("config-split-names") == [(CONFIG_NAME_2, None, priority)]
-
-
-def test_finish_job_successful_first_config_keeps_the_other_configs_low() -> None:
-    add_config_names_job(Priority.NORMAL)
-    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
-    finish_with_content(
-        Queue().start_job_of_revision(
-            job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.NORMAL
-        ),
-        SPLIT_NAMES_CONTENT,
-    )
-
-    assert get_waiting_priorities("config-split-names") == [(CONFIG_NAME_2, None, Priority.LOW)]
 
 
 @pytest.mark.parametrize(
@@ -482,9 +438,7 @@ def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview() -> None:
     add_config_names_job(Priority.NORMAL)
     finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
     finish_with_content(
-        Queue().start_job_of_revision(
-            job_types=["config-split-names"], dataset=DATASET_NAME, revision=REVISION_NAME, priority=Priority.NORMAL
-        ),
+        start_config_split_names_job(Priority.NORMAL),
         {
             "splits": [
                 {"dataset": DATASET_NAME, "config": CONFIG_NAME_1, "split": split} for split in ["test", "train"]

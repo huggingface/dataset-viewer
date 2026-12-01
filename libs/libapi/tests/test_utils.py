@@ -3,7 +3,7 @@
 
 import time
 from http import HTTPStatus
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import patch
 
 import pytest
@@ -298,6 +298,66 @@ def test_not_ready_response_is_a_503_with_retry_after() -> None:
     assert response.headers["Retry-After"] == "10"
     assert response.headers["X-Error-Code"] == "ResponseNotReady"
     assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "content,expected_priority",
+    [
+        # no config has split names yet: the Hub shows the first pending config, someone waits for it
+        ({"splits": [], "pending": [{"dataset": "dataset", "config": "config2"}], "failed": []}, Priority.HIGH),
+        # the Hub shows a config that has split names: the pending ones stay as they are
+        (
+            {
+                "splits": [{"dataset": "dataset", "config": "config1", "split": "train"}],
+                "pending": [{"dataset": "dataset", "config": "config2"}],
+                "failed": [],
+            },
+            Priority.LOW,
+        ),
+        # all the configs are done
+        (
+            {"splits": [], "pending": [], "failed": [{"dataset": "dataset", "config": "config1", "error": {}}]},
+            Priority.LOW,
+        ),
+    ],
+)
+def test_get_cache_entry_from_step_split_names_without_splits_promotes_preview_jobs(
+    hf_endpoint: str, content: dict[str, Any], expected_priority: Priority
+) -> None:
+    dataset = "dataset"
+    revision = "revision"
+    upsert_response(
+        kind="dataset-split-names",
+        dataset=dataset,
+        dataset_git_revision=revision,
+        content=content,
+        http_status=HTTPStatus.OK,
+    )
+    Queue().add_job(
+        job_type="config-split-names",
+        dataset=dataset,
+        revision=revision,
+        config="config2",
+        difficulty=50,
+        priority=Priority.LOW,
+    )
+
+    with (
+        patch.object(utils, "_promoted_datasets", set()),
+        patch.object(utils, "_promotion_window_start", time.monotonic()),
+    ):
+        cache_entry = get_cache_entry_from_step(
+            processing_step_name="dataset-split-names",
+            dataset=dataset,
+            config=None,
+            split=None,
+            hf_endpoint=hf_endpoint,
+            blocked_datasets=[],
+        )
+
+    assert cache_entry["content"] == content
+    [job] = JobDocument.objects(dataset=dataset, type="config-split-names")
+    assert job.priority == expected_priority
 
 
 def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: str) -> None:

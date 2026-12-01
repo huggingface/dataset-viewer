@@ -562,29 +562,6 @@ class Queue:
             logging.info(f"Promoted {result.modified_count} jobs of {dataset} to the HIGH priority")
         return result.modified_count
 
-    def raise_waiting_job_priority(self, job_id: str, priority: Priority) -> bool:
-        """Raise the priority of a waiting job, if it is lower. The metrics do not depend on the priority.
-
-        Args:
-            job_id (`str`): id of the job
-            priority (`Priority`): the new priority of the job
-
-        Returns:
-            `bool`: True if the job was updated
-        """
-        lower_priorities = {
-            Priority.HIGH: [Priority.NORMAL.value, Priority.LOW.value],
-            Priority.NORMAL: [Priority.LOW.value],
-            Priority.LOW: [],
-        }[priority]
-        if not lower_priorities:
-            return False
-        result = JobDocument._get_collection().update_one(
-            {"_id": bson.ObjectId(job_id), "status": Status.WAITING.value, "priority": {"$in": lower_priorities}},
-            {"$set": {"priority": priority.value}},
-        )
-        return result.modified_count > 0
-
     def delete_job(self, job_id: str) -> JobDocument:
         """Delete a job of the queue, whatever its status.
 
