@@ -93,29 +93,18 @@ def process_payload(
     elif event in ["add", "update", "move"]:
         updated_refs = payload.get("updatedRefs") or []
         revision = payload["repo"].get("headSha")
-        if (
+        # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
+        # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
+        only_convert_refs = (
             event == "update"
-            and updated_refs
+            and bool(updated_refs)
             and all((updated_ref.get("ref") or "").startswith("refs/convert/") for updated_ref in updated_refs)
-        ):
-            # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
-            # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
+        )
+        if only_convert_refs:
             if revision is None or get_current_revision(dataset) == revision:
                 logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
                 return None
-            # the webhook of the last commit on main was missed: update the dataset, but keep its contents and
-            # its refs/convert/* branches
             logging.info(f"Webhook for {dataset} only updates refs/convert/* branches, but main moved - updating.")
-            update_dataset(
-                dataset=dataset,
-                priority=Priority.NORMAL,
-                blocked_datasets=blocked_datasets,
-                hf_endpoint=hf_endpoint,
-                hf_token=hf_token,
-                hf_timeout_seconds=hf_timeout_seconds,
-                storage_clients=storage_clients,
-            )
-            return None
         if (
             event == "update"
             and get_current_revision(dataset) == revision
@@ -156,8 +145,9 @@ def process_payload(
                 return None
             except Exception as err:
                 logging.error(f"smart_update_dataset failed with {type(err).__name__}: {err}")
-        delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
-        # ^ delete the old contents (cache + jobs + assets) to avoid mixed content
+        if not only_convert_refs:
+            delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
+            # ^ delete the old contents (cache + jobs + assets) to avoid mixed content
         update_dataset(
             dataset=new_dataset,
             priority=Priority.NORMAL,
