@@ -92,6 +92,7 @@ def process_payload(
         delete_dataset(dataset=dataset, storage_clients=storage_clients)
     elif event in ["add", "update", "move"]:
         updated_refs = payload.get("updatedRefs") or []
+        revision = payload["repo"].get("headSha")
         if (
             event == "update"
             and updated_refs
@@ -99,7 +100,6 @@ def process_payload(
         ):
             # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
             # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
-            revision = payload["repo"].get("headSha")
             if revision is None or get_current_revision(dataset) == revision:
                 logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
                 return None
@@ -116,7 +116,6 @@ def process_payload(
                 storage_clients=storage_clients,
             )
             return None
-        revision = payload["repo"].get("headSha")
         if (
             event == "update"
             and get_current_revision(dataset) == revision

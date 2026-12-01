@@ -260,15 +260,12 @@ def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> Ta
         HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
     except (RevisionNotFoundError, RepositoryNotFoundError):
         return TasksStatistics(num_deleted_ref_branches=0)
-    except HfHubHTTPError as err:
-        if err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+    except (HfHubHTTPError, httpx2.TransportError) as err:
+        if isinstance(err, HfHubHTTPError) and err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
             raise
         # a leftover branch does not prevent the recomputation (the parquet conversion deletes the stale files, and
         # nothing writes to refs/convert/duckdb anymore), and the Hub returns 500s for about an hour after a
         # concurrent deletion left a lock on the ref
-        logging.warning(f"Could not delete the {branch} branch of {dataset}: {err}")
-        return TasksStatistics(num_deleted_ref_branches=0)
-    except httpx2.TransportError as err:
         logging.warning(f"Could not delete the {branch} branch of {dataset}: {type(err).__name__} {err}")
         return TasksStatistics(num_deleted_ref_branches=0)
     return TasksStatistics(num_deleted_ref_branches=1)
