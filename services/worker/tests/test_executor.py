@@ -103,8 +103,8 @@ def start_worker_loop_with_long_job() -> None:
 
 
 @fixture
-def set_worker_state(worker_state_file_path: str) -> Iterator[WorkerState]:
-    job_info = get_job_info()
+def set_worker_state(request: pytest.FixtureRequest, worker_state_file_path: str) -> Iterator[WorkerState]:
+    job_info = getattr(request, "param", get_job_info())
     worker_state = WorkerState(current_job_info=job_info, last_updated=get_datetime())
     write_worker_state(worker_state, worker_state_file_path)
     yield worker_state
@@ -412,6 +412,7 @@ def test_executor_sigterm_stop_records_termination(
     assert executor.get_state() is not None
 
 
+@pytest.mark.parametrize("set_worker_state", [get_job_info(), None], ids=["busy", "idle"], indirect=True)
 def test_executor_sigterm_stop_creates_sigterm_file(
     app_config: AppConfig,
     executor: WorkerExecutor,
@@ -420,7 +421,10 @@ def test_executor_sigterm_stop_creates_sigterm_file(
     worker_state_file_path: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test that sigterm_stop() creates a 'sigterm' file next to the state file directory."""
+    """Test that sigterm_stop() creates a 'sigterm' file next to the state file directory.
+
+    An idle worker loop must stop too, else it starts a job that the SIGKILL interrupts.
+    """
     sigterm_file_path = os.path.join(os.path.dirname(worker_state_file_path), "sigterm")
 
     # Verify the sigterm file does not exist before calling sigterm_stop
@@ -442,30 +446,6 @@ def test_executor_sigterm_stop_creates_sigterm_file(
 
     # Cleanup
     os.remove(sigterm_file_path)
-
-
-def test_executor_sigterm_stop_when_idle_creates_sigterm_file(
-    app_config: AppConfig,
-    executor: WorkerExecutor,
-    worker_state_file_path: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """An idle worker loop must stop too, else it starts a job that the SIGKILL interrupts."""
-    write_worker_state(WorkerState(current_job_info=None, last_updated=get_datetime()), worker_state_file_path)
-    sigterm_file_path = os.path.join(os.path.dirname(worker_state_file_path), "sigterm")
-
-    with patch.object(executor, "is_webapp_alive", return_value=True):
-        executor.sigterm_stop(web_app_executor=None)  # type: ignore[arg-type]
-
-    assert os.path.exists(sigterm_file_path)
-    caplog.set_level(logging.WARNING)
-    Loop(
-        job_runner_factory=executor.job_runner_factory, app_config=app_config, state_file_path=worker_state_file_path
-    ).run()
-    assert "gracefully" in caplog.text
-
-    os.remove(sigterm_file_path)
-    os.remove(worker_state_file_path)
 
 
 @pytest.mark.parametrize(
