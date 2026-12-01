@@ -80,8 +80,8 @@ def test_create_index_runs_out_of_memory_tokenize_jobs_again(tmp_path_factory: p
         hits = con.sql(
             "SELECT count(*) FROM (SELECT fts_main_data.match_bm25(__hf_index_id, 'world') AS s FROM data)"
             " WHERE s IS NOT NULL"
-        ).fetchone()
-    assert hits == (100,)
+        ).fetchall()
+    assert hits == [(100,)]
 
 
 def test_create_table_reads_parquet_files_with_different_schemas(tmp_path_factory: pytest.TempPathFactory) -> None:

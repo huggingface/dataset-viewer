@@ -17,6 +17,7 @@ from typing import Any, Optional, TypeVar
 
 import anyio
 import duckdb
+import pyarrow.parquet as pq
 from datasets import Features
 from duckdb import __version__ as duckdb_version
 from filelock import AsyncFileLock
@@ -37,6 +38,7 @@ from libcommon.duckdb_utils import (
     key_sql,
     varchar_sql,
 )
+from libcommon.parquet_compression import raise_if_brotli_compressed
 from libcommon.parquet_utils import (
     ParquetFileMetadataItem,
     extract_split_directory_from_parquet_url,
@@ -166,6 +168,9 @@ def build_index_file(
                 )
             )
         )
+    # the check above reads the cached footers, but the head of the parquet branch can have changed since then
+    for parquet_path in all_split_parquets:
+        raise_if_brotli_compressed(pq.read_metadata(parquet_path))
 
     transformed_df = None
     complete = True

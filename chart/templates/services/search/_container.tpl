@@ -83,6 +83,13 @@
     httpGet:
       path: /healthcheck
       port: {{ .Values.search.uvicornPort }}
+  # the S3 storage clients can take more than the 150 s of the liveness probe to initialize at startup
+  startupProbe:
+    failureThreshold: 60
+    periodSeconds: 5
+    httpGet:
+      path: /healthcheck
+      port: {{ .Values.search.uvicornPort }}
   ports:
   - containerPort: {{ .Values.search.uvicornPort }}
     name: http

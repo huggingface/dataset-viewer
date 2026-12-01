@@ -63,7 +63,7 @@ def full_text_search(
     with duckdb_connect(
         extensions_directory=extensions_directory, database=index_file_location, read_only=True
     ) as con:
-        fts_stage_table = con.execute(query=FTS_STAGE_TABLE_COMMAND, parameters=[query]).arrow().read_all()
+        fts_stage_table = con.sql(FTS_STAGE_TABLE_COMMAND, params=[query]).to_arrow_table()
         num_rows_total = fts_stage_table.num_rows
         logging.info(f"got {num_rows_total=} results for {query=} using {offset=} {length=}")
         fts_stage_table = fts_stage_table.sort_by([(HF_FTS_SCORE, "descending")]).slice(offset, length)
@@ -75,7 +75,7 @@ def full_text_search(
         con.execute("USE memory;")
         con.from_arrow(fts_stage_table).create_view("fts_stage_table")
         con.execute("USE db;")
-        pa_table = con.execute(query=join_stage_and_data_query).arrow().read_all()
+        pa_table = con.sql(join_stage_and_data_query).to_arrow_table()
     return num_rows_total, pa_table
 
 
