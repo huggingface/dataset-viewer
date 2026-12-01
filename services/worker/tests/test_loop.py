@@ -91,24 +91,6 @@ def test_process_next_job_retries_without_sleep_a_few_times_after_a_collision(
     assert results == retries + [False] + retries + [False]
 
 
-def test_sleep_resets_the_retries_without_sleep(
-    app_config: AppConfig,
-    queue_mongo_resource: QueueMongoResource,
-    worker_state_file_path: str,
-) -> None:
-    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
-
-    def start_job_that_collides(**kwargs: Optional[int]) -> JobInfo:
-        raise NoWaitingJobError()
-
-    loop.queue.start_job = start_job_that_collides  # type: ignore[method-assign,assignment]
-    assert loop.process_next_job()
-    # e.g. the loop sleeps because the CPU is busy
-    loop.sleep()
-    results = [loop.process_next_job() for _ in range(loop_module.MAX_START_JOB_RETRIES_WITHOUT_SLEEP + 1)]
-    assert results == [True] * loop_module.MAX_START_JOB_RETRIES_WITHOUT_SLEEP + [False]
-
-
 def test_process_next_job_sleeps_when_the_queue_is_empty(
     app_config: AppConfig,
     queue_mongo_resource: QueueMongoResource,

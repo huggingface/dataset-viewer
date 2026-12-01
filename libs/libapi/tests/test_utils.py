@@ -349,10 +349,6 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
 def test_promote_preview_jobs_on_demand_counts_only_the_datasets_with_promoted_jobs() -> None:
     revision = "revision"
     queue = Queue()
-    for dataset in ["nothing_to_promote", "dataset"]:
-        upsert_response(
-            kind="dataset-init", dataset=dataset, dataset_git_revision=revision, content={}, http_status=HTTPStatus.OK
-        )
     queue.add_job(job_type="config-parquet-and-info", dataset="nothing_to_promote", revision=revision, difficulty=50)
     queue.add_job(job_type="dataset-config-names", dataset="dataset", revision=revision, difficulty=50)
 

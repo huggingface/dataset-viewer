@@ -40,7 +40,6 @@ from libcommon.queue.jobs import Queue
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
-    CachedResponseDocument,
     claim_first_preview,
     delete_dataset_responses,
     fetch_names,
@@ -53,7 +52,7 @@ from libcommon.simple_cache import (
 )
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
-from libcommon.utils import get_duration, inputs_to_string
+from libcommon.utils import get_duration
 
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
 # (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
@@ -1550,36 +1549,13 @@ def promote_preview_jobs(dataset: str) -> int:
         that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
         path are created HIGH, so the rest of the preview path follows (see AfterJobPlan).
 
-    Only the jobs of the current revision are promoted: the one of a pending first step (a new commit), else the one
-        of the cache. A job that recomputes a complete response of this revision (e.g. split-first-rows after the
-        Parquet conversion) is not promoted.
-
     Args:
         dataset (`str`): The name of the dataset.
 
     Returns:
         `int`: The number of promoted jobs.
     """
-    queue = Queue()
-    first_job_types = [step.job_type for step in processing_graph.get_first_processing_steps()]
-    first_jobs_df = queue.get_pending_jobs_df(dataset=dataset, job_types=first_job_types)
-    revision = (
-        max(zip(first_jobs_df["job_id"], first_jobs_df["revision"]))[1]
-        if not first_jobs_df.empty
-        else get_revision(dataset=dataset)
-    )
-    if revision is None:
-        return 0
-    recompute_unicity_ids = [
-        inputs_to_string(dataset=dataset, revision=revision, config=entry.config, split=entry.split, prefix=entry.kind)
-        for entry in CachedResponseDocument.objects(
-            dataset=dataset, kind__in=PREVIEW_JOB_TYPES, http_status=HTTPStatus.OK, dataset_git_revision=revision
-        ).only("kind", "config", "split", "progress")
-        if entry.progress is None or entry.progress >= 1.0
-    ]
-    return queue.promote_jobs(
-        dataset=dataset, revision=revision, job_types=PREVIEW_JOB_TYPES, excluded_unicity_ids=recompute_unicity_ids
-    )
+    return Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
 def get_revision(dataset: str) -> Optional[str]:

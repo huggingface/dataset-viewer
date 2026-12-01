@@ -329,7 +329,6 @@ class Loop:
         # Free memory accumulated between jobs (Python reference cycles, freed objects)
         # This gives the GC a chance to reclaim memory before we re-check the memory limits
         gc.collect()
-        self.start_job_retries_without_sleep = 0
         jitter = 0.75 + random.random() / 2  # nosec
         # ^ between 0.75 and 1.25
         duration = self.app_config.worker.sleep_seconds * jitter

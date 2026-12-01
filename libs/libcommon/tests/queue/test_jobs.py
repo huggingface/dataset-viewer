@@ -298,22 +298,9 @@ def test_promote_jobs() -> None:
     JobDocument.objects(pk=started).update(status=Status.STARTED)
     normal = add_job(preview_type, dataset, Priority.NORMAL, "normal")
     low = add_job(preview_type, dataset, Priority.LOW, "low")
-    old_revision = queue.add_job(
-        job_type=preview_type, dataset=dataset, revision="old", config="old", difficulty=50, priority=Priority.NORMAL
-    ).info()["job_id"]
-    excluded = add_job(preview_type, dataset, Priority.NORMAL, "excluded")
-    excluded_unicity_id = JobDocument.objects(pk=excluded).get().unicity_id
     metrics_before = get_metrics_per_worker()
 
-    assert (
-        queue.promote_jobs(
-            dataset=dataset,
-            revision=revision,
-            job_types=[preview_type],
-            excluded_unicity_ids=[excluded_unicity_id],
-        )
-        == 3
-    )
+    assert queue.promote_jobs(dataset=dataset, job_types=[preview_type]) == 3
 
     priorities = {str(job.pk): job.priority for job in JobDocument.objects()}
     assert priorities == {
@@ -322,14 +309,12 @@ def test_promote_jobs() -> None:
         started: Priority.HIGH,
         normal: Priority.HIGH,
         low: Priority.HIGH,
-        old_revision: Priority.NORMAL,
-        excluded: Priority.NORMAL,
     }
     assert get_metrics_per_worker() == metrics_before
     # the promoted waiting jobs are started before the older NORMAL jobs
     assert {queue.start_job()["job_id"], queue.start_job()["job_id"]} == {normal, low}
-    # nothing left to promote but the excluded job
-    assert queue.promote_jobs(dataset=dataset, revision=revision, job_types=[preview_type]) == 1
+    # nothing left to promote
+    assert queue.promote_jobs(dataset=dataset, job_types=[preview_type]) == 0
 
 
 def test_update_job_difficulty() -> None:
@@ -764,7 +749,7 @@ def test_fairness_cache_avoids_the_database_until_it_expires() -> None:
     queue.add_job(job_type="test_type", dataset="dataset", revision="rev", difficulty=50)
     with patch("libcommon.queue.jobs.time") as time_mock:
         time_mock.monotonic.return_value = 1000.0
-        assert queue.get_next_waiting_job(**medium).dataset == "dataset"
+        assert queue.start_job(**medium)["params"]["dataset"] == "dataset"
         # ^ fills the cache for the three priorities: HIGH and NORMAL have no waiting job
         with (
             patch.object(Collection, "find", side_effect=AssertionError("query")),
@@ -779,47 +764,6 @@ def test_fairness_cache_avoids_the_database_until_it_expires() -> None:
                 queue._get_next_waiting_job_for_priority(priority=Priority.HIGH, **medium)
         queue.add_job(job_type="test_type", dataset="dataset2", revision="rev", difficulty=50, priority=Priority.HIGH)
         assert queue.start_job(**medium)["params"]["dataset"] == "dataset2"
-
-
-def test_fairness_cache_sees_a_new_higher_priority_job_after_a_start() -> None:
-    queue = Queue(fairness_cache_ttl_seconds=60)
-    medium = {"difficulty_min": 40, "difficulty_max": 70}
-    queue.add_job(job_type="test_type", dataset="a/dataset", revision="rev", difficulty=50, priority=Priority.LOW)
-    queue.add_job(job_type="test_type", dataset="b/dataset", revision="rev", difficulty=50, priority=Priority.LOW)
-    assert queue.start_job(**medium)["priority"] == Priority.LOW
-    # ^ the cache has no HIGH namespace
-    queue.add_job(job_type="test_type", dataset="c/dataset", revision="rev", difficulty=50, priority=Priority.HIGH)
-    assert queue.start_job(**medium)["params"]["dataset"] == "c/dataset"
-
-
-def test_fairness_cache_does_not_start_a_job_of_a_dataset_blocked_since() -> None:
-    queue = Queue(fairness_cache_ttl_seconds=60)
-    medium = {"difficulty_min": 40, "difficulty_max": 70}
-    queue.add_job(job_type="test_type", dataset="a/dataset", revision="rev", config="c1", difficulty=50)
-    assert queue.get_next_waiting_job(**medium).dataset == "a/dataset"
-    # ^ the cache has no blocked dataset
-    block_dataset("a/dataset")
-    with pytest.raises(NoWaitingJobError):
-        queue.start_job(**medium)
-    with pytest.raises(EmptyQueueError):
-        queue.start_job(**medium)
-
-
-def test_fairness_cache_forgets_the_started_jobs_after_a_collision(monkeypatch: pytest.MonkeyPatch) -> None:
-    queue = Queue(fairness_cache_ttl_seconds=60)
-    medium = {"difficulty_min": 40, "difficulty_max": 70}
-    queue.add_job(job_type="test_type", dataset="x/dataset", revision="rev", difficulty=50)
-    queue.add_job(job_type="test_type", dataset="y/dataset", revision="rev", difficulty=50)
-    pick_namespaces_in_order(monkeypatch, reverse=False)
-    assert queue.get_next_waiting_job(**medium).dataset == "x/dataset"
-    # ^ the cache has no started job
-    other_worker_queue = Queue()
-    assert other_worker_queue.start_job(**medium)["params"]["dataset"] == "x/dataset"
-    queue.add_job(job_type="test_type", dataset="x/dataset", revision="rev", difficulty=50)
-    # ^ a duplicate of the started job
-    with pytest.raises(AlreadyStartedJobError):
-        queue.start_job(**medium)
-    assert queue.start_job(**medium)["params"]["dataset"] == "y/dataset"
 
 
 def test_backfill_missing_worker_size() -> None:
