@@ -836,12 +836,6 @@ class Queue:
         Returns:
             `JobDocument`: the started job
         """
-        difficulty_filter = {
-            "$" + key.removeprefix("difficulty__"): value
-            for key, value in _get_difficulty_filters(
-                difficulty_min=difficulty_min, difficulty_max=difficulty_max
-            ).items()
-        }
         with StepProfiler("queue.start_job", "start_newest_job"):
             # the mongo-types stubs miss the WriteConcern arguments and type ReturnDocument.AFTER as a bool
             collection = JobDocument._get_collection().with_options(
@@ -850,11 +844,11 @@ class Queue:
             try:
                 # most recently queued first: created_at can be inherited (PREVIEW_PATH)
                 started_job_son = collection.find_one_and_update(
-                    {
-                        "unicity_id": job.unicity_id,
-                        "status": Status.WAITING.value,
-                        **({"difficulty": difficulty_filter} if difficulty_filter else {}),
-                    },
+                    JobDocument.objects(
+                        unicity_id=job.unicity_id,
+                        status=Status.WAITING,
+                        **_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max),
+                    )._query,
                     {"$set": {"status": Status.STARTED.value, "started_at": get_datetime()}},
                     sort=[("_id", DESCENDING)],
                     return_document=ReturnDocument.AFTER,  # type: ignore[arg-type]
