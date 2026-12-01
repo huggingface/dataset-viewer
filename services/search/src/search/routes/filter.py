@@ -17,7 +17,6 @@ from libapi.duckdb import (
     get_index_file_location_and_build_if_missing,
 )
 from libapi.exceptions import (
-    ApiError,
     InvalidParameterError,
     ResponseNotFoundError,
     UnexpectedApiError,
@@ -37,7 +36,7 @@ from libapi.utils import (
 )
 from libcommon.constants import ROW_IDX_COLUMN
 from libcommon.duckdb_utils import duckdb_connect, key_sql
-from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
+from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
 from libcommon.storage import StrPath, clean_dir
@@ -247,11 +246,7 @@ def create_filter_endpoint(
                 with StepProfiler(method="filter_endpoint", step="generate the OK response"):
                     return get_json_ok_response(content=response, max_age=max_age_long, revision=revision)
             except Exception as e:
-                error = (
-                    e
-                    if isinstance(e, (ApiError, ParquetBrotliCompressionNotSupportedError))
-                    else UnexpectedApiError("Unexpected error.", e)
-                )
+                error = e if isinstance(e, CustomError) else UnexpectedApiError("Unexpected error.", e)
                 with StepProfiler(method="filter_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age_short, revision=revision)
 

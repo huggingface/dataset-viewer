@@ -13,7 +13,7 @@ import traceback
 from collections.abc import Coroutine
 from hashlib import sha1
 from pathlib import Path
-from typing import Any, Optional, TypeVar, Union
+from typing import Any, Optional, TypeVar
 
 import anyio
 import duckdb
@@ -85,7 +85,8 @@ INDEX_BUILD_STALE_SECONDS = 120
 # same error for this long instead of starting another build. Other errors (Hub downloads...) can be transient and are
 # retried right away.
 FAILED_INDEX_BUILD_RETRY_SECONDS = 600
-_failed_index_builds: dict[str, tuple[float, Union[duckdb.Error, ParquetBrotliCompressionNotSupportedError]]] = {}
+_NOT_RETRIED_BUILD_ERRORS = (duckdb.Error, ParquetBrotliCompressionNotSupportedError)
+_failed_index_builds: dict[str, tuple[float, Exception]] = {}
 
 
 def _handle_errors(task: asyncio.Task[Any]) -> None:
@@ -308,6 +309,9 @@ async def _build_index_file_once(
     # loop, without holding a thread) instead of building again.
     built = False
     async with AsyncFileLock(index_file_location + ".lock"):
+        # filelock never reads its file, so a held lock keeps old times: the cache cleaning would remove it, and let a
+        # second build start
+        await anyio.Path(index_file_location + ".lock").touch()
         if await anyio.Path(index_file_location).is_file():
             return
         if shared_index_file_location:
@@ -331,7 +335,7 @@ async def _build_index_file_once(
 def _end_index_build(index_file_location: str, build: asyncio.Task[None]) -> None:
     _index_builds.pop(index_file_location, None)
     error = None if build.cancelled() else build.exception()
-    if isinstance(error, (duckdb.Error, ParquetBrotliCompressionNotSupportedError)):
+    if isinstance(error, _NOT_RETRIED_BUILD_ERRORS):
         _failed_index_builds[index_file_location] = (time.time(), error)
 
 
