@@ -478,12 +478,12 @@ class Loop:
             return
         job_types = get_next_preview_job_types(job_info["type"], [job["kind"] for job in shortcut_jobs])
         params = job_info["params"]
-        if "dataset-split-names" in job_types:
-            pending_jobs_df = self.queue.get_pending_jobs_df(dataset=params["dataset"], job_types=[job_info["type"]])
-            if (pending_jobs_df["status"] == Status.STARTED.value).any():
-                # it would read the config that still runs as pending, and that config, when it finishes, would find
-                # it started and not queue it again: let it wait in the queue
-                job_types.remove("dataset-split-names")
+        if "dataset-split-names" in job_types and self.queue.has_pending_jobs(
+            dataset=params["dataset"], job_types=[job_info["type"]], status=Status.STARTED
+        ):
+            # it would read the config that still runs as pending, and that config, when it finishes, would find it
+            # started and not queue it again: let it wait in the queue
+            job_types.remove("dataset-split-names")
         if job_types:
             self.next_preview_jobs = NextPreviewJobs(
                 job_types=job_types,

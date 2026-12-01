@@ -40,6 +40,7 @@ from libcommon.queue.jobs import Queue
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
+    CachedResponseDocument,
     claim_first_preview,
     delete_dataset_responses,
     fetch_names,
@@ -1543,7 +1544,7 @@ def has_pending_ancestor_jobs(
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
 
 
-def promote_preview_jobs(dataset: str, processing_graph: ProcessingGraph = processing_graph) -> int:
+def promote_preview_jobs(dataset: str) -> int:
     """
     Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
         that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
@@ -1555,7 +1556,6 @@ def promote_preview_jobs(dataset: str, processing_graph: ProcessingGraph = proce
 
     Args:
         dataset (`str`): The name of the dataset.
-        processing_graph (`ProcessingGraph`, *optional*): The processing graph.
 
     Returns:
         `int`: The number of promoted jobs.
@@ -1570,21 +1570,12 @@ def promote_preview_jobs(dataset: str, processing_graph: ProcessingGraph = proce
     )
     if revision is None:
         return 0
-    entries_df = get_cache_entries_df(dataset=dataset, cache_kinds=PREVIEW_JOB_TYPES)
-    complete_entries_df = entries_df[
-        (entries_df["dataset_git_revision"] == revision)
-        & (entries_df["http_status"] == HTTPStatus.OK)
-        & (entries_df["progress"].fillna(1.0) >= 1.0)
-    ]
     recompute_unicity_ids = [
-        inputs_to_string(
-            dataset=dataset,
-            revision=revision,
-            config=entry["config"] if isinstance(entry["config"], str) else None,
-            split=entry["split"] if isinstance(entry["split"], str) else None,
-            prefix=str(entry["kind"]),
-        )
-        for entry in complete_entries_df.to_dict(orient="records")
+        inputs_to_string(dataset=dataset, revision=revision, config=entry.config, split=entry.split, prefix=entry.kind)
+        for entry in CachedResponseDocument.objects(
+            dataset=dataset, kind__in=PREVIEW_JOB_TYPES, http_status=HTTPStatus.OK, dataset_git_revision=revision
+        ).only("kind", "config", "split", "progress")
+        if entry.progress is None or entry.progress >= 1.0
     ]
     return queue.promote_jobs(
         dataset=dataset, revision=revision, job_types=PREVIEW_JOB_TYPES, excluded_unicity_ids=recompute_unicity_ids

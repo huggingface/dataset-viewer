@@ -796,8 +796,7 @@ def test_fairness_cache_does_not_start_a_job_of_a_dataset_blocked_since() -> Non
     queue = Queue(fairness_cache_ttl_seconds=60)
     medium = {"difficulty_min": 40, "difficulty_max": 70}
     queue.add_job(job_type="test_type", dataset="a/dataset", revision="rev", config="c1", difficulty=50)
-    queue.add_job(job_type="test_type", dataset="a/dataset", revision="rev", config="c2", difficulty=50)
-    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset"
+    assert queue.get_next_waiting_job(**medium).dataset == "a/dataset"
     # ^ the cache has no blocked dataset
     block_dataset("a/dataset")
     with pytest.raises(NoWaitingJobError):

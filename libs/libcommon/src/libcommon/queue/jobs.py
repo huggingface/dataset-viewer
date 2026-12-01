@@ -67,7 +67,6 @@ PROMOTE_JOBS_INDEX = "type_1_dataset_1_status_1"
 FAIRNESS_CACHE_TTL_SECONDS = 5.0
 # the namespaces tried one by one before querying the oldest waiting job among all of them
 NAMESPACE_RANDOM_PICKS = 3
-PRIORITIES = [Priority.HIGH, Priority.NORMAL, Priority.LOW]
 
 
 def no_op(self, _):  # type: ignore
@@ -826,7 +825,7 @@ class Queue:
         Returns:
             `JobDocument`: the next waiting job
         """
-        for priority in PRIORITIES:
+        for priority in [Priority.HIGH, Priority.NORMAL, Priority.LOW]:
             with contextlib.suppress(EmptyQueueError):
                 return self._get_next_waiting_job_for_priority(
                     priority=priority,
@@ -846,16 +845,11 @@ class Queue:
 
         Raises:
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id.
-            [`NoWaitingJobError`]: if no waiting job is left for the same unicity_id (another worker started it), or if
-              the dataset has been blocked since the blocked datasets were cached.
+            [`NoWaitingJobError`]: if no waiting job is left for the same unicity_id (another worker started it).
 
         Returns:
             `JobDocument`: the started job
         """
-        if is_blocked(job.dataset):
-            # finish_job blocks a dataset, then deletes its waiting jobs: the cached blocked datasets can miss it
-            self._fairness_cache.pop(("blocked_datasets",), None)
-            raise NoWaitingJobError(f"the dataset {job.dataset} has been blocked")
         with StepProfiler("queue.start_job", "start_newest_job"):
             # the mongo-types stubs miss the WriteConcern arguments and type ReturnDocument.AFTER as a bool
             collection = JobDocument._get_collection().with_options(
@@ -909,7 +903,8 @@ class Queue:
             [`EmptyQueueError`]: if there is no job in the queue, within the limit of the maximum number of started jobs
                 for a dataset
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id
-            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime
+            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime, or if the dataset has
+                been blocked since the blocked datasets were cached
 
         Returns:
             `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
@@ -923,18 +918,13 @@ class Queue:
         logging.debug(f"job found: {next_waiting_job}")
         # ^ can raise EmptyQueueError
         try:
+            # finish_job blocks a dataset, then deletes its waiting jobs: the cached blocked datasets can miss it
+            if self.fairness_cache_ttl_seconds > 0 and is_blocked(next_waiting_job.dataset):
+                raise NoWaitingJobError(f"the dataset {next_waiting_job.dataset} has been blocked")
             started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
-        except AlreadyStartedJobError:
-            # the cached started jobs miss this one: else the next picks can select the same job until the cache expires
+        finally:
+            # the cache can miss the jobs started (by this worker too) or promoted, and the datasets blocked since
             self._fairness_cache.clear()
-            raise
-        # the cache can hide a job of a higher priority queued since it was read (e.g. a promoted preview job)
-        higher_priorities = PRIORITIES[: PRIORITIES.index(started_job.priority)]
-        self._fairness_cache = {
-            key: value
-            for key, value in self._fairness_cache.items()
-            if not (key[0] == "waiting_namespaces" and key[1] in higher_priorities)
-        }
         return started_job.info()
 
     def start_job_of_revision(
@@ -967,7 +957,7 @@ class Queue:
         Returns:
             `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
         """
-        if dataset in self._cached(("blocked_datasets",), get_blocked_datasets):
+        if is_blocked(dataset):
             raise EmptyQueueError(f"the dataset {dataset} is blocked")
         filters = _get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max)
         with StepProfiler("queue.start_job_of_revision", "next_waiting_job"):
@@ -1206,10 +1196,14 @@ class Queue:
         )
         return df
 
-    def has_pending_jobs(self, dataset: str, job_types: Optional[list[str]] = None) -> bool:
-        filters = {}
+    def has_pending_jobs(
+        self, dataset: str, job_types: Optional[list[str]] = None, status: Optional[Status] = None
+    ) -> bool:
+        filters: dict[str, Any] = {}
         if job_types:
             filters["type__in"] = job_types
+        if status:
+            filters["status"] = status
         return JobDocument.objects(**filters, dataset=dataset).count() > 0
 
     # special reports
