@@ -86,7 +86,7 @@ def _parse_job_info(job_info: Optional[dict[str, Any]]) -> Optional[JobInfo]:
     return parsed
 
 
-def has_saved_its_result(job_info: JobInfo) -> bool:
+def _has_saved_its_result(job_info: JobInfo) -> bool:
     started_at = job_info["started_at"]
     if started_at is None:
         return False
@@ -287,7 +287,7 @@ class WorkerExecutor:
                     # older than the end of the job: the result must not be overwritten with an error
                     if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:
                         logging.info(f"The long job is not started anymore. Job info = {long_job}")
-                    elif has_saved_its_result(long_job):
+                    elif _has_saved_its_result(long_job):
                         logging.info(f"Finishing a long job that saved its result. Job info = {long_job}")
                         job_manager.finish()
                     else:

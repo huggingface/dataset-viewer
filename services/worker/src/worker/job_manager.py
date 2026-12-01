@@ -30,7 +30,6 @@ from libcommon.simple_cache import (
 )
 from libcommon.utils import get_duration_or_none, orjson_dumps
 from mongoengine.errors import OperationError
-from pymongo.errors import OperationFailure
 
 from worker.config import AppConfig, WorkerConfig
 from worker.dtos import ShortcutJobResult
@@ -138,9 +137,9 @@ class JobManager:
             save_job_result(job_result=job_result, failed_runs=self.failed_runs)
         # OverflowError: BSON only stores integers of up to 8 bytes
         except (InvalidDocument, OverflowError, OperationError) as err:
-            if isinstance(err, OperationError) and not (
-                isinstance(err.__context__, OperationFailure)
-                and err.__context__.code in DOCUMENT_TOO_LARGE_ERROR_CODES
+            if (
+                isinstance(err, OperationError)
+                and getattr(err.__context__, "code", None) not in DOCUMENT_TOO_LARGE_ERROR_CODES
             ):
                 raise
             # the message of the exception can contain the content
