@@ -144,19 +144,13 @@ def create_rows_endpoint(
                         rows_index = get_rows_index(dataset=dataset, config=config, split=split)
                         revision = rows_index.revision
                     with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
-                        try:
-                            scan_size = await rows_index.scan_size(offset=offset, length=length)
-                        except TooBigRows as err:
-                            raise TooBigContentError(str(err)) from None
+                        scan_size = await rows_index.scan_size(offset=offset, length=length)
                     query_bytes = max(scan_size, query_slot_bytes)
                     async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
                         with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
                             with StepProfiler(method="rows_endpoint", step="query the rows"):
-                                try:
-                                    # Some datasets have very long binary data that we truncate
-                                    pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
-                                except TooBigRows as err:
-                                    raise TooBigContentError(str(err)) from None
+                                # Some datasets have very long binary data that we truncate
+                                pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
                             record_arrow_bytes(tracked, pa_table.nbytes)
                             hold_at_least(pa_table.nbytes)
                             with StepProfiler(method="rows_endpoint", step="transform to a list"):
@@ -175,6 +169,8 @@ def create_rows_endpoint(
                                     num_rows_total=rows_index.num_rows_total,
                                     truncated_columns=truncated_columns,
                                 )
+                except TooBigRows as err:
+                    raise TooBigContentError(str(err)) from None
                 except EmptyParquetMetadataError:
                     raise ResponseNotFoundError("Not found.") from None
                 except CachedArtifactNotFoundError:
