@@ -342,6 +342,7 @@ def put_cache(
     updated_at: Optional[datetime] = None,
     failed_runs: int = 0,
     min_difficulty: Optional[int] = None,
+    error_http_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR,
 ) -> None:
     if not config:
         if not step.startswith("dataset-"):
@@ -360,7 +361,7 @@ def put_cache(
         content = {}
 
     if error_code:
-        http_status = HTTPStatus.INTERNAL_SERVER_ERROR
+        http_status = error_http_status
         content = {}
     else:
         http_status = HTTPStatus.OK

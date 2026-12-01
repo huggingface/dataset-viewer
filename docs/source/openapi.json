@@ -110,6 +110,18 @@
         },
         "required": false
       },
+      "X-Error-Code-500-rows": {
+        "description": "A string that identifies the underlying error for 500 on /rows, /search and /filter. It's marked as required: false because the header can be missing on text-plain response.",
+        "schema": {
+          "oneOf": [
+            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-TransformRowsProcessingError"
+            }
+          ]
+        },
+        "required": false
+      },
       "X-Error-Code-500-is-valid": {
         "description": "A string that identifies the underlying error for 500 on /is-valid. It's marked as required: false because the header can be missing on text-plain response.",
         "schema": {
@@ -150,6 +162,38 @@
       },
       "X-Error-Code-501": {
         "description": "A string that identifies the underlying error for 501.",
+        "schema": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetInBlockListError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetWithTooManyConfigsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-ConfigNamesError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DataFilesNotFoundError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationCastError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-EmptyDatasetError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-FileFormatMismatchBetweenSplitsError"
+            }
+          ]
+        },
+        "required": true
+      },
+      "X-Error-Code-501-first-rows": {
+        "description": "A string that identifies the underlying error for 501 on /first-rows and /opt-in-out-urls.",
         "schema": {
           "oneOf": [
             {
@@ -1582,6 +1626,11 @@
         "const": "StreamingRowsError",
         "description": "The rows could not be fetched in streaming mode."
       },
+      "X-Error-Code-TransformRowsProcessingError": {
+        "type": "string",
+        "const": "TransformRowsProcessingError",
+        "description": "The rows could not be post-processed successfully."
+      },
       "X-Error-Code-UnexpectedError": {
         "type": "string",
         "const": "UnexpectedError",
@@ -2777,7 +2826,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-501"
+                "$ref": "#/components/headers/X-Error-Code-501-first-rows"
               }
             },
             "content": {
@@ -3188,7 +3237,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500"
+                "$ref": "#/components/headers/X-Error-Code-500-rows"
               }
             },
             "content": {
@@ -3564,7 +3613,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500"
+                "$ref": "#/components/headers/X-Error-Code-500-rows"
               }
             },
             "content": {
@@ -4210,7 +4259,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500"
+                "$ref": "#/components/headers/X-Error-Code-500-rows"
               }
             },
             "content": {
@@ -5783,7 +5832,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-501"
+                "$ref": "#/components/headers/X-Error-Code-501-first-rows"
               }
             },
             "content": {

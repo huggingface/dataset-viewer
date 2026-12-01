@@ -14,7 +14,7 @@ from libcommon.exceptions import (
     TooBigContentError,
     TooManyColumnsError,
 )
-from libcommon.storage_client import StorageClient
+from libcommon.storage_client import StorageClient, StorageClientError
 from libcommon.utils import get_json_size
 from libcommon.viewer_utils.features import get_cell_value, to_features_list
 from libcommon.viewer_utils.truncate_rows import create_truncated_row_items
@@ -54,6 +54,9 @@ def transform_rows(
                     for (featureName, fieldType) in features.items()
                 }
             )
+        except StorageClientError:
+            # a storage failure is not caused by the dataset: it must not be cached as a RowsPostProcessingError (501)
+            raise
         except Exception as err:
             suggestion_messages: dict[type[Exception], str] = {
                 PIL.UnidentifiedImageError: " It seems the image can't be loaded with PIL.Image and could be corrupted."
