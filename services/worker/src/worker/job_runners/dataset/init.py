@@ -10,10 +10,8 @@ from datasets.data_files import EmptyDatasetError as _EmptyDatasetError
 from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
 )
-from datasets.exceptions import DatasetNotFoundError
 from datasets.load import dataset_module_factory, get_dataset_builder_class
 from datasets.utils.file_utils import is_relative_path
-from huggingface_hub.utils import HfHubHTTPError
 from libcommon.dtos import CachedJob
 from libcommon.exceptions import (
     ConfigNamesError,
@@ -32,7 +30,7 @@ from worker.dtos import (
     JobResult,
     ShortcutJobResult,
 )
-from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner
+from worker.job_runners.dataset.config_names import RETRYABLE_CONFIG_NAMES_ERRORS, DatasetConfigNamesJobRunner
 from worker.job_runners.dataset.dataset_job_runner import (
     DatasetJobRunnerWithDatasetsCache,
 )
@@ -83,7 +81,7 @@ def compute_init_responses(
         if "Couldn't infer the same data file format for all splits" in str(err):
             raise FileFormatMismatchBetweenSplitsError(str(err), cause=err) from err
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
-    except (HfHubHTTPError, BrokenPipeError, DatasetNotFoundError, PermissionError, ConnectionError) as err:
+    except RETRYABLE_CONFIG_NAMES_ERRORS as err:
         raise RetryableConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
     except Exception as err:
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err

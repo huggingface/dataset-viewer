@@ -278,7 +278,7 @@ def test_finish_job_of_a_retried_step_passes_on_the_original_start() -> None:
     output = JobOutput(
         content=CONFIG_NAMES_CONTENT, http_status=HTTPStatus.OK, error_code=None, details=None, progress=1.0
     )
-    save_job_result(
+    job_info["first_job_created_at"] = save_job_result(
         JobResult(
             job_info=job_info, job_runner_version=JOB_RUNNER_VERSION, is_success=True, output=output, duration=1
         ),
@@ -817,6 +817,18 @@ def test_time_to_first_preview_is_measured_once_per_revision() -> None:
     save_config_names(OTHER_REVISION_NAME, next_first_job_created_at)
     save_first_rows("split1", next_first_job_created_at, revision=OTHER_REVISION_NAME)
     assert get_time_to_first_preview_sample("count") == count + 2
+
+
+def test_time_to_first_preview_is_not_measured_for_a_split_that_succeeded_before() -> None:
+    # eg. the first preview of the revision came before the claims existed: a recompute is not the first preview
+    first_job_created_at = datetime(2026, 1, 1)
+    save_first_rows("split1", first_job_created_at)
+    save_config_names(REVISION_NAME, first_job_created_at)
+    count = get_time_to_first_preview_sample("count")
+
+    save_first_rows("split1", first_job_created_at)
+
+    assert get_time_to_first_preview_sample("count") == count
 
 
 @pytest.mark.parametrize(
