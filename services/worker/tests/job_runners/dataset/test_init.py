@@ -2,6 +2,7 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -131,7 +132,7 @@ class TestDatasetInitJobRunner:
             job_runner = DatasetInitJobRunner(
                 job_info=job_info,
                 app_config=app_config,
-                hf_datasets_cache="/tmp/test-cache",
+                hf_datasets_cache=Path("/tmp/test-cache"),
             )
             results = list(job_runner.compute())
             assert len(results) == 1
@@ -146,7 +147,7 @@ class TestDatasetInitJobRunner:
             job_runner = DatasetInitJobRunner(
                 job_info=job_info,
                 app_config=app_config,
-                hf_datasets_cache="/tmp/test-cache",
+                hf_datasets_cache=Path("/tmp/test-cache"),
             )
             results = list(job_runner.compute())
             assert len(results) >= 0  # Just verify it doesn't crash

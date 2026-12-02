@@ -5,9 +5,10 @@ import logging
 import posixpath
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal, Optional, overload
+from typing import Any, Literal, Optional, overload
 from unittest.mock import patch
 
+from datasets import Features
 from datasets.data_files import EmptyDatasetError as _EmptyDatasetError
 from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
@@ -20,6 +21,7 @@ from datasets.utils.py_utils import asdict
 from huggingface_hub import HfFileSystem
 from huggingface_hub.utils import HfHubHTTPError
 from libcommon.dtos import CachedJob, JobInfo, SplitFirstRowsResponse, SplitHubFile
+from libcommon.duckdb_utils import get_indexable_columns
 from libcommon.exceptions import (
     ConfigNamesError,
     DataFilesNotFoundError,
@@ -29,6 +31,7 @@ from libcommon.exceptions import (
     FileFormatMismatchBetweenSplitsError,
     RetryableConfigNamesError,
 )
+from libcommon.parquet_utils import ParquetFileMetadataItem
 from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
 
@@ -49,7 +52,6 @@ from worker.dtos import (
     DatasetSizeResponse,
     IsValidResponse,
     JobResult,
-    ParquetFileMetadataItem,
     ShortcutCompleteJobResult,
     ShortcutJobResult,
     SplitSize,
@@ -105,14 +107,16 @@ def get_file_sizes(
     file_paths: list[str],
     *,
     ignore_missing: Literal[True],
-) -> dict[str, int]:
+) -> dict[str, Optional[int]]:
     pass
 
 
 def get_file_sizes(
     fs: HfFileSystem,
     file_paths: list[str],
-) -> dict[str, int]:
+    *,
+    ignore_missing: bool = False,
+) -> dict[str, Any]:
     """
     Efficiently return file sizes for a list of files using the dircache.
 
@@ -130,8 +134,9 @@ def get_file_sizes(
             If True, missing files map to `None` instead of raising. Defaults to False.
 
     Returns:
-        `dict[str, int]`: Mapping from each file path to its size in bytes.
-        Raises `KeyError` if a file was not found in the cache.
+        `dict[str, Optional[int]]`: Mapping from each file path to its size in bytes.
+        With `ignore_missing=False` (default), raises `KeyError` if a file was not found
+        in the cache.
 
     Example:
         ```python
@@ -149,7 +154,7 @@ def get_file_sizes(
         ```
     """
     remaining_files_to_scan = set(file_paths)
-    file_sizes: dict[str, int] = {}
+    file_sizes: dict[str, Optional[int]] = {}
     for file_infos in fs.dircache.values():
         for info in file_infos:
             if info.get("type") == "file":
@@ -158,7 +163,9 @@ def get_file_sizes(
                     file_sizes[path] = info.get("size", 0)
                     remaining_files_to_scan.remove(path)
     if remaining_files_to_scan:
-        raise KeyError(f"Files not in dircache: {list(remaining_files_to_scan)}")
+        if not ignore_missing:
+            raise KeyError(f"Files not in dircache: {list(remaining_files_to_scan)}")
+        file_sizes.update(dict.fromkeys(remaining_files_to_scan))
 
     return file_sizes
 
@@ -171,7 +178,7 @@ def compute_init_responses(
     data_store: Optional[str],
     parquet_metadata_directory: StrPath,
     max_parallelism: int = 4,
-    hf_datasets_cache: Optional[Path] = None,
+    hf_datasets_cache: Optional[str] = None,
     storage_client: Optional[StorageClient] = None,
     rows_index_max_arrow_data_in_memory: int = 50_000_000,
     first_rows_columns_max_number: int = 100,
@@ -335,7 +342,8 @@ def compute_init_responses(
             )
         )
         raise_if_long_column_name(features)
-        features_dict = backward_compat_features(asdict(features))
+        features_dict_raw = backward_compat_features(asdict(features))
+        features_dict: Optional[dict[str, Any]] = features_dict_raw if isinstance(features_dict_raw, dict) else None
 
         dataset_init_response["successes"].append(job)
         parquet_file_items = [
@@ -389,16 +397,16 @@ def compute_init_responses(
             fill_builder_info(builder, hf_endpoint=hf_endpoint, hf_token=hf_token)
         # fill parquet_files_metadata correctly
         parquet_files_metadata: list[ParquetFileMetadataItem] = [
-            {
-                "dataset": item["dataset"],
-                "config": item["config"],
-                "split": item["split"],
-                "url": item["url"],
-                "filename": item["filename"],
-                "size": item["size"],
-                "num_rows": res["num_rows"],
-                "parquet_metadata_subpath": res["metadata_path"],
-            }
+            ParquetFileMetadataItem(
+                dataset=item["dataset"],
+                config=item["config"],
+                split=item["split"],
+                url=item["url"],
+                filename=item["filename"],
+                size=item["size"],
+                num_rows=res["num_rows"],
+                parquet_metadata_subpath=res["metadata_path"],
+            )
             for item, res in zip(parquet_file_items, result)
         ]
         # prepare parquet metadata response
@@ -464,9 +472,9 @@ def compute_init_responses(
                     dataset=dataset,
                     config=config_name_item["config"],
                     split=None,
-                    kind=ConfigSizeJobRunner.get_job_type(),
+                    kind=ConfigInfoJobRunner.get_job_type(),
                 )
-                for config_name_item in config_name_items
+                for config_name_item in config_name_items[1:]
             ],
             failed=[],
             partial=False,
@@ -545,9 +553,10 @@ def compute_init_responses(
                     split=None,
                     kind=ConfigSizeJobRunner.get_job_type(),
                 )
-                for config_name_item in config_name_items
+                for config_name_item in config_name_items[1:]
             ],
             failed=[],
+            partial=False,
         )
         job = {
             "dataset": dataset,
@@ -560,13 +569,17 @@ def compute_init_responses(
         yield JobResult(dataset_init_response, progress=0.7)
 
         # split-is-valid (for first split only)
+        try:
+            search = features_dict is not None and len(get_indexable_columns(Features.from_dict(features_dict))) > 0
+            filter = True
+        except Exception:
+            search = False
+            filter = False
         split_is_valid_response = IsValidResponse(
             viewer=True,
             preview=False,
-            search=len(features_dict.get("columns", [])) > 0
-            if isinstance(features_dict, dict) and "columns" in features_dict
-            else False,
-            filter=True,
+            search=search,
+            filter=filter,
             statistics=False,
         )
         first_split = split_items[0]["split"]
