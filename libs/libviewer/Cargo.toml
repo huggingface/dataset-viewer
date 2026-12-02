@@ -2,6 +2,8 @@
 name = "libviewer"
 version = "0.2.0"
 edition = "2021"
+# sysinfo (through opendal and xet) needs it
+rust-version = "1.95"
 
 [lib]
 name = "libviewer"
@@ -10,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 arrow = { version = "59", features = ["pyarrow"] }
-bytes = "1"
+bytes = "1.11.1"  # RUSTSEC-2026-0007
 env_logger = "0.11"
 futures = "0.3"
 log = "0.4"
@@ -29,4 +31,5 @@ tokio = "1"
 url = "2"
 
 [dev-dependencies]
+async-trait = "0.1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
