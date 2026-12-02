@@ -410,9 +410,9 @@ backfill:
   action: "backfill"
   schedule: "0 */3 * * *"
   # every 3 hours
-  # a stuck run is stopped, else concurrencyPolicy Forbid skips all the next runs. A full run lasts about 4 days.
-  activeDeadlineSeconds: 518400
-  # 6 days
+  # a stuck run is stopped, else concurrencyPolicy Forbid skips all the next runs. A full run lasts about 30 hours.
+  activeDeadlineSeconds: 172800
+  # 2 days
   nodeSelector: {}
   resources:
     requests:
