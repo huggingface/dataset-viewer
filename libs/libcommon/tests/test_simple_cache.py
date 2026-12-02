@@ -786,6 +786,8 @@ def test_get_all_datasets_and_datasets_with_retryable_errors() -> None:
         (DATASET_NAME_A, "kind_1", None),
         (DATASET_NAME_A, "kind_2", "ConnectionError"),
         (DATASET_NAME_B, "kind_1", "UnexpectedError"),
+        # the job of the parent creates the job of the child when it finishes
+        (DATASET_NAME_B, "kind_2", "PreviousStepStillProcessingError"),
         (DATASET_NAME_C, "kind_1", "ConnectionError"),
         (DATASET_NAME_C, "kind_2", "ExternalServerError"),
     ]:
