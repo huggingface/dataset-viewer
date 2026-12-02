@@ -254,7 +254,7 @@ def get_cache_entry_from_step(
         `CacheEntry`: the cached record
     """
     try:
-        return get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
+        cache_entry = get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
     except CachedArtifactNotFoundError:
         try_backfill_dataset_then_raise(
             processing_step_name=processing_step_name,
@@ -265,6 +265,18 @@ def get_cache_entry_from_step(
             hf_token=hf_token,
             storage_clients=storage_clients,
         )
+    if (
+        processing_step_name == "dataset-split-names"
+        and cache_entry["http_status"] == HTTPStatus.OK
+        and not cache_entry["content"].get("splits")
+        and cache_entry["content"].get("pending")
+        and cache_entry["content"].get("failed")
+    ):
+        # The Hub shows the first config with split names, else the first pending one. The config that got the
+        # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
+        # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
+        promote_preview_jobs_on_demand(dataset=dataset)
+    return cache_entry
 
 
 Endpoint = Callable[[Request], Coroutine[Any, Any, Response]]

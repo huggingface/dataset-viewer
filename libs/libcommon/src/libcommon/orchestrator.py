@@ -58,6 +58,15 @@ from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
 
+HUB_DEFAULT_SPLITS = ["train", "validation", "test"]
+
+
+def order_split_names(split_names: list[str]) -> list[str]:
+    """Order the split names as the Hub does: train, validation, test when they are all in this set, else unchanged."""
+    ordered = [split for split in HUB_DEFAULT_SPLITS if split in split_names]
+    return ordered if len(ordered) == len(split_names) else split_names
+
+
 # TODO: clean dangling cache entries
 
 
@@ -482,6 +491,7 @@ class AfterJobPlan(Plan):
     revision: str = field(init=False)
     priority: Priority = field(init=False)
     queue_place_kept_for: set[str] = field(init=False, default_factory=set)
+    fan_out_priority_given_to: set[str] = field(init=False, default_factory=set)
     min_difficulties: dict[tuple[str, Optional[str], Optional[str]], int] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -574,7 +584,7 @@ class AfterJobPlan(Plan):
                             name_field="config",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
                 for config_name in config_names:
-                    self.update(next_processing_step, config_name, None, cached_job["kind"])
+                    self.update(next_processing_step, config_name, None, cached_job["kind"], fan_out=True)
             elif cached_job_input_type == "config" and next_processing_step.input_type == "split":
                 # going to lower level (fan-out), one job is expected per split, we need the list of splits
                 # C -> S
@@ -587,8 +597,11 @@ class AfterJobPlan(Plan):
                             names_field="splits",
                             name_field="split",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
+                    split_names = order_split_names(split_names)
                 for split_name in split_names:
-                    self.update(next_processing_step, cached_job["config"], split_name, cached_job["kind"])
+                    self.update(
+                        next_processing_step, cached_job["config"], split_name, cached_job["kind"], fan_out=True
+                    )
             else:
                 raise NotImplementedError(
                     f"Unsupported input types: {cached_job_input_type} -> {next_processing_step.input_type}"
@@ -608,6 +621,7 @@ class AfterJobPlan(Plan):
         config: Optional[str],
         split: Optional[str],
         parent_kind: str,
+        fan_out: bool = False,
     ) -> None:
         # ignore if job was done using a shortcut
         job_key = get_shortcut_job_key(
@@ -636,18 +650,36 @@ class AfterJobPlan(Plan):
         )
         ok_jobs_mask = jobs_mask & (self.pending_jobs_df["revision"] == self.revision)
         job_type = next_processing_step.job_type
-        keep_queue_place = (parent_kind, job_type) in PREVIEW_PATH and job_type not in self.queue_place_kept_for
+        on_preview_path = (parent_kind, job_type) in PREVIEW_PATH
+        keep_queue_place = on_preview_path and job_type not in self.queue_place_kept_for
+        if keep_queue_place:
+            self.queue_place_kept_for.add(job_type)
+        is_first_fan_out_child = job_type not in self.fan_out_priority_given_to
+        if fan_out:
+            self.fan_out_priority_given_to.add(job_type)
+        if fan_out and not is_first_fan_out_child:
+            # the Hub needs one config and one split to show a preview: the other ones don't hold the workers
+            priority = Priority.LOW
+        elif self.priority == Priority.HIGH and self.job_info["type"] in PREVIEW_JOB_TYPES and not on_preview_path:
+            # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+            priority = Priority.NORMAL
+        else:
+            priority = self.priority
+        first_ok_job = ok_jobs_mask.idxmax() if ok_jobs_mask.any() else None
         # dataset-config-names also triggers dataset-split-names, so it is usually already waiting at the back of the
         # line when split names finishes. Such a waiting job stays in pending_jobs_df, to be deleted, and is replaced
-        # by one that keeps the queue place. A started job is left alone.
+        # by one that keeps the queue place. A started job is left alone, and so is a waiting job of a higher
+        # priority (e.g. the one of the first config, when a LOW config finishes): it will read all the split names.
         replace_waiting_job = (
             keep_queue_place
-            and ok_jobs_mask.any()
-            and self.pending_jobs_df.at[ok_jobs_mask.idxmax(), "status"] == Status.WAITING.value
+            and first_ok_job is not None
+            and self.pending_jobs_df.at[first_ok_job, "status"] == Status.WAITING.value
+            # the priority column is an ordered categorical (LOW < NORMAL < HIGH)
+            and (self.pending_jobs_df["priority"] <= priority.value).at[first_ok_job]
         )
-        if ok_jobs_mask.any() and not replace_waiting_job:
+        if first_ok_job is not None and not replace_waiting_job:
             # remove the first ok job for the list, and keep the others to delete them later
-            self.pending_jobs_df.drop(ok_jobs_mask.idxmax(), inplace=True)
+            self.pending_jobs_df.drop(first_ok_job, inplace=True)
         else:
             # no pending job for the current processing step
             difficulty = next_processing_step.difficulty
@@ -666,18 +698,12 @@ class AfterJobPlan(Plan):
                     "split": split,
                     "revision": self.revision,
                 },
-                # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
-                "priority": Priority.NORMAL
-                if self.priority == Priority.HIGH
-                and self.job_info["type"] in PREVIEW_JOB_TYPES
-                and (parent_kind, job_type) not in PREVIEW_PATH
-                else self.priority,
+                "priority": priority,
                 "difficulty": difficulty,
                 "started_at": None,
                 "first_job_created_at": self.job_info.get("first_job_created_at"),
             }
             if keep_queue_place:
-                self.queue_place_kept_for.add(job_type)
                 self.job_infos_to_create[job_key]["created_at"] = self.job_info.get("created_at")
 
 

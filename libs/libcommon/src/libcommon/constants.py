@@ -106,6 +106,9 @@ SPLIT_HAS_STATISTICS_KIND = "split-descriptive-statistics"
 # (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
 # (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
 # (e.g. config-info, config-parquet-metadata) join the back as before.
+# In a fan-out (one job per config, or per split), only the first child gets the priority of the plan: the other ones
+# are LOW. dataset-config-names lists the default config first, and the splits are ordered as the Hub orders them
+# (order_split_names in orchestrator.py), so the Hub gets the preview of the config and the split it shows.
 # The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
 PREVIEW_PATH = {
     ("dataset-init", DATASET_CONFIG_NAMES_KIND),
