@@ -310,8 +310,8 @@ def test_job_runner_set_stuck(app_config: AppConfig) -> None:
     [
         # BSON refuses the NULL byte in a key
         {"frequencies": {"a\x00b": 1}},
-        # BSON only stores integers of up to 8 bytes
-        {"rows": [{"row": {"id": 2**64}}]},
+        # BSON only stores signed integers of up to 8 bytes (orjson, which checks the size before, refuses 2**64)
+        {"rows": [{"row": {"id": 2**63}}]},
         # the server refuses a document over 16 MiB that the driver lets through
         {"text": "a" * (16 * 1024 * 1024 - 100)},
     ],

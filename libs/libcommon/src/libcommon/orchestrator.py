@@ -12,6 +12,7 @@ from functools import lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
 
+import httpx2
 import pandas as pd
 from bson import ObjectId
 from huggingface_hub import DatasetCard, HfApi, HfFileSystem, get_session
@@ -250,13 +251,13 @@ def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> Ta
         HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
     except (RevisionNotFoundError, RepositoryNotFoundError):
         return TasksStatistics(num_deleted_ref_branches=0)
-    except HfHubHTTPError as err:
-        if err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+    except (HfHubHTTPError, httpx2.TransportError) as err:
+        if isinstance(err, HfHubHTTPError) and err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
             raise
         # a leftover branch does not prevent the recomputation (the parquet conversion deletes the stale files, and
         # nothing writes to refs/convert/duckdb anymore), and the Hub returns 500s for about an hour after a
         # concurrent deletion left a lock on the ref
-        logging.warning(f"Could not delete the {branch} branch of {dataset}: {err}")
+        logging.warning(f"Could not delete the {branch} branch of {dataset}: {type(err).__name__} {err}")
         return TasksStatistics(num_deleted_ref_branches=0)
     return TasksStatistics(num_deleted_ref_branches=1)
 
@@ -1051,11 +1052,21 @@ def get_impacted_files_from_diff(diff_chunks: Iterable[bytes]) -> set[str]:
         `set[str]`: the impacted files
     """
     impacted_files: set[str] = set()
+    unparsed_header: Optional[bytes] = None
     for line in _iter_diff_lines(diff_chunks):
-        if (impacted_file := _get_impacted_file(line)) is not None:
+        if line.startswith(b"diff --git "):
+            if unparsed_header is not None:
+                break
+            unparsed_header = line
+        elif (impacted_file := _get_impacted_file(line)) is not None:
+            unparsed_header = None
             impacted_files.add(impacted_file)
             if impacted_file not in SMART_UPDATE_FILES:
                 break
+    if unparsed_header is not None:
+        # the diff of a binary file, of a file with a quoted (non-ASCII) name or of a mode change has no line that
+        # gives the name of the file: the header stands for it, and it is not in SMART_UPDATE_FILES
+        impacted_files.add(unparsed_header.decode("utf-8", errors="replace"))
     return impacted_files
 
 
@@ -1143,7 +1154,7 @@ class SmartDatasetUpdatePlan(Plan):
         headers = build_hf_headers(token=self.hf_token, library_name="dataset-viewer")
         with get_session().stream(
             "GET",
-            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.revision}^..{self.revision}",
+            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.old_revision}..{self.revision}",
             timeout=10,
             headers=headers,
         ) as resp:

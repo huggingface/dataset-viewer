@@ -7,6 +7,7 @@ from http import HTTPStatus
 from typing import Any, Optional, Union
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
@@ -598,6 +599,17 @@ def test_remove_dataset() -> None:
     pending_jobs_df = Queue().get_pending_jobs_df(dataset=DATASET_NAME)
     assert len(pending_jobs_df) == 1
     assert has_some_cache(dataset=DATASET_NAME) is False
+
+
+@pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])
+@pytest.mark.parametrize("error", [httpx2.ReadTimeout("timed out"), httpx2.ConnectError("connection refused")])
+def test_delete_ref_branch_transport_error(
+    task_class: type[Union[DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask]],
+    error: httpx2.TransportError,
+) -> None:
+    task = task_class(dataset=DATASET_NAME, committer_hf_token="token")
+    with patch("libcommon.orchestrator.HfApi.delete_branch", side_effect=error):
+        assert task.run().num_deleted_ref_branches == 0
 
 
 @pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])
