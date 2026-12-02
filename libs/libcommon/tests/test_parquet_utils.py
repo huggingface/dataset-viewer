@@ -12,7 +12,7 @@ import libviewer as lv
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset, Image, concatenate_datasets
+from datasets import Dataset, Features, Image, List, Value, concatenate_datasets
 from datasets.table import embed_table_storage
 from fsspec import AbstractFileSystem
 
@@ -24,6 +24,7 @@ from libcommon.parquet_utils import (
     SchemaMismatchError,
     TooBigRows,
     extract_split_directory_from_parquet_url,
+    features_from_arrow_schema,
     get_num_parquet_files_to_process,
     get_split_parquet_files,
     parquet_export_is_partial,
@@ -640,3 +641,28 @@ def test_get_split_parquet_files() -> None:
     # a split the dataset does not have, like split=train on a dataset with only test
     with pytest.raises(EmptyParquetMetadataError):
         get_split_parquet_files([item("default", "test", "0000.parquet")], config="default", split="train")
+
+
+def test_features_from_arrow_schema_with_uuid(tmp_path: Path) -> None:
+    path = tmp_path / "0000.parquet"
+    # files written by other tools than datasets, like DuckDB or Spark, do not store the arrow schema
+    uuids = pa.array([b"0" * 16], type=pa.uuid())
+    table = pa.table(
+        {
+            "id": uuids,
+            "text": ["a"],
+            "row": pa.StructArray.from_arrays([uuids], names=["id"]),
+            "ids": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), uuids),
+        }
+    )
+    pq.write_table(table, path, store_schema=False)
+    features = features_from_arrow_schema(pq.read_schema(path))
+    assert features == Features(
+        {
+            "id": Value("fixed_size_binary[16]"),
+            "text": Value("string"),
+            "row": {"id": Value("fixed_size_binary[16]")},
+            "ids": List(Value("fixed_size_binary[16]")),
+        }
+    )
+    assert pq.read_table(path).cast(features.arrow_schema)["id"].to_pylist() == [b"0" * 16]

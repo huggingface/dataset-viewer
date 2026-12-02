@@ -5,11 +5,12 @@ from contextlib import AbstractContextManager
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from datasets.packaged_modules.csv.csv import Csv
 from datasets.packaged_modules.json.json import Json
+from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import GitCommitInfo, GitRefInfo, GitRefs, HfApi, RepoFile
 from libcommon.exceptions import TooBigContentError
 
@@ -19,6 +20,7 @@ from worker.utils import (
     create_branch,
     get_file_extension,
     get_initial_commit,
+    raise_if_too_big_json_files,
     safe_load_dataset_builder,
 )
 
@@ -280,17 +282,79 @@ def test_create_branch_does_nothing_if_the_branch_already_exists() -> None:
     assert calls == []  # ^ no commit listing at all if the branch already exists
 
 
+def _get_json_builder(data_files: dict[str, list[str]]) -> Json:
+    class JsonBuilder(Json):  # type: ignore[misc]
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(data_files=data_files)
+            self.token = None
+
+    return JsonBuilder()
+
+
 @pytest.mark.parametrize(
     "path,size,too_big",
     [
         ("data/big.json", 2_000_000_000, True),
         ("data/small.json", 1_000, False),
-        # JSON Lines files are read by chunks: their size does not matter
+        ("data/big.json.gz", 2_000_000_000, True),
+        # JSON Lines files are read by chunks if they do not hold one array
         ("data/big.jsonl", 2_000_000_000, False),
     ],
 )
-def test_safe_load_dataset_builder_refuses_too_big_json_files(path: str, size: int, too_big: bool) -> None:
-    data_file = f"hf://datasets/namespace/dataset@revision/{path}"
+def test_raise_if_too_big_json_files(path: str, size: int, too_big: bool) -> None:
+    builder = _get_json_builder({"train": [f"hf://datasets/namespace/dataset@revision/{path}"]})
+
+    def get_paths_info(repo_id: str, paths: list[str], **kwargs: Any) -> list[RepoFile]:
+        return [RepoFile(path=p, size=size, oid="0") for p in paths]
+
+    with patch.object(HfApi, "get_paths_info", side_effect=get_paths_info) as paths_info:
+        if too_big:
+            with pytest.raises(TooBigContentError, match="convert them to JSON Lines"):
+                raise_if_too_big_json_files(builder)
+        else:
+            raise_if_too_big_json_files(builder)
+    assert paths_info.call_count == (0 if path.endswith(".jsonl") else 1)
+
+
+def test_raise_if_too_big_json_files_checks_only_the_split() -> None:
+    builder = _get_json_builder(
+        {
+            "train": ["hf://datasets/namespace/dataset@revision/train.json"],
+            "validation": ["hf://datasets/namespace/dataset@revision/validation.json"],
+        }
+    )
+
+    def get_paths_info(repo_id: str, paths: list[str], **kwargs: Any) -> list[RepoFile]:
+        return [RepoFile(path=p, size=2_000_000_000 if p == "validation.json" else 1_000, oid="0") for p in paths]
+
+    with patch.object(HfApi, "get_paths_info", side_effect=get_paths_info):
+        raise_if_too_big_json_files(builder, split="train")
+        with pytest.raises(TooBigContentError):
+            raise_if_too_big_json_files(builder, split="validation")
+        with pytest.raises(TooBigContentError):
+            raise_if_too_big_json_files(builder)
+
+
+def test_raise_if_too_big_json_files_retries_hub_errors() -> None:
+    builder = _get_json_builder({"train": ["hf://datasets/namespace/dataset@revision/big.json"]})
+    with (
+        patch("libcommon.utils.time.sleep"),
+        patch.object(
+            HfApi,
+            "get_paths_info",
+            side_effect=[
+                HfHubHTTPError("503", response=MagicMock()),
+                [RepoFile(path="big.json", size=2_000_000_000, oid="0")],
+            ],
+        ),
+        pytest.raises(TooBigContentError),
+    ):
+        raise_if_too_big_json_files(builder)
+
+
+def test_safe_load_dataset_builder_does_not_check_the_json_files() -> None:
+    # the info and the split names do not read the data, a split with a too big JSON file must not hide them
+    data_file = "hf://datasets/namespace/dataset@revision/data/big.json"
 
     class JsonBuilder(Json):  # type: ignore[misc]
         builder_configs = {"default": SimpleNamespace(data_files={"train": [data_file]})}
@@ -299,17 +363,10 @@ def test_safe_load_dataset_builder_refuses_too_big_json_files(path: str, size: i
             self.config = self.builder_configs["default"]
             self.token = None
 
-    def get_paths_info(repo_id: str, paths: list[str], **kwargs: Any) -> list[RepoFile]:
-        return [RepoFile(path=p, size=size, oid="0") for p in paths]
-
     with (
         patch("datasets.load.dataset_module_factory", return_value=_get_dataset_module()),
         patch("datasets.load.get_dataset_builder_class", return_value=JsonBuilder),
-        patch.object(HfApi, "get_paths_info", side_effect=get_paths_info) as paths_info,
+        patch.object(HfApi, "get_paths_info") as paths_info,
     ):
-        if too_big:
-            with pytest.raises(TooBigContentError, match="convert them to JSON Lines"):
-                safe_load_dataset_builder(path="namespace/dataset", name="default")
-        else:
-            assert isinstance(safe_load_dataset_builder(path="namespace/dataset", name="default"), JsonBuilder)
-    assert paths_info.call_count == (0 if path.endswith(".jsonl") else 1)
+        assert isinstance(safe_load_dataset_builder(path="namespace/dataset", name="default"), JsonBuilder)
+    assert paths_info.call_count == 0

@@ -78,7 +78,7 @@ from libcommon.exceptions import (
     PreviousStepFormatError,
 )
 from libcommon.parquet_compression import raise_if_brotli_compressed
-from libcommon.parquet_utils import PART_SUFFIX, PARTIAL_PREFIX
+from libcommon.parquet_utils import PART_SUFFIX, PARTIAL_PREFIX, features_from_arrow_schema
 from libcommon.queue.lock import lock
 from libcommon.simple_cache import get_previous_step_or_raise
 from libcommon.utils import HF_HUB_HTTP_ERROR_RETRY_SLEEPS, retry
@@ -93,6 +93,7 @@ from worker.utils import (
     create_branch,
     hf_hub_url,
     raise_if_long_column_name,
+    raise_if_too_big_json_files,
     retry_on_arrow_invalid_open_file,
     safe_load_dataset_builder,
 )
@@ -462,7 +463,7 @@ def retry_get_features_num_examples_size_and_num_bytes(
         pf, size = pq.ParquetFile(f), f.size
         raise_if_brotli_compressed(pf.metadata)
         num_bytes = sum(pf.metadata.row_group(i).total_byte_size for i in range(pf.num_row_groups))
-        features = Features.from_arrow_schema(pf.schema_arrow)
+        features = features_from_arrow_schema(pf.schema_arrow)
         num_examples = pf.metadata.num_rows
         f.close()
         return features, num_examples, size, num_bytes
@@ -1353,6 +1354,7 @@ def compute_config_parquet_and_info_response(
             token=hf_token,
             download_config=download_config,
         )
+        raise_if_too_big_json_files(builder)
     except _EmptyDatasetError as err:
         raise EmptyDatasetError(f"{dataset=} is empty.", cause=err) from err
     except ValueError as err:
