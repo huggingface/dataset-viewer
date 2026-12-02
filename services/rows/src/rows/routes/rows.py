@@ -10,9 +10,11 @@ from fsspec.implementations.http import HTTPFileSystem
 from libapi.authentication import auth_check, get_auth_kind
 from libapi.exceptions import (
     ApiError,
+    ParquetSchemaMismatchError,
     ResponseNotFoundError,
     TooBigContentError,
     UnexpectedApiError,
+    UnreadableParquetFileError,
 )
 from libapi.request import (
     get_caller_debug_info,
@@ -31,7 +33,13 @@ from libapi.utils import (
 )
 from libcommon.constants import CONFIG_PARQUET_METADATA_KIND
 from libcommon.exceptions import NotSupportedError
-from libcommon.parquet_utils import EmptyParquetMetadataError, RowsIndex, TooBigRows
+from libcommon.parquet_utils import (
+    EmptyParquetMetadataError,
+    RowsIndex,
+    SchemaMismatchError,
+    TooBigRows,
+    UnreadableParquetError,
+)
 from libcommon.prometheus import StepProfiler
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
 from libcommon.storage import StrPath
@@ -173,6 +181,15 @@ def create_rows_endpoint(
                     raise TooBigContentError(str(err)) from None
                 except EmptyParquetMetadataError:
                     raise ResponseNotFoundError("Not found.") from None
+                except UnreadableParquetError as err:
+                    raise UnreadableParquetFileError(
+                        "A parquet file of the split is corrupt, or uses a feature that the viewer does not support.",
+                        cause=err,
+                    ) from err
+                except SchemaMismatchError as err:
+                    raise ParquetSchemaMismatchError(
+                        "The parquet files of the split do not match the features of the split.", cause=err
+                    ) from err
                 except CachedArtifactNotFoundError:
                     with StepProfiler(method="rows_endpoint", step="try backfill dataset"):
                         try_backfill_dataset_then_raise(
@@ -201,8 +218,12 @@ def create_rows_endpoint(
                 error = (
                     e if isinstance(e, (ApiError, NotSupportedError)) else UnexpectedApiError("Unexpected error.", e)
                 )
-                # the scan size only depends on the parquet files, so a retry gets the same error
-                max_age = max_age_long if isinstance(error, TooBigContentError) else max_age_short
+                # these errors only depend on the parquet files, so a retry gets the same error
+                max_age = (
+                    max_age_long
+                    if isinstance(error, (TooBigContentError, UnreadableParquetFileError, ParquetSchemaMismatchError))
+                    else max_age_short
+                )
                 with StepProfiler(method="rows_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age, revision=revision)
 

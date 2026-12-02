@@ -132,6 +132,7 @@ CacheableErrorCode = Literal[
     "TooLongColumnNameError",
     "TooManyColumnsError",
     "UnexpectedError",
+    "UnreadableParquetFileError",
 ]
 
 
@@ -560,6 +561,13 @@ class UnexpectedError(CacheableError):
             disclose_cause=False,
         )
         logging.error(message, exc_info=cause)
+
+
+class UnreadableParquetFileError(CacheableError):
+    """A parquet file is corrupt, or uses a feature that the viewer does not support."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "UnreadableParquetFileError", cause, True)
 
 
 class DatasetWithScriptNotSupportedError(CacheableError):

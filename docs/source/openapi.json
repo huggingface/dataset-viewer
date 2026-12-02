@@ -187,6 +187,12 @@
             },
             {
               "$ref": "#/components/schemas/X-Error-Code-FileFormatMismatchBetweenSplitsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-ParquetSchemaMismatchError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-UnreadableParquetFileError"
             }
           ]
         },
@@ -1605,6 +1611,16 @@
         "type": "string",
         "const": "FileFormatMismatchBetweenSplitsError",
         "description": "The data files of the splits do not have the same format."
+      },
+      "X-Error-Code-ParquetSchemaMismatchError": {
+        "type": "string",
+        "const": "ParquetSchemaMismatchError",
+        "description": "The parquet files of the split do not match the features of the split."
+      },
+      "X-Error-Code-UnreadableParquetFileError": {
+        "type": "string",
+        "const": "UnreadableParquetFileError",
+        "description": "A parquet file of the split is corrupt, or uses a feature that the viewer does not support."
       },
       "X-Error-Code-PreviousStepStillProcessingError": {
         "type": "string",

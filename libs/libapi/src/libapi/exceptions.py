@@ -24,6 +24,7 @@ ApiErrorCode = Literal[
     "JWTMissingRequiredClaim",
     "MissingProcessingStepsError",
     "MissingRequiredParameter",
+    "ParquetSchemaMismatchError",
     "RenamedDatasetError",
     "ResponseNotFound",
     "ResponseNotReady",
@@ -32,6 +33,7 @@ ApiErrorCode = Literal[
     "TransformRowsProcessingError",
     "UnexpectedApiError",
     "UnprocessableIndexError",
+    "UnreadableParquetFileError",
 ]
 
 
@@ -116,6 +118,13 @@ class MissingRequiredParameterError(ApiError):
 
     def __init__(self, message: str):
         super().__init__(message, HTTPStatus.UNPROCESSABLE_ENTITY, "MissingRequiredParameter")
+
+
+class ParquetSchemaMismatchError(ApiError):
+    """The parquet files of the split do not match the features of the split."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "ParquetSchemaMismatchError", cause, True)
 
 
 class ResponseNotFoundError(ApiError):
@@ -218,6 +227,13 @@ class UnexpectedApiError(ApiError):
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         logging.error(message, exc_info=cause)
         super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "UnexpectedApiError", cause)
+
+
+class UnreadableParquetFileError(ApiError):
+    """A parquet file of the split is corrupt, or uses a feature that the viewer does not support."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "UnreadableParquetFileError", cause, True)
 
 
 class UnprocessableIndexError(ApiError):

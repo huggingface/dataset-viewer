@@ -57,6 +57,10 @@ class SchemaMismatchError(Exception):
     pass
 
 
+# a parquet file is corrupt, or uses a feature that the reader does not support
+UnreadableParquetError = lv.UnreadableParquetError
+
+
 class ParquetFileMetadataItem(TypedDict):
     dataset: str
     config: str
@@ -334,11 +338,8 @@ class RowsIndex:
             batches, _files_to_index = await self.viewer_index.scan(
                 offset=offset, limit=length, scan_size_limit=self.max_scan_size
             )
-        except lv.DatasetError as e:
-            if "Scan size limit exceeded" in str(e):
-                raise too_big_rows(str(e)) from e
-            else:
-                raise
+        except lv.ScanSizeExceededError as e:
+            raise too_big_rows(str(e)) from e
 
         if len(batches) > 0:
             try:

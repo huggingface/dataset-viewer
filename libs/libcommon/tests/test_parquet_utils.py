@@ -23,6 +23,7 @@ from libcommon.parquet_utils import (
     RowsIndex,
     SchemaMismatchError,
     TooBigRows,
+    UnreadableParquetError,
     extract_split_directory_from_parquet_url,
     features_from_arrow_schema,
     get_num_parquet_files_to_process,
@@ -522,6 +523,31 @@ async def test_indexer_schema_mismatch_error_libviewer(
     )
     with pytest.raises(SchemaMismatchError):
         await index.query_libviewer_index(offset=0, length=3)
+
+
+@pytest.mark.anyio
+async def test_rows_index_query_with_a_corrupt_parquet_file(
+    ds_sharded_fs: AbstractFileSystem,
+    dataset_sharded_with_config_parquet_metadata: dict[str, Any],
+    parquet_metadata_directory: StrPath,
+) -> None:
+    index = RowsIndex(
+        dataset="ds_sharded",
+        config="default",
+        split="train",
+        parquet_metadata_directory=parquet_metadata_directory,
+        hf_token="token",
+        max_scan_size=9999999999,
+        data_store=f"file://{ds_sharded_fs.local_root_dir}",
+    )
+    path = Path(ds_sharded_fs.local_root_dir) / "default/train/0000.parquet"
+    data = bytearray(path.read_bytes())
+    # the page header of the first column chunk follows the 4 bytes of the "PAR1" magic
+    data[4:20] = b"\xff" * 16
+    path.write_bytes(data)
+
+    with pytest.raises(UnreadableParquetError):
+        await index.query_libviewer_index(offset=0, length=2)
 
 
 @pytest.mark.parametrize(
