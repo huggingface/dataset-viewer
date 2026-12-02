@@ -279,7 +279,7 @@ class FeaturesError(CacheableError):
     """The features could not be fetched."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "FeaturesError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "FeaturesError", cause, True)
 
 
 class FeaturesResponseEmptyError(CacheableError):
@@ -465,7 +465,7 @@ class RowsPostProcessingError(CacheableError):
     """The rows could not be post-processed successfully."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "RowsPostProcessingError", cause, False)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "RowsPostProcessingError", cause, False)
 
 
 class SplitsNamesError(CacheableError):
@@ -519,7 +519,7 @@ class StreamingRowsError(CacheableError):
     """The rows could not be fetched in streaming mode."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "StreamingRowsError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "StreamingRowsError", cause, True)
 
 
 class TooBigContentError(CacheableError):

@@ -210,6 +210,7 @@ class WorkerExecutor:
                     return WorkerState(
                         current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
+                        results_saved=worker_state.get("results_saved", False),
                     )
             except (orjson.JSONDecodeError, KeyError) as err:
                 raise BadWorkerState(f"Failed to read worker state at {worker_state_file_path}") from err
@@ -257,10 +258,18 @@ class WorkerExecutor:
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
                 finally:
-                    logging.info(f"Killing a long job. Job info = {long_job}")
                     job_runner = self.job_runner_factory.create_job_runner(long_job)
                     job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
-                    job_manager.set_exceeded_maximum_duration()
+                    # the loop can be killed after the job saved its result (eg. in finish_job), or the state can be
+                    # older than the end of the job: the result must not be overwritten with an error
+                    if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:
+                        logging.info(f"The long job is not started anymore. Job info = {long_job}")
+                    elif worker_state.get("results_saved"):
+                        logging.info(f"Finishing a long job that saved its result. Job info = {long_job}")
+                        job_manager.finish()
+                    else:
+                        logging.info(f"Killing a long job. Job info = {long_job}")
+                        job_manager.set_exceeded_maximum_duration()
 
     def _is_executor_alive(self, executor: Union[OutputExecutor, TCPExecutor], name: str) -> bool:
         """raise an error if the executor crashed"""

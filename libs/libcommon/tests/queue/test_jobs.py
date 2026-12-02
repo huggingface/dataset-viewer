@@ -766,6 +766,57 @@ def test_fairness_cache_avoids_the_database_until_it_expires() -> None:
         assert queue.start_job(**medium)["params"]["dataset"] == "dataset2"
 
 
+def test_next_waiting_job_is_a_preview_job_first() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
+    queue.add_job(job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["type"] == "config-split-names"
+
+
+def test_next_waiting_job_is_a_non_preview_job_when_no_preview_job_waits() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
+    queue.add_job(job_type="split-first-rows", dataset="b/dataset", revision="rev", difficulty=10)
+    # ^ another worker size
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
+
+
+def test_next_waiting_job_is_of_the_highest_priority_before_a_preview_job() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(
+        job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50, priority=Priority.NORMAL
+    )
+    queue.add_job(
+        job_type="config-parquet-and-info", dataset="b/dataset", revision="rev", difficulty=50, priority=Priority.HIGH
+    )
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
+    assert queue.start_job(**medium)["type"] == "config-split-names"
+
+
+def test_next_waiting_job_is_a_preview_job_first_without_breaking_the_namespace_fairness() -> None:
+    # a namespace with many preview jobs does not take the workers from a namespace with only other jobs
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    for i in range(5):
+        queue.add_job(job_type="config-split-names", dataset=f"busy/dataset{i}", revision="rev", difficulty=50)
+    queue.add_job(job_type="config-parquet-and-info", dataset="other/dataset", revision="rev", difficulty=50)
+    started_namespaces = {queue.start_job(**medium)["params"]["dataset"].split("/")[0] for _ in range(2)}
+    assert started_namespaces == {"busy", "other"}
+
+
+def test_next_waiting_job_is_a_preview_job_first_among_the_namespaces_with_started_jobs() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset0", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset0"
+    queue.add_job(job_type="config-parquet-metadata", dataset="a/dataset1", revision="rev", difficulty=50)
+    queue.add_job(job_type="split-first-rows", dataset="a/dataset2", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["type"] == "split-first-rows"
+
+
 def test_backfill_missing_worker_size() -> None:
     queue = Queue()
     queue.add_job(job_type="test_type", dataset="test_dataset", revision="test_revision", difficulty=20)
@@ -1153,6 +1204,19 @@ def test_start_job_starts_the_newest_job_and_deletes_the_older_ones() -> None:
     assert_metric_jobs_per_type(job_type="test_type", status=Status.WAITING, total=0)
     assert_metric_jobs_per_type(job_type="test_type", status=Status.STARTED, total=1)
     assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+
+
+def test_start_job_starts_only_a_job_in_the_difficulty_range_of_the_worker() -> None:
+    queue = Queue()
+    light_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=20)
+    # the same artifact queued later for a bigger worker (min_difficulty)
+    medium_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=41)
+
+    # a light worker selected the older job
+    started_job = queue._start_newest_job_and_delete_others(job=light_job, difficulty_min=0, difficulty_max=40)
+
+    assert started_job.pk == light_job.pk
+    assert medium_job.reload().status == Status.WAITING
 
 
 def test_start_job_keeps_a_job_queued_while_it_starts() -> None:

@@ -155,9 +155,10 @@ def test_upsert_response_not_storable_keeps_the_metrics() -> None:
     assert_metric_entries_per_kind(http_status=HTTPStatus.OK, error_code=None, kind=CACHE_KIND, total=1)
 
 
-def test_upsert_response_does_not_read_the_entry_back() -> None:
-    # the entry can be deleted right after the write, by a deletion of the dataset's cache: reading it back raised, and
-    # stopped the worker loop
+# the entry can be deleted right after the write, by a deletion of the dataset's cache, and the metric by the metrics
+# collector: reading them back raised, and stopped the worker loop
+@pytest.mark.parametrize("document_class", [CachedResponseDocument, CacheTotalMetricDocument])
+def test_upsert_response_does_not_read_back(document_class: Any) -> None:
     upsert_response(
         kind=CACHE_KIND,
         dataset=DATASET_NAME,
@@ -165,15 +166,15 @@ def test_upsert_response_does_not_read_the_entry_back() -> None:
         content={},
         http_status=HTTPStatus.OK,
     )
-    queryset_class: Any = type(CachedResponseDocument.objects())
+    queryset_class: Any = type(document_class.objects())
     get = queryset_class.get
 
-    def delete_the_dataset_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
-        if queryset._document is CachedResponseDocument:
-            CachedResponseDocument._get_collection().delete_many({"dataset": DATASET_NAME})
+    def delete_then_get(queryset: Any, *args: Any, **kwargs: Any) -> Any:
+        if queryset._document is document_class:
+            document_class._get_collection().delete_many({})
         return get(queryset, *args, **kwargs)
 
-    with patch.object(queryset_class, "get", delete_the_dataset_then_get):
+    with patch.object(queryset_class, "get", delete_then_get):
         upsert_response(
             kind=CACHE_KIND,
             dataset=DATASET_NAME,
@@ -183,6 +184,21 @@ def test_upsert_response_does_not_read_the_entry_back() -> None:
         )
 
     assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["content"] == {"a": 1}
+
+
+def test_an_entry_with_an_unknown_field_can_be_loaded_and_deleted() -> None:
+    # the pods of the other version of a rollout (or a rollback) write fields that this version does not know
+    upsert_response(
+        kind=CACHE_KIND,
+        dataset=DATASET_NAME,
+        dataset_git_revision=REVISION_NAME,
+        content={},
+        http_status=HTTPStatus.OK,
+    )
+    CachedResponseDocument._get_collection().update_one({"dataset": DATASET_NAME}, {"$set": {"unknown_field": "a"}})
+
+    assert get_response(kind=CACHE_KIND, dataset=DATASET_NAME)["http_status"] == HTTPStatus.OK
+    assert delete_dataset_responses(dataset=DATASET_NAME) == 1
 
 
 @pytest.mark.parametrize(
@@ -299,7 +315,7 @@ def test_upsert_response(config: Optional[str], split: Optional[str]) -> None:
 
 def test_upsert_response_revision_timings() -> None:
     def upsert(revision: str, http_status: HTTPStatus, at: datetime) -> tuple[Optional[datetime], Optional[datetime]]:
-        kept = upsert_response(
+        kept, is_first_success = upsert_response(
             kind=CACHE_KIND,
             dataset=DATASET_NAME,
             dataset_git_revision=revision,
@@ -310,6 +326,7 @@ def test_upsert_response_revision_timings() -> None:
         )
         entry = CachedResponseDocument.objects(kind=CACHE_KIND, dataset=DATASET_NAME).get()
         assert kept == entry.first_job_created_at
+        assert is_first_success == (http_status == HTTPStatus.OK and entry.first_success_at == at)
         return entry.first_job_created_at, entry.first_success_at
 
     jan = [datetime(2026, 1, day) for day in range(1, 8)]
@@ -786,6 +803,8 @@ def test_get_all_datasets_and_datasets_with_retryable_errors() -> None:
         (DATASET_NAME_A, "kind_1", None),
         (DATASET_NAME_A, "kind_2", "ConnectionError"),
         (DATASET_NAME_B, "kind_1", "UnexpectedError"),
+        # the job of the parent creates the job of the child when it finishes
+        (DATASET_NAME_B, "kind_2", "PreviousStepStillProcessingError"),
         (DATASET_NAME_C, "kind_1", "ConnectionError"),
         (DATASET_NAME_C, "kind_2", "ExternalServerError"),
     ]:

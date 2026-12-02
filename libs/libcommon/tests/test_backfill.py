@@ -2,12 +2,17 @@
 # Copyright 2023 The HuggingFace Authors.
 
 from datetime import datetime
+from http import HTTPStatus
 from typing import Optional
 from unittest.mock import patch
 
 import pytest
 
-from libcommon.constants import ERROR_CODES_TO_RETRY
+from libcommon.constants import (
+    DEFAULT_MAX_FAILED_RUNS,
+    ERROR_CODES_TO_RETRY,
+    PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+)
 from libcommon.dtos import Priority, Status
 from libcommon.processing_graph import ProcessingGraph
 from libcommon.queue.jobs import JobDocument, Queue
@@ -49,6 +54,7 @@ from .utils import (
     STEP_CA,
     STEP_DA,
     STEP_DB,
+    STEP_DC,
     STEP_DD,
     STEP_DI,
     STEP_SA,
@@ -440,6 +446,42 @@ def test_plan_retry_error_max_failed_runs(failed_runs: int, max_failed_runs: int
             # DC waits for the retry of DA. When DA is not retried, DC copies its error.
             jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
         )
+
+
+@pytest.mark.parametrize(
+    "failed_runs,should_create",
+    [
+        (0, True),
+        (DEFAULT_MAX_FAILED_RUNS - 1, True),
+        (DEFAULT_MAX_FAILED_RUNS, False),
+    ],
+)
+def test_plan_retry_streaming_rows_error_stored_as_501(failed_runs: int, should_create: bool) -> None:
+    processing_graph = PROCESSING_GRAPH_GENEALOGY
+    compute_all(processing_graph=processing_graph)
+
+    put_cache(
+        step=STEP_DA,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code="StreamingRowsError",
+        failed_runs=failed_runs,
+        error_http_status=HTTPStatus.NOT_IMPLEMENTED,
+    )
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
+    cache_is_error_to_retry = [ARTIFACT_DA] if should_create else []
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        config_names=[],
+        cache_status={
+            "cache_is_error_to_retry": cache_is_error_to_retry,
+            "cache_is_outdated_by_parent": [ARTIFACT_DC],
+        },
+        queue_status={"in_process": []},
+        tasks=[],
+        # DC waits for the retry of DA. When DA is not retried, DC copies its error.
+        jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
+    )
 
 
 @pytest.mark.parametrize(
@@ -1158,9 +1200,13 @@ def test_child_of_a_parent_with_a_non_retryable_error_gets_a_job() -> None:
 
 
 def test_child_waits_for_the_retry_of_its_parent() -> None:
-    # the child has the retryable error PreviousStepStillProcessingError, and the parent has not been computed yet
+    # the child has the error PreviousStepStillProcessingError, and the parent has not been computed yet: only the
+    # parent is computed, and its job creates the job of the child when it finishes
     put_cache(
-        step=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME, error_code="PreviousStepStillProcessingError"
+        step=STEP_DB,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
     )
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
@@ -1170,4 +1216,65 @@ def test_child_waits_for_the_retry_of_its_parent() -> None:
         queue_status={"in_process": []},
         tasks=[],
         jobs_to_create=[ARTIFACT_DA],
+    )
+    dataset_backfill_plan.run()
+
+    assert process_next_job(processing_graph=PROCESSING_GRAPH_TWO_STEPS)["type"] == STEP_DA
+    assert process_next_job(processing_graph=PROCESSING_GRAPH_TWO_STEPS)["type"] == STEP_DB
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS),
+        cache_status={"up_to_date": [ARTIFACT_DA, ARTIFACT_DB]},
+        queue_status={"in_process": []},
+        tasks=[],
+    )
+
+
+def test_child_is_retried_when_its_parent_was_computed_before_its_error() -> None:
+    # the parent finished while the child was running: the parent is older than the error of the child, and its job
+    # did not create a new job for the child
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    put_cache(
+        step=STEP_DB,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+    )
+
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS),
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
+        queue_status={"in_process": []},
+        tasks=[],
+        jobs_to_create=[ARTIFACT_DB],
+    )
+
+
+def test_grandchild_waits_for_its_parent_with_the_same_error() -> None:
+    # PROCESSING_GRAPH_GENEALOGY: DC is the child of DA and DB, DD is the child of DB and DC
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    put_cache(step=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME)
+    for step in [STEP_DC, STEP_DD]:
+        put_cache(
+            step=step,
+            dataset=DATASET_NAME,
+            revision=REVISION_NAME,
+            error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+        )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_GENEALOGY)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DC, ARTIFACT_DD], "up_to_date": [ARTIFACT_DA, ARTIFACT_DB]},
+        queue_status={"in_process": []},
+        tasks=[],
+        jobs_to_create=[ARTIFACT_DC],
+    )
+    dataset_backfill_plan.run()
+
+    process_all_jobs(processing_graph=PROCESSING_GRAPH_GENEALOGY)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_GENEALOGY),
+        cache_status={"up_to_date": [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD]},
+        queue_status={"in_process": []},
+        tasks=[],
     )

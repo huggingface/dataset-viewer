@@ -30,10 +30,14 @@ from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
 )
 from libcommon.utils import get_duration_or_none, orjson_dumps
+from mongoengine.errors import OperationError
 
 from worker.config import AppConfig, WorkerConfig
 from worker.dtos import ShortcutJobResult
 from worker.job_runner import JobRunner
+
+# the server refuses a document over 16 MiB that the driver lets through: the command limit is 16 MiB + 16 KiB
+DOCUMENT_TOO_LARGE_ERROR_CODES = (10334, 17419, 17420)
 
 
 class JobManager:
@@ -131,13 +135,18 @@ class JobManager:
 
     def save_job_result(self, job_result: JobResult) -> None:
         try:
-            save_job_result(job_result=job_result, failed_runs=self.failed_runs)
+            first_job_created_at = save_job_result(job_result=job_result, failed_runs=self.failed_runs)
         # OverflowError: BSON only stores integers of up to 8 bytes
-        except (InvalidDocument, OverflowError) as err:
+        except (InvalidDocument, OverflowError, OperationError) as err:
+            if (
+                isinstance(err, OperationError)
+                and getattr(err.__context__, "code", None) not in DOCUMENT_TOO_LARGE_ERROR_CODES
+            ):
+                raise
             # the message of the exception can contain the content
             self.warning(f"the response of {job_result['job_info']} could not be stored ({type(err).__name__})")
             error = ResponseNotStorableError("The response could not be stored in the cache.")
-            save_job_result(
+            first_job_created_at = save_job_result(
                 job_result={
                     "job_info": job_result["job_info"],
                     "job_runner_version": job_result["job_runner_version"],
@@ -153,6 +162,9 @@ class JobManager:
                 },
                 failed_runs=self.failed_runs,
             )
+        # finish() plans the children from the job info: give them the start kept on the entry, not a retry's
+        if job_result["job_info"]["job_id"] == self.job_id:
+            self.job_info["first_job_created_at"] = first_job_created_at
 
     def finish(self) -> None:
         finish_job(job_info=self.job_info, shortcut_jobs_by_key=self.shortcut_jobs_by_key)

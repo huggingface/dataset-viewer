@@ -116,18 +116,18 @@ def test_full_text_search(
     os.remove(index_file_location)
 
 
-def test_search_split_without_string_columns(
+def _search(
     app_config: AppConfig,
     duckdb_index_cache_directory: StrPath,
     hf_endpoint: str,
     search_endpoint: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dataset, config, split = "dataset", "default", "train"
-    parquet_file = tmp_path / "0000.parquet"
-    pq.write_table(pa.table({"timestamp": [0.0, 0.1], "action": [[1.0, 2.0], [3.0, 4.0]]}), parquet_file)
-    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(parquet_file))
+    dataset: str,
+    table: pa.Table,
+    features: dict[str, Any],
+) -> Any:
+    config, split = "default", "train"
+    pq.write_table(table, tmp_path / "0000.parquet")
     upsert_response(
         kind=CONFIG_PARQUET_METADATA_KIND,
         dataset=dataset,
@@ -143,14 +143,11 @@ def test_search_split_without_string_columns(
                     "url": f"https://huggingface.co/datasets/{dataset}/resolve/refs%2Fconvert%2Fparquet/{config}/{split}/0000.parquet",
                     "filename": "0000.parquet",
                     "size": 100,
-                    "num_rows": 2,
-                    "parquet_metadata_subpath": parquet_file.name,
+                    "num_rows": table.num_rows,
+                    "parquet_metadata_subpath": "0000.parquet",
                 }
             ],
-            "features": {
-                "timestamp": {"dtype": "float32", "_type": "Value"},
-                "action": {"feature": {"dtype": "float32", "_type": "Value"}, "_type": "List"},
-            },
+            "features": features,
         },
     )
     endpoint = create_search_endpoint(
@@ -163,10 +160,61 @@ def test_search_split_without_string_columns(
         blocked_datasets=[],
     )
     client = TestClient(Starlette(routes=[Route(search_endpoint, endpoint=endpoint)]))
+    return client.get(search_endpoint, params={"dataset": dataset, "config": config, "split": split, "query": "foo"})
 
-    response = client.get(
-        search_endpoint, params={"dataset": dataset, "config": config, "split": split, "query": "foo"}
+
+def test_search_split_without_string_columns(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(tmp_path / "0000.parquet"))
+
+    response = _search(
+        app_config,
+        duckdb_index_cache_directory,
+        hf_endpoint,
+        search_endpoint,
+        tmp_path,
+        "dataset",
+        pa.table({"timestamp": [0.0, 0.1], "action": [[1.0, 2.0], [3.0, 4.0]]}),
+        {
+            "timestamp": {"dtype": "float32", "_type": "Value"},
+            "action": {"feature": {"dtype": "float32", "_type": "Value"}, "_type": "List"},
+        },
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.headers["X-Error-Code"] == "SearchFeatureNotAvailableError"
+
+
+def test_search_split_with_a_brotli_file(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    table = pa.table({"text": ["a"]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file, compression="brotli")
+    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(downloaded_file))
+
+    response = _search(
+        app_config,
+        duckdb_index_cache_directory,
+        hf_endpoint,
+        search_endpoint,
+        tmp_path,
+        "brotli-dataset",
+        table,
+        {"text": {"dtype": "string", "_type": "Value"}},
+    )
+
+    assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+    assert response.headers["X-Error-Code"] == "ParquetBrotliCompressionNotSupportedError"
