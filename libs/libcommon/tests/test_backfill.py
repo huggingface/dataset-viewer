@@ -8,7 +8,11 @@ from unittest.mock import patch
 
 import pytest
 
-from libcommon.constants import DEFAULT_MAX_FAILED_RUNS, ERROR_CODES_TO_RETRY
+from libcommon.constants import (
+    DEFAULT_MAX_FAILED_RUNS,
+    ERROR_CODES_TO_RETRY,
+    PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+)
 from libcommon.dtos import Priority, Status
 from libcommon.processing_graph import ProcessingGraph
 from libcommon.queue.jobs import JobDocument, Queue
@@ -50,6 +54,7 @@ from .utils import (
     STEP_CA,
     STEP_DA,
     STEP_DB,
+    STEP_DC,
     STEP_DD,
     STEP_DI,
     STEP_SA,
@@ -1195,9 +1200,13 @@ def test_child_of_a_parent_with_a_non_retryable_error_gets_a_job() -> None:
 
 
 def test_child_waits_for_the_retry_of_its_parent() -> None:
-    # the child has the retryable error PreviousStepStillProcessingError, and the parent has not been computed yet
+    # the child has the error PreviousStepStillProcessingError, and the parent has not been computed yet: only the
+    # parent is computed, and its job creates the job of the child when it finishes
     put_cache(
-        step=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME, error_code="PreviousStepStillProcessingError"
+        step=STEP_DB,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
     )
 
     dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
@@ -1207,4 +1216,65 @@ def test_child_waits_for_the_retry_of_its_parent() -> None:
         queue_status={"in_process": []},
         tasks=[],
         jobs_to_create=[ARTIFACT_DA],
+    )
+    dataset_backfill_plan.run()
+
+    assert process_next_job(processing_graph=PROCESSING_GRAPH_TWO_STEPS)["type"] == STEP_DA
+    assert process_next_job(processing_graph=PROCESSING_GRAPH_TWO_STEPS)["type"] == STEP_DB
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS),
+        cache_status={"up_to_date": [ARTIFACT_DA, ARTIFACT_DB]},
+        queue_status={"in_process": []},
+        tasks=[],
+    )
+
+
+def test_child_is_retried_when_its_parent_was_computed_before_its_error() -> None:
+    # the parent finished while the child was running: the parent is older than the error of the child, and its job
+    # did not create a new job for the child
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    put_cache(
+        step=STEP_DB,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+    )
+
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS),
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DB], "up_to_date": [ARTIFACT_DA]},
+        queue_status={"in_process": []},
+        tasks=[],
+        jobs_to_create=[ARTIFACT_DB],
+    )
+
+
+def test_grandchild_waits_for_its_parent_with_the_same_error() -> None:
+    # PROCESSING_GRAPH_GENEALOGY: DC is the child of DA and DB, DD is the child of DB and DC
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=REVISION_NAME)
+    put_cache(step=STEP_DB, dataset=DATASET_NAME, revision=REVISION_NAME)
+    for step in [STEP_DC, STEP_DD]:
+        put_cache(
+            step=step,
+            dataset=DATASET_NAME,
+            revision=REVISION_NAME,
+            error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+        )
+
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_GENEALOGY)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        cache_status={"cache_is_error_to_retry": [ARTIFACT_DC, ARTIFACT_DD], "up_to_date": [ARTIFACT_DA, ARTIFACT_DB]},
+        queue_status={"in_process": []},
+        tasks=[],
+        jobs_to_create=[ARTIFACT_DC],
+    )
+    dataset_backfill_plan.run()
+
+    process_all_jobs(processing_graph=PROCESSING_GRAPH_GENEALOGY)
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=get_dataset_backfill_plan(processing_graph=PROCESSING_GRAPH_GENEALOGY),
+        cache_status={"up_to_date": [ARTIFACT_DA, ARTIFACT_DB, ARTIFACT_DC, ARTIFACT_DD]},
+        queue_status={"in_process": []},
+        tasks=[],
     )

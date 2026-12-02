@@ -54,6 +54,7 @@ TAG_NFAA_SYNONYMS = [TAG_NFAA_CONTENT, "nsfw", "porn", "hentai", "inappropriate"
 DEFAULT_MAX_FAILED_RUNS = 3
 EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE = "JobManagerExceededMaximumMemoryError"
 LARGE_MAX_FAILED_RUNS = 30  # for errors that should not be permanent
+PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE = "PreviousStepStillProcessingError"
 MAX_FAILED_RUNS_PER_ERROR_CODE = {
     # default
     "RetryableConfigNamesError": DEFAULT_MAX_FAILED_RUNS,
@@ -66,9 +67,16 @@ MAX_FAILED_RUNS_PER_ERROR_CODE = {
     "CreateCommitError": LARGE_MAX_FAILED_RUNS,
     "HfHubError": LARGE_MAX_FAILED_RUNS,
     "LockedDatasetTimeoutError": LARGE_MAX_FAILED_RUNS,
-    "PreviousStepStillProcessingError": LARGE_MAX_FAILED_RUNS,
+    PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE: LARGE_MAX_FAILED_RUNS,
 }
-ERROR_CODES_TO_RETRY = list(MAX_FAILED_RUNS_PER_ERROR_CODE.keys())
+# The errors that make the backfill-retryable-errors cron select a dataset. PreviousStepStillProcessingError is not a
+# failure of the job: the job of the parent creates the job of the child when it finishes. If the parent finished
+# before the error of the child, no job of the parent creates it again: only the full backfill cron retries the child.
+ERROR_CODES_TO_RETRY = [
+    error_code
+    for error_code in MAX_FAILED_RUNS_PER_ERROR_CODE
+    if error_code != PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE
+]
 
 # Arrays are not immutable, we have to take care of not modifying them
 # Anyway: in all this file, we allow constant reassignment (no use of Final)
