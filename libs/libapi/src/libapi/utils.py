@@ -17,8 +17,11 @@ from libcommon.exceptions import (
     DatasetGenerationCastError,
     DatasetGenerationError,
     EmptyDatasetError,
+    FeaturesError,
     FileFormatMismatchBetweenSplitsError,
     PreviousStepStillProcessingError,
+    RowsPostProcessingError,
+    StreamingRowsError,
 )
 from libcommon.operations import update_dataset
 from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
@@ -97,8 +100,11 @@ STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
             DatasetGenerationCastError,
             DatasetGenerationError,
             EmptyDatasetError,
+            FeaturesError,
             FileFormatMismatchBetweenSplitsError,
             PreviousStepStillProcessingError,
+            RowsPostProcessingError,
+            StreamingRowsError,
         )
     )
 }
@@ -197,6 +203,8 @@ def try_backfill_dataset_then_raise(
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
+    if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
+        raise ResponseNotFoundError("Not found.")
     logging.debug("No pending job that could create the expected cache entry")
     if has_some_cache(dataset=dataset):
         logging.debug(
@@ -255,10 +263,8 @@ def get_cache_entry_from_step(
         `CacheEntry`: the cached record
     """
     try:
-        return get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
+        cache_entry = get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
     except CachedArtifactNotFoundError:
-        if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
-            raise ResponseNotFoundError("Not found.")
         try_backfill_dataset_then_raise(
             processing_step_name=processing_step_name,
             dataset=dataset,
@@ -268,6 +274,18 @@ def get_cache_entry_from_step(
             hf_token=hf_token,
             storage_clients=storage_clients,
         )
+    if (
+        processing_step_name == "dataset-split-names"
+        and cache_entry["http_status"] == HTTPStatus.OK
+        and not cache_entry["content"].get("splits")
+        and cache_entry["content"].get("pending")
+        and cache_entry["content"].get("failed")
+    ):
+        # The Hub shows the first config with split names, else the first pending one. The config that got the
+        # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
+        # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
+        promote_preview_jobs_on_demand(dataset=dataset)
+    return cache_entry
 
 
 Endpoint = Callable[[Request], Coroutine[Any, Any, Response]]

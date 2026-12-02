@@ -44,7 +44,11 @@ def test_real_cloudfront(monkeypatch: pytest.MonkeyPatch) -> None:
         os.environ.get("S3_USE_IRSA") == "true" and os.environ.get("AWS_ACCESS_KEY_ID")
     )
     if not has_s3_credentials or not url_signer:
-        pytest.skip("the S3 and/or CloudFront credentials are not set in environment variables, so we skip the test")
+        message = "the S3 and/or CloudFront credentials are not set in environment variables"
+        # the CI job sets S3_USE_IRSA: a missing secret or role must fail it, not skip its only test
+        if os.environ.get("S3_USE_IRSA") == "true":
+            pytest.fail(message)
+        pytest.skip(f"{message}, so we skip the test")
 
     storage_client = StorageClient(
         protocol=assets_config.storage_protocol,

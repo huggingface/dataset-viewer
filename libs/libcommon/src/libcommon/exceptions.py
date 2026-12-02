@@ -102,6 +102,7 @@ CacheableErrorCode = Literal[
     "JobManagerCrashedError",
     "JobManagerExceededMaximumDurationError",
     "JobManagerExceededMaximumMemoryError",
+    "JobManagerTerminatedError",
     "LockedDatasetTimeoutError",
     "MissingSpawningTokenError",
     "NoSupportedFeaturesError",
@@ -132,6 +133,7 @@ CacheableErrorCode = Literal[
     "TooLongColumnNameError",
     "TooManyColumnsError",
     "UnexpectedError",
+    "UnreadableParquetFileError",
 ]
 
 
@@ -278,7 +280,7 @@ class FeaturesError(CacheableError):
     """The features could not be fetched."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "FeaturesError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "FeaturesError", cause, True)
 
 
 class FeaturesResponseEmptyError(CacheableError):
@@ -337,6 +339,19 @@ class JobManagerExceededMaximumDurationError(CacheableError):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             code="JobManagerExceededMaximumDurationError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class JobManagerTerminatedError(CacheableError):
+    """The worker was restarted (SIGTERM, for example on a deploy) while it ran the job."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="JobManagerTerminatedError",
             cause=cause,
             disclose_cause=False,
         )
@@ -451,7 +466,7 @@ class RowsPostProcessingError(CacheableError):
     """The rows could not be post-processed successfully."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "RowsPostProcessingError", cause, False)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "RowsPostProcessingError", cause, False)
 
 
 class SplitsNamesError(CacheableError):
@@ -505,7 +520,7 @@ class StreamingRowsError(CacheableError):
     """The rows could not be fetched in streaming mode."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "StreamingRowsError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "StreamingRowsError", cause, True)
 
 
 class TooBigContentError(CacheableError):
@@ -560,6 +575,13 @@ class UnexpectedError(CacheableError):
             disclose_cause=False,
         )
         logging.error(message, exc_info=cause)
+
+
+class UnreadableParquetFileError(CacheableError):
+    """A parquet file is corrupt, or uses a feature that the viewer does not support."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "UnreadableParquetFileError", cause, True)
 
 
 class DatasetWithScriptNotSupportedError(CacheableError):

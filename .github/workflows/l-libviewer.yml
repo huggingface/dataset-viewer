@@ -81,4 +81,4 @@ jobs:
       - name: Build libviewer
         run: poetry run maturin develop
       - name: Run unit tests
-        run: poetry run python -m pytest -sv libviewer/tests
+        run: poetry run python -m pytest -sv libviewer/tests tests/test_scan_size_limit.py

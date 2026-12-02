@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Optional
 from unittest.mock import patch
 
+import httpx2 as httpx
 import pytest
 from libcommon.dtos import Priority
 from libcommon.exceptions import CustomError
@@ -90,6 +91,30 @@ def test_compute_too_many_configs(
             else:
                 assert job_runner.compute() is not None
     job_runner.post_compute()
+
+
+@pytest.mark.parametrize(
+    "error,error_code",
+    [
+        (TimeoutError("The read operation timed out"), "RetryableConfigNamesError"),
+        (httpx.ReadTimeout("The read operation timed out"), "RetryableConfigNamesError"),
+        (RuntimeError("unexpected"), "ConfigNamesError"),
+    ],
+)
+def test_compute_transient_errors_are_retryable(
+    app_config: AppConfig, get_job_runner: GetJobRunner, error: Exception, error_code: str
+) -> None:
+    job_runner = get_job_runner("dataset", app_config)
+
+    job_runner.pre_compute()
+    with (
+        patch("worker.job_runners.dataset.config_names.get_dataset_config_names", side_effect=error),
+        pytest.raises(CustomError) as exc_info,
+    ):
+        list(job_runner.compute())
+    job_runner.post_compute()
+
+    assert exc_info.value.code == error_code
 
 
 @pytest.mark.parametrize(

@@ -92,16 +92,19 @@ def process_payload(
         delete_dataset(dataset=dataset, storage_clients=storage_clients)
     elif event in ["add", "update", "move"]:
         updated_refs = payload.get("updatedRefs") or []
-        if (
-            event == "update"
-            and updated_refs
-            and all(updated_ref.get("ref", "").startswith("refs/convert/") for updated_ref in updated_refs)
-        ):
-            # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
-            # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
-            logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
-            return None
         revision = payload["repo"].get("headSha")
+        # the workers write the refs/convert/* branches: deleting and recomputing the dataset on these webhooks
+        # deletes the branch while a worker commits to it, and concurrent deletions fail on the Hub
+        only_convert_refs = (
+            event == "update"
+            and bool(updated_refs)
+            and all((updated_ref.get("ref") or "").startswith("refs/convert/") for updated_ref in updated_refs)
+        )
+        if only_convert_refs:
+            if revision is None or get_current_revision(dataset) == revision:
+                logging.info(f"Webhook for {dataset} only updates refs/convert/* branches - skipping update.")
+                return None
+            logging.info(f"Webhook for {dataset} only updates refs/convert/* branches, but main moved - updating.")
         if (
             event == "update"
             and get_current_revision(dataset) == revision
@@ -142,8 +145,9 @@ def process_payload(
                 return None
             except Exception as err:
                 logging.error(f"smart_update_dataset failed with {type(err).__name__}: {err}")
-        delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
-        # ^ delete the old contents (cache + jobs + assets) to avoid mixed content
+        if not only_convert_refs:
+            delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
+            # ^ delete the old contents (cache + jobs + assets) to avoid mixed content
         update_dataset(
             dataset=new_dataset,
             priority=Priority.NORMAL,

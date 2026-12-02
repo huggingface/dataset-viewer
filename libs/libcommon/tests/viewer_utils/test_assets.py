@@ -1,6 +1,7 @@
 import gc
 import os.path
 import threading
+import weakref
 from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
@@ -362,6 +363,47 @@ def test_create_mesh_thumbnail_frees_the_render_memory(
         storage_client=storage_client_with_url_preparator,
     )
     assert calls[-2:] == ["gc.collect", "malloc_trim"]
+
+
+def test_create_mesh_thumbnail_frees_the_memory_of_a_failed_render(
+    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scene of a render that fails is freed before the trim, and not only when the exception is dropped."""
+
+    class Scene:
+        pass
+
+    scene = Scene()
+    scene_ref = weakref.ref(scene)
+    alive_at_collect: list[bool] = []
+
+    def failing_render(trimesh_scene: Scene, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("the render failed")
+
+    def collect() -> int:
+        alive_at_collect.append(scene_ref() is not None)
+        return 0
+
+    def load_mesh() -> Scene:
+        nonlocal scene
+        loaded, scene = scene, None  # type: ignore[assignment]
+        return loaded
+
+    monkeypatch.setattr(asset_module, "_render_trimesh_scene_to_png", failing_render)
+    monkeypatch.setattr(gc, "collect", collect)
+    with pytest.raises(RuntimeError, match="the render failed"):
+        create_mesh_thumbnail(
+            dataset=MESH_DATASET,
+            revision=DEFAULT_REVISION,
+            config=MESH_CONFIG,
+            split=MESH_SPLIT,
+            row_idx=MESH_ROW_IDX,
+            column=DEFAULT_COLUMN_NAME,
+            filename="mesh.glb",
+            load_mesh=load_mesh,  # type: ignore[arg-type]
+            storage_client=storage_client_with_url_preparator,
+        )
+    assert alive_at_collect == [False]
 
 
 def test_create_mesh_thumbnail_skips_unsupported_geometry(

@@ -30,8 +30,11 @@ from pymongoarrow.api import Schema, find_pandas_all
 from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DEFAULT_DIFFICULTY_MIN,
+    PREVIEW_JOB_TYPES,
     QUEUE_COLLECTION_JOBS,
     QUEUE_MONGOENGINE_ALIAS,
+    QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS,
+    QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME,
     QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS,
     QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER,
     QUEUE_STARTED_JOB_UNICITY_INDEX_NAME,
@@ -194,6 +197,9 @@ class JobDocument(Document):
             # already have a started job are skipped by the index bounds instead of being walked key by key.
             # It also serves the distinct() on namespace with a DISTINCT_SCAN.
             ("priority", "status", "worker_size", "namespace", "created_at", "dataset"),
+            # The same with type before namespace, for the jobs of the preview path (see
+            # _get_oldest_waiting_job_of_random_namespace); hinted by name.
+            {"fields": QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS, "name": QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME},
             ("priority", "status", "created_at", "difficulty", "dataset", "namespace"),
             ("priority", "status", "type", "namespace", "unicity_id", "created_at", "-difficulty"),
             ("status", "type"),
@@ -592,33 +598,72 @@ class Queue:
         namespaces: list[str],
         priority: Priority,
         filters: JobQueryFilters,
+        preview_namespaces: set[str],
         excluded_unicity_ids: Optional[set[str]] = None,
     ) -> Optional[JobDocument]:
-        """Get the oldest waiting job of a namespace picked at random, for a worker size.
+        """Get the oldest waiting job of a namespace picked at random, for a worker size, a preview job first.
 
-        The namespaces come from a list that can be a few seconds old: a picked namespace can have no waiting job
-        anymore. A few namespaces are tried, then the oldest waiting job among all the other ones is returned.
+        First, a few of the namespaces that have a waiting job of the preview path (PREVIEW_JOB_TYPES) are tried,
+        with the type restriction. Only these picked namespaces are queried: the planner merges the created_at ordered
+        scans of at most 200 (namespace, type) ranges, and beyond it sorts all the waiting preview jobs in memory.
+        Then, without the type restriction, a few namespaces are tried, then the oldest waiting job among all the other
+        ones is returned. The namespaces are the same in both passes: a namespace with many preview jobs gets no more
+        workers, only the order of the jobs of the candidate namespaces changes.
+
+        The namespaces come from lists that can be a few seconds old: a picked namespace can have no waiting job
+        anymore.
         """
+        unicity_filter: dict[str, Any] = {"unicity_id__nin": excluded_unicity_ids} if excluded_unicity_ids else {}
+        preview_candidates = [namespace for namespace in namespaces if namespace in preview_namespaces]
+        preview_picks = min(NAMESPACE_RANDOM_PICKS, len(preview_candidates))
+        picked_preview_namespaces = random.sample(preview_candidates, k=preview_picks)  # nosec
         picked_namespaces = random.sample(namespaces, k=min(NAMESPACE_RANDOM_PICKS, len(namespaces)))  # nosec
         other_namespaces = list(set(namespaces).difference(picked_namespaces))
-        namespace_filters: list[dict[str, Any]] = [{"namespace": namespace} for namespace in picked_namespaces]
+        queries: list[tuple[dict[str, Any], str]] = [
+            ({"namespace": namespace, "type__in": PREVIEW_JOB_TYPES}, QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME)
+            for namespace in picked_preview_namespaces
+        ] + [({"namespace": namespace}, NEXT_WAITING_JOB_BY_NAMESPACE_INDEX) for namespace in picked_namespaces]
         if other_namespaces:
-            namespace_filters.append({"namespace__in": other_namespaces})
-        for namespace_filter in namespace_filters:
-            if excluded_unicity_ids:
-                namespace_filter["unicity_id__nin"] = excluded_unicity_ids
+            queries.append(({"namespace__in": other_namespaces}, NEXT_WAITING_JOB_BY_NAMESPACE_INDEX))
+        for query, index_hint in queries:
             with StepProfiler("queue.start_job", "next_waiting_job"):
                 next_waiting_job = (
-                    JobDocument.objects(status=Status.WAITING, priority=priority, **namespace_filter, **filters)
+                    JobDocument.objects(status=Status.WAITING, priority=priority, **query, **unicity_filter, **filters)
                     .order_by("+created_at")
                     .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
-                    .hint(NEXT_WAITING_JOB_BY_NAMESPACE_INDEX)
+                    .hint(index_hint)
                     .no_cache()
                     .first()
                 )
             if next_waiting_job is not None:
                 return next_waiting_job
         return None
+
+    def _get_waiting_namespaces(
+        self, priority: Priority, worker_size: WorkerSize, preview_only: bool = False
+    ) -> set[str]:
+        """List the namespaces with waiting jobs (of the preview path if preview_only), with a DISTINCT_SCAN.
+
+        The distinct command is used directly: the pymongo type stubs do not expose its hint option.
+        """
+        jobs_collection = JobDocument._get_collection()
+        query: dict[str, Any] = {
+            "priority": priority.value,
+            "status": Status.WAITING.value,
+            "worker_size": worker_size.value,
+        }
+        index_hint = NEXT_WAITING_JOB_BY_NAMESPACE_INDEX
+        if preview_only:
+            query["type"] = {"$in": PREVIEW_JOB_TYPES}
+            index_hint = QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME
+        return self._cached(
+            ("waiting_namespaces", priority, worker_size, preview_only),
+            lambda: set(
+                jobs_collection.database.command(
+                    {"distinct": jobs_collection.name, "key": "namespace", "query": query, "hint": index_hint}
+                )["values"]
+            ),
+        )
 
     def _get_next_waiting_job_for_priority(
         self,
@@ -636,6 +681,7 @@ class Queue:
 
         For a worker size, the job is the oldest one of a namespace picked at random among these namespaces, not the
         oldest one of all of them: else all the workers of the size pick the same job, and all but one fail to start it.
+        And among these namespaces, a job of the preview path (PREVIEW_JOB_TYPES) is picked before the other jobs.
 
         Args:
             priority (`Priority`): The priority of the job.
@@ -674,39 +720,26 @@ class Queue:
         logging.debug(f"Started job namespaces: {started_job_namespaces}")
 
         next_waiting_job: Optional[JobDocument] = None
-        waiting_namespaces: list[str] = []
+        waiting_namespaces: set[str] = set()
+        preview_namespaces: set[str] = set()
         if worker_size is not None:
             # With namespace__nin, the index is walked in created_at order and every key of an excluded namespace
             # is examined and discarded. A namespace with a huge backlog and one started job (e.g. 680k waiting
             # jobs) made each poll examine all its keys. Instead, list the namespaces that have waiting jobs
             # (a DISTINCT_SCAN: one key per namespace), keep those without started jobs, and query them with $in:
             # the index bounds then skip the excluded namespaces entirely.
-            # The distinct command is used directly: the pymongo type stubs do not expose its hint option.
-            jobs_collection = JobDocument._get_collection()
             with StepProfiler("queue.start_job", "waiting_namespaces"):
-                waiting_namespaces = self._cached(
-                    ("waiting_namespaces", priority, worker_size),
-                    lambda: cast(
-                        list[str],
-                        jobs_collection.database.command(
-                            {
-                                "distinct": jobs_collection.name,
-                                "key": "namespace",
-                                "query": {
-                                    "priority": priority.value,
-                                    "status": Status.WAITING.value,
-                                    "worker_size": worker_size.value,
-                                },
-                                "hint": NEXT_WAITING_JOB_BY_NAMESPACE_INDEX,
-                            }
-                        )["values"],
-                    ),
-                )
+                waiting_namespaces = self._get_waiting_namespaces(priority=priority, worker_size=worker_size)
             if not waiting_namespaces:
                 raise EmptyQueueError("no job available with the priority")
+            with StepProfiler("queue.start_job", "waiting_preview_namespaces"):
+                preview_namespaces = self._get_waiting_namespaces(
+                    priority=priority, worker_size=worker_size, preview_only=True
+                )
             excluded_namespaces = set(started_job_namespaces)
             next_waiting_job = self._get_oldest_waiting_job_of_random_namespace(
                 namespaces=[namespace for namespace in waiting_namespaces if namespace not in excluded_namespaces],
+                preview_namespaces=preview_namespaces,
                 priority=priority,
                 filters=filters,
             )
@@ -750,7 +783,6 @@ class Queue:
         descending_frequency_namespace_groups = [
             [item[0] for item in data] for (_, data) in groupby(descending_frequency_namespace_counts, itemgetter(1))
         ]
-        waiting_namespaces_set = set(waiting_namespaces)
         # maybe we could get rid of this loop
         while descending_frequency_namespace_groups:
             least_common_namespaces_group = descending_frequency_namespace_groups.pop()
@@ -758,8 +790,9 @@ class Queue:
             if worker_size is not None:
                 next_waiting_job = self._get_oldest_waiting_job_of_random_namespace(
                     namespaces=[
-                        namespace for namespace in least_common_namespaces_group if namespace in waiting_namespaces_set
+                        namespace for namespace in least_common_namespaces_group if namespace in waiting_namespaces
                     ],
+                    preview_namespaces=preview_namespaces,
                     priority=priority,
                     filters=filters,
                     excluded_unicity_ids=started_unicity_ids,
@@ -795,7 +828,8 @@ class Queue:
         - among the datasets that still have no started job.
         - if none, among the datasets that have the least started jobs:
           - ensuring that the unicity_id field is unique among the started jobs.
-        For a worker size, it's the oldest one of a namespace picked at random (see _get_next_waiting_job_for_priority).
+        For a worker size, it's the oldest one of a namespace picked at random, a job of the preview path first (see
+        _get_next_waiting_job_for_priority).
 
         Args:
             difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater or equal to this value are considered.
@@ -816,14 +850,18 @@ class Queue:
                 )
         raise EmptyQueueError("no job available")
 
-    def _start_newest_job_and_delete_others(self, job: JobDocument) -> JobDocument:
-        """Start a job (the newest one for unicity_id) and delete the other ones.
+    def _start_newest_job_and_delete_others(
+        self, job: JobDocument, difficulty_min: Optional[int] = None, difficulty_max: Optional[int] = None
+    ) -> JobDocument:
+        """Start a job (the newest one for unicity_id in the difficulty range) and delete the older ones.
 
         The job is started with one conditional update: only a waiting job can be started, and the unique index on
         the started jobs rejects a second started job for the same unicity_id.
 
         Args:
             job (`JobDocument`): the job to start
+            difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater than this value are started.
+            difficulty_max (`int`, *optional*): if not None, only jobs with a difficulty lower or equal to this value are started.
 
         Raises:
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id.
@@ -840,7 +878,11 @@ class Queue:
             try:
                 # most recently queued first: created_at can be inherited (PREVIEW_PATH)
                 started_job_son = collection.find_one_and_update(
-                    {"unicity_id": job.unicity_id, "status": Status.WAITING.value},
+                    JobDocument.objects(
+                        unicity_id=job.unicity_id,
+                        status=Status.WAITING,
+                        **_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max),
+                    )._query,
                     {"$set": {"status": Status.STARTED.value, "started_at": get_datetime()}},
                     sort=[("_id", DESCENDING)],
                     return_document=ReturnDocument.AFTER,  # type: ignore[arg-type]
@@ -898,7 +940,9 @@ class Queue:
         )
         logging.debug(f"job found: {next_waiting_job}")
         # ^ can raise EmptyQueueError
-        started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
+        started_job = self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        )
         return started_job.info()
 
     def start_job_of_revision(
@@ -952,7 +996,9 @@ class Queue:
             )
         if next_waiting_job is None:
             raise EmptyQueueError(f"no waiting job of types {job_types} for {dataset} at {revision}")
-        return self._start_newest_job_and_delete_others(job=next_waiting_job).info()
+        return self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        ).info()
 
     def get_job_with_id(self, job_id: str) -> JobDocument:
         """Get the job for a given job id.

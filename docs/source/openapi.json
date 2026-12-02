@@ -110,12 +110,14 @@
         },
         "required": false
       },
-      "X-Error-Code-500-first-rows": {
-        "description": "A string that identifies the underlying error for 500 on /first-rows. It's marked as required: false because the header can be missing on text-plain response.",
+      "X-Error-Code-500-rows": {
+        "description": "A string that identifies the underlying error for 500 on /rows, /search and /filter. It's marked as required: false because the header can be missing on text-plain response.",
         "schema": {
           "oneOf": [
             { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" },
-            { "$ref": "#/components/schemas/X-Error-Code-StreamingRowsError" }
+            {
+              "$ref": "#/components/schemas/X-Error-Code-TransformRowsProcessingError"
+            }
           ]
         },
         "required": false
@@ -134,30 +136,6 @@
         "schema": {
           "oneOf": [
             { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" }
-          ]
-        },
-        "required": false
-      },
-      "X-Error-Code-500-rows": {
-        "description": "A string that identifies the underlying error for 500 on /rows. It's marked as required: false because the header can be missing on text-plain response.",
-        "schema": {
-          "oneOf": [
-            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" },
-            {
-              "$ref": "#/components/schemas/X-Error-Code-RowsPostProcessingError"
-            }
-          ]
-        },
-        "required": false
-      },
-      "X-Error-Code-500-search": {
-        "description": "A string that identifies the underlying error for 500 on /search. It's marked as required: false because the header can be missing on text-plain response.",
-        "schema": {
-          "oneOf": [
-            { "$ref": "#/components/schemas/X-Error-Code-UnexpectedError" },
-            {
-              "$ref": "#/components/schemas/X-Error-Code-RowsPostProcessingError"
-            }
           ]
         },
         "required": false
@@ -209,6 +187,53 @@
             },
             {
               "$ref": "#/components/schemas/X-Error-Code-FileFormatMismatchBetweenSplitsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-ParquetSchemaMismatchError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-UnreadableParquetFileError"
+            }
+          ]
+        },
+        "required": true
+      },
+      "X-Error-Code-501-first-rows": {
+        "description": "A string that identifies the underlying error for 501 on /first-rows and /opt-in-out-urls.",
+        "schema": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetInBlockListError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetWithTooManyConfigsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-ConfigNamesError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DataFilesNotFoundError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationCastError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-DatasetGenerationError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-EmptyDatasetError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-FeaturesError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-FileFormatMismatchBetweenSplitsError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-RowsPostProcessingError"
+            },
+            {
+              "$ref": "#/components/schemas/X-Error-Code-StreamingRowsError"
             }
           ]
         },
@@ -1577,10 +1602,25 @@
         "const": "EmptyDatasetError",
         "description": "The dataset has no data."
       },
+      "X-Error-Code-FeaturesError": {
+        "type": "string",
+        "const": "FeaturesError",
+        "description": "The features (columns) could not be extracted from the dataset."
+      },
       "X-Error-Code-FileFormatMismatchBetweenSplitsError": {
         "type": "string",
         "const": "FileFormatMismatchBetweenSplitsError",
         "description": "The data files of the splits do not have the same format."
+      },
+      "X-Error-Code-ParquetSchemaMismatchError": {
+        "type": "string",
+        "const": "ParquetSchemaMismatchError",
+        "description": "The parquet files of the split do not match the features of the split."
+      },
+      "X-Error-Code-UnreadableParquetFileError": {
+        "type": "string",
+        "const": "UnreadableParquetFileError",
+        "description": "A parquet file of the split is corrupt, or uses a feature that the viewer does not support."
       },
       "X-Error-Code-PreviousStepStillProcessingError": {
         "type": "string",
@@ -1636,6 +1676,11 @@
         "type": "string",
         "const": "StreamingRowsError",
         "description": "The rows could not be fetched in streaming mode."
+      },
+      "X-Error-Code-TransformRowsProcessingError": {
+        "type": "string",
+        "const": "TransformRowsProcessingError",
+        "description": "The rows could not be post-processed successfully."
       },
       "X-Error-Code-UnexpectedError": {
         "type": "string",
@@ -2775,7 +2820,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-first-rows"
+                "$ref": "#/components/headers/X-Error-Code-500"
               }
             },
             "content": {
@@ -2784,42 +2829,6 @@
                   "$ref": "#/components/schemas/CustomError"
                 },
                 "examples": {
-                  "error in the dataset itself": {
-                    "summary": "An error while processing the dataset prevents the response to be created.",
-                    "description": "Try with https://datasets-server.huggingface.co/first-rows?dataset=allenai/atomic&config=atomic&split=train",
-                    "value": {
-                      "error": "Cannot load the dataset split (in streaming mode) to extract the first rows.",
-                      "cause_exception": "FileNotFoundError",
-                      "cause_message": "https://homes.cs.washington.edu/~msap/atomic/data/atomic_data.tgz",
-                      "cause_traceback": [
-                        "Traceback (most recent call last):\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 417, in _info\n    await _file_info(\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 837, in _file_info\n    r.raise_for_status()\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/aiohttp/client_reqrep.py\", line 1005, in raise_for_status\n    raise ClientResponseError(\n",
-                        "aiohttp.client_exceptions.ClientResponseError: 404, message='Not Found', url=URL('https://maartensap.com/atomic/data/atomic_data.tgz')\n",
-                        "\nThe above exception was the direct cause of the following exception:\n\n",
-                        "Traceback (most recent call last):\n",
-                        "  File \"/src/services/worker/src/worker/utils.py\", line 363, in get_rows_or_raise\n    return get_rows(\n",
-                        "  File \"/src/services/worker/src/worker/utils.py\", line 305, in decorator\n    return func(*args, **kwargs)\n",
-                        "  File \"/src/services/worker/src/worker/utils.py\", line 341, in get_rows\n    rows_plus_one = list(itertools.islice(ds, rows_max_number + 1))\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/iterable_dataset.py\", line 981, in __iter__\n    for key, example in ex_iterable:\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/iterable_dataset.py\", line 116, in __iter__\n    yield from self.generate_examples_fn(**self.kwargs)\n",
-                        "  File \"/tmp/modules-cache/datasets_modules/datasets/allenai/atomic/c0f0ec7d10713c41dfc87f0cf17f936b122d22e19216051217c99134d38f6d7b/atomic.py\", line 123, in _generate_examples\n    for path, f in files:\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 866, in __iter__\n    yield from self.generator(*self.args, **self.kwargs)\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 917, in _iter_from_urlpath\n    with xopen(urlpath, \"rb\", use_auth_token=use_auth_token) as f:\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 498, in xopen\n    file_obj = fsspec.open(file, mode=mode, *args, **kwargs).open()\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/core.py\", line 134, in open\n    return self.__enter__()\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/core.py\", line 102, in __enter__\n    f = self.fs.open(self.path, mode=mode)\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/spec.py\", line 1199, in open\n    f = self._open(\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 356, in _open\n    size = size or self.info(path, **kwargs)[\"size\"]\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 115, in wrapper\n    return sync(self.loop, func, *args, **kwargs)\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 100, in sync\n    raise return_result\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 55, in _runner\n    result[0] = await coro\n",
-                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 430, in _info\n    raise FileNotFoundError(url) from exc\n",
-                        "FileNotFoundError: https://homes.cs.washington.edu/~msap/atomic/data/atomic_data.tgz\n"
-                      ]
-                    }
-                  },
                   "unexpected error": {
                     "$ref": "#/components/examples/UnexpectedJsonError"
                   }
@@ -2868,7 +2877,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-501"
+                "$ref": "#/components/headers/X-Error-Code-501-first-rows"
               }
             },
             "content": {
@@ -2876,7 +2885,44 @@
                 "schema": {
                   "$ref": "#/components/schemas/CustomError"
                 },
-                "examples": {}
+                "examples": {
+                  "error in the dataset itself": {
+                    "summary": "An error while processing the dataset prevents the response to be created.",
+                    "description": "Try with https://datasets-server.huggingface.co/first-rows?dataset=allenai/atomic&config=atomic&split=train",
+                    "value": {
+                      "error": "Cannot load the dataset split (in streaming mode) to extract the first rows.",
+                      "cause_exception": "FileNotFoundError",
+                      "cause_message": "https://homes.cs.washington.edu/~msap/atomic/data/atomic_data.tgz",
+                      "cause_traceback": [
+                        "Traceback (most recent call last):\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 417, in _info\n    await _file_info(\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 837, in _file_info\n    r.raise_for_status()\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/aiohttp/client_reqrep.py\", line 1005, in raise_for_status\n    raise ClientResponseError(\n",
+                        "aiohttp.client_exceptions.ClientResponseError: 404, message='Not Found', url=URL('https://maartensap.com/atomic/data/atomic_data.tgz')\n",
+                        "\nThe above exception was the direct cause of the following exception:\n\n",
+                        "Traceback (most recent call last):\n",
+                        "  File \"/src/services/worker/src/worker/utils.py\", line 363, in get_rows_or_raise\n    return get_rows(\n",
+                        "  File \"/src/services/worker/src/worker/utils.py\", line 305, in decorator\n    return func(*args, **kwargs)\n",
+                        "  File \"/src/services/worker/src/worker/utils.py\", line 341, in get_rows\n    rows_plus_one = list(itertools.islice(ds, rows_max_number + 1))\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/iterable_dataset.py\", line 981, in __iter__\n    for key, example in ex_iterable:\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/iterable_dataset.py\", line 116, in __iter__\n    yield from self.generate_examples_fn(**self.kwargs)\n",
+                        "  File \"/tmp/modules-cache/datasets_modules/datasets/allenai/atomic/c0f0ec7d10713c41dfc87f0cf17f936b122d22e19216051217c99134d38f6d7b/atomic.py\", line 123, in _generate_examples\n    for path, f in files:\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 866, in __iter__\n    yield from self.generator(*self.args, **self.kwargs)\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 917, in _iter_from_urlpath\n    with xopen(urlpath, \"rb\", use_auth_token=use_auth_token) as f:\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/datasets/download/streaming_download_manager.py\", line 498, in xopen\n    file_obj = fsspec.open(file, mode=mode, *args, **kwargs).open()\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/core.py\", line 134, in open\n    return self.__enter__()\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/core.py\", line 102, in __enter__\n    f = self.fs.open(self.path, mode=mode)\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/spec.py\", line 1199, in open\n    f = self._open(\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 356, in _open\n    size = size or self.info(path, **kwargs)[\"size\"]\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 115, in wrapper\n    return sync(self.loop, func, *args, **kwargs)\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 100, in sync\n    raise return_result\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/asyn.py\", line 55, in _runner\n    result[0] = await coro\n",
+                        "  File \"/src/services/worker/.venv/lib/python3.9/site-packages/fsspec/implementations/http.py\", line 430, in _info\n    raise FileNotFoundError(url) from exc\n",
+                        "FileNotFoundError: https://homes.cs.washington.edu/~msap/atomic/data/atomic_data.tgz\n"
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
@@ -3618,7 +3664,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-search"
+                "$ref": "#/components/headers/X-Error-Code-500-rows"
               }
             },
             "content": {
@@ -4264,7 +4310,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-500-search"
+                "$ref": "#/components/headers/X-Error-Code-500-rows"
               }
             },
             "content": {
@@ -5837,7 +5883,7 @@
                 "$ref": "#/components/headers/Access-Control-Allow-Origin"
               },
               "X-Error-Code": {
-                "$ref": "#/components/headers/X-Error-Code-501"
+                "$ref": "#/components/headers/X-Error-Code-501-first-rows"
               }
             },
             "content": {

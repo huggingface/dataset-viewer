@@ -129,6 +129,36 @@ rename to README_old.md
 
 NO_TRAILING_NEWLINE_DIFF = "--- a/README.md\n+++ b/.gitattributes"
 
+README_AND_BINARY_FILE_DIFF = """
+diff --git a/README.md b/README.md
+index 6ea47cd..6ea47ce 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1 @@
+-# Dataset Card
++# Dataset Card for dataset
+diff --git a/data.bin b/data.bin
+index 6ea47cd..6ea47cf 100644
+Binary files a/data.bin and b/data.bin differ
+"""
+
+QUOTED_FILE_AND_README_DIFF = """
+diff --git "a/\\303\\251.csv" "b/\\303\\251.csv"
+index 6ea47cd..6ea47cf 100644
+--- "a/\\303\\251.csv"
++++ "b/\\303\\251.csv"
+@@ -1 +1 @@
+-0,foo
++0,bar
+diff --git a/README.md b/README.md
+index 6ea47cd..6ea47ce 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1 @@
+-# Dataset Card
++# Dataset Card for dataset
+"""
+
 
 def endless_diff(header: bytes, line: bytes = b"+" + b"x" * 1022 + b"\n") -> Iterator[bytes]:
     # a diff of a commit that changes a big text file stored in git: it never ends
@@ -174,6 +204,8 @@ def cache_mongo_resource_autouse(cache_mongo_resource: CacheMongoResource) -> Ca
         (RENAME_FILE_DIFF, {"train.csv"}),
         (RENAME_README_DIFF, {"README.md", "README_old.md"}),
         (NO_TRAILING_NEWLINE_DIFF, {"README.md", ".gitattributes"}),
+        (README_AND_BINARY_FILE_DIFF, {"README.md", "diff --git a/data.bin b/data.bin"}),
+        (QUOTED_FILE_AND_README_DIFF, {'diff --git "a/\\303\\251.csv" "b/\\303\\251.csv"'}),
     ],
 )
 def test_get_impacted_files_from_diff(diff: str, expected: set[str], chunk_size: int) -> None:
@@ -275,6 +307,15 @@ def test_rename_file() -> None:
             get_smart_dataset_update_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
 
 
+@pytest.mark.parametrize("diff", [README_AND_BINARY_FILE_DIFF, QUOTED_FILE_AND_README_DIFF])
+def test_file_with_no_name_in_the_diff(diff: str) -> None:
+    # a binary file stored in git, or a file with a non-ASCII name: raise
+    put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=OTHER_REVISION_NAME)
+    with put_diff(diff), put_readme(None):
+        with pytest.raises(SmartUpdateImpossibleBecauseOfUpdatedFiles):
+            get_smart_dataset_update_plan(processing_graph=PROCESSING_GRAPH_TWO_STEPS)
+
+
 def test_huge_data_diff() -> None:
     # Commit that changes a big text file stored in git: raise without reading the whole diff
     put_cache(step=STEP_DA, dataset=DATASET_NAME, revision=OTHER_REVISION_NAME)
@@ -302,7 +343,8 @@ def test_huge_diff_from_the_hub_is_streamed() -> None:
             yield chunk
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/api/datasets/{DATASET_NAME}/compare/{REVISION_NAME}^..{REVISION_NAME}"
+        # a push can contain several commits: the diff must cover all of them, from the cached revision
+        assert request.url.path == f"/api/datasets/{DATASET_NAME}/compare/{OTHER_REVISION_NAME}..{REVISION_NAME}"
         return httpx.Response(200, content=stream())
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:

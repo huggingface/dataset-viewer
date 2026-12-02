@@ -12,7 +12,7 @@ import libviewer as lv
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset, Image, concatenate_datasets
+from datasets import Dataset, Features, Image, List, Value, concatenate_datasets
 from datasets.table import embed_table_storage
 from fsspec import AbstractFileSystem
 
@@ -23,7 +23,9 @@ from libcommon.parquet_utils import (
     RowsIndex,
     SchemaMismatchError,
     TooBigRows,
+    UnreadableParquetError,
     extract_split_directory_from_parquet_url,
+    features_from_arrow_schema,
     get_num_parquet_files_to_process,
     get_split_parquet_files,
     parquet_export_is_partial,
@@ -474,6 +476,8 @@ async def test_rows_index_query_with_too_big_rows(
     # test the same with page pruning API
     with pytest.raises(TooBigRows):
         await index.query_libviewer_index(offset=0, length=2)
+    with pytest.raises(TooBigRows):
+        await index.scan_size(offset=0, length=2)
 
 
 @pytest.mark.anyio
@@ -519,6 +523,31 @@ async def test_indexer_schema_mismatch_error_libviewer(
     )
     with pytest.raises(SchemaMismatchError):
         await index.query_libviewer_index(offset=0, length=3)
+
+
+@pytest.mark.anyio
+async def test_rows_index_query_with_a_corrupt_parquet_file(
+    ds_sharded_fs: AbstractFileSystem,
+    dataset_sharded_with_config_parquet_metadata: dict[str, Any],
+    parquet_metadata_directory: StrPath,
+) -> None:
+    index = RowsIndex(
+        dataset="ds_sharded",
+        config="default",
+        split="train",
+        parquet_metadata_directory=parquet_metadata_directory,
+        hf_token="token",
+        max_scan_size=9999999999,
+        data_store=f"file://{ds_sharded_fs.local_root_dir}",
+    )
+    path = Path(ds_sharded_fs.local_root_dir) / "default/train/0000.parquet"
+    data = bytearray(path.read_bytes())
+    # the page header of the first column chunk follows the 4 bytes of the "PAR1" magic
+    data[4:20] = b"\xff" * 16
+    path.write_bytes(data)
+
+    with pytest.raises(UnreadableParquetError):
+        await index.query_libviewer_index(offset=0, length=2)
 
 
 @pytest.mark.parametrize(
@@ -640,3 +669,28 @@ def test_get_split_parquet_files() -> None:
     # a split the dataset does not have, like split=train on a dataset with only test
     with pytest.raises(EmptyParquetMetadataError):
         get_split_parquet_files([item("default", "test", "0000.parquet")], config="default", split="train")
+
+
+def test_features_from_arrow_schema_with_uuid(tmp_path: Path) -> None:
+    path = tmp_path / "0000.parquet"
+    # files written by other tools than datasets, like DuckDB or Spark, do not store the arrow schema
+    uuids = pa.array([b"0" * 16], type=pa.uuid())
+    table = pa.table(
+        {
+            "id": uuids,
+            "text": ["a"],
+            "row": pa.StructArray.from_arrays([uuids], names=["id"]),
+            "ids": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), uuids),
+        }
+    )
+    pq.write_table(table, path, store_schema=False)
+    features = features_from_arrow_schema(pq.read_schema(path))
+    assert features == Features(
+        {
+            "id": Value("fixed_size_binary[16]"),
+            "text": Value("string"),
+            "row": {"id": Value("fixed_size_binary[16]")},
+            "ids": List(Value("fixed_size_binary[16]")),
+        }
+    )
+    assert pq.read_table(path).cast(features.arrow_schema)["id"].to_pylist() == [b"0" * 16]

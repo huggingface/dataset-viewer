@@ -179,15 +179,16 @@ class WorkerExecutor:
     def sigterm_stop(self, web_app_executor: TCPExecutor) -> None:
         logging.error("Executor received SIGTERM")
         logging.error("Web app was not running" if not self.is_webapp_alive(web_app_executor) else "Reason unknown")
+        # The worker loop runs in its own session and never gets the SIGTERM: the "sigterm" file stops it before its
+        # next job, also when it is idle, else it would start a job that the SIGKILL interrupts.
+        with open(os.path.join(os.path.dirname(self.state_file_path), "sigterm"), "wb"):
+            pass
         # Mark the current job as terminated so kill_stuck_jobs() can identify SIGTERM-caused crashes
-        # and notify the worker loop process that sigterm was received so it can stop with a "sigterm" file
         worker_state = self.get_state()
         if worker_state and worker_state["current_job_info"]:
             job_id = worker_state["current_job_info"]["job_id"]
             try:
                 Queue().set_terminated(job_id=job_id)
-                with open(os.path.join(os.path.dirname(self.state_file_path), "sigterm"), "wb"):
-                    pass
                 logging.info("Marked job %s as terminated (SIGTERM received).", job_id)
             except Exception as error:
                 logging.warning("Failed to mark job %s as terminated: %s", job_id, error)
@@ -209,6 +210,7 @@ class WorkerExecutor:
                     return WorkerState(
                         current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
+                        results_saved=worker_state.get("results_saved", False),
                     )
             except (orjson.JSONDecodeError, KeyError) as err:
                 raise BadWorkerState(f"Failed to read worker state at {worker_state_file_path}") from err
@@ -232,12 +234,11 @@ class WorkerExecutor:
             job_runner = self.job_runner_factory.create_job_runner(job_info)
             job_manager = JobManager(job_info=job_info, app_config=self.app_config, job_runner=job_runner)
             if reason == "terminated":
-                message = (
-                    "Job has been terminated due to a temporary spike in resource usage and may be restarted later."
-                )
+                job_manager.set_terminated()
             else:
-                message = "Job manager crashed while running this job (missing heartbeats)."
-            job_manager.set_stuck(message=message, reason=reason)
+                job_manager.set_stuck(
+                    message="Job manager crashed while running this job (missing heartbeats).", reason=reason
+                )
             logging.info(f"Killing {reason} job. Job info = {job_info}")
 
     def kill_long_job(self, worker_loop_executor: OutputExecutor) -> None:
@@ -257,10 +258,18 @@ class WorkerExecutor:
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
                 finally:
-                    logging.info(f"Killing a long job. Job info = {long_job}")
                     job_runner = self.job_runner_factory.create_job_runner(long_job)
                     job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
-                    job_manager.set_exceeded_maximum_duration()
+                    # the loop can be killed after the job saved its result (eg. in finish_job), or the state can be
+                    # older than the end of the job: the result must not be overwritten with an error
+                    if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:
+                        logging.info(f"The long job is not started anymore. Job info = {long_job}")
+                    elif worker_state.get("results_saved"):
+                        logging.info(f"Finishing a long job that saved its result. Job info = {long_job}")
+                        job_manager.finish()
+                    else:
+                        logging.info(f"Killing a long job. Job info = {long_job}")
+                        job_manager.set_exceeded_maximum_duration()
 
     def _is_executor_alive(self, executor: Union[OutputExecutor, TCPExecutor], name: str) -> bool:
         """raise an error if the executor crashed"""

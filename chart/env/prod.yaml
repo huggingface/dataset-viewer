@@ -208,7 +208,7 @@ backfillRetryableErrors:
     level: "info"
   action: "backfill-retryable-errors"
   schedule: "0 */2 * * *"
-  # every 30 minutes
+  # every 2 hours
   nodeSelector:
     role-datasets-server: "true"
   tolerations:

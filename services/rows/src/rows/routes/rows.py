@@ -10,9 +10,11 @@ from fsspec.implementations.http import HTTPFileSystem
 from libapi.authentication import auth_check, get_auth_kind
 from libapi.exceptions import (
     ApiError,
+    ParquetSchemaMismatchError,
     ResponseNotFoundError,
     TooBigContentError,
     UnexpectedApiError,
+    UnreadableParquetFileError,
 )
 from libapi.request import (
     get_caller_debug_info,
@@ -30,7 +32,14 @@ from libapi.utils import (
     try_backfill_dataset_then_raise,
 )
 from libcommon.constants import CONFIG_PARQUET_METADATA_KIND
-from libcommon.parquet_utils import EmptyParquetMetadataError, RowsIndex, TooBigRows
+from libcommon.exceptions import NotSupportedError
+from libcommon.parquet_utils import (
+    EmptyParquetMetadataError,
+    RowsIndex,
+    SchemaMismatchError,
+    TooBigRows,
+    UnreadableParquetError,
+)
 from libcommon.prometheus import StepProfiler
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
 from libcommon.storage import StrPath
@@ -144,15 +153,12 @@ def create_rows_endpoint(
                         revision = rows_index.revision
                     with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
                         scan_size = await rows_index.scan_size(offset=offset, length=length)
-                    query_bytes = max(min(scan_size, max_arrow_data_in_memory), query_slot_bytes)
+                    query_bytes = max(scan_size, query_slot_bytes)
                     async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
                         with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
                             with StepProfiler(method="rows_endpoint", step="query the rows"):
-                                try:
-                                    # Some datasets have very long binary data that we truncate
-                                    pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
-                                except TooBigRows as err:
-                                    raise TooBigContentError(str(err)) from None
+                                # Some datasets have very long binary data that we truncate
+                                pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
                             record_arrow_bytes(tracked, pa_table.nbytes)
                             hold_at_least(pa_table.nbytes)
                             with StepProfiler(method="rows_endpoint", step="transform to a list"):
@@ -171,8 +177,19 @@ def create_rows_endpoint(
                                     num_rows_total=rows_index.num_rows_total,
                                     truncated_columns=truncated_columns,
                                 )
+                except TooBigRows as err:
+                    raise TooBigContentError(str(err)) from None
                 except EmptyParquetMetadataError:
                     raise ResponseNotFoundError("Not found.") from None
+                except UnreadableParquetError as err:
+                    raise UnreadableParquetFileError(
+                        "A parquet file of the split is corrupt, or uses a feature that the viewer does not support.",
+                        cause=err,
+                    ) from err
+                except SchemaMismatchError as err:
+                    raise ParquetSchemaMismatchError(
+                        "The parquet files of the split do not match the features of the split.", cause=err
+                    ) from err
                 except CachedArtifactNotFoundError:
                     with StepProfiler(method="rows_endpoint", step="try backfill dataset"):
                         try_backfill_dataset_then_raise(
@@ -198,9 +215,15 @@ def create_rows_endpoint(
                     revision=revision,
                 )
             except Exception as e:
-                error = e if isinstance(e, ApiError) else UnexpectedApiError("Unexpected error.", e)
-                # the scan size only depends on the parquet files, so a retry gets the same error
-                max_age = max_age_long if isinstance(error, TooBigContentError) else max_age_short
+                error = (
+                    e if isinstance(e, (ApiError, NotSupportedError)) else UnexpectedApiError("Unexpected error.", e)
+                )
+                # these errors only depend on the parquet files, so a retry gets the same error
+                max_age = (
+                    max_age_long
+                    if isinstance(error, (TooBigContentError, UnreadableParquetFileError, ParquetSchemaMismatchError))
+                    else max_age_short
+                )
                 with StepProfiler(method="rows_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age, revision=revision)
 

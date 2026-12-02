@@ -3,6 +3,7 @@
 
 import logging
 import posixpath
+import random
 import threading
 import zipfile
 from collections import Counter
@@ -38,7 +39,7 @@ def get_filetypes(siblings: list[RepoSibling]) -> list[Filetype]:
 
 
 # Listing the archives must never take the whole job to the 40-minute maximum duration: after this budget, the
-# job returns the counts of the archives listed so far, and sets the progress to the share of archives listed.
+# job estimates the counts from the archives listed so far, and sets the progress to the share of archives listed.
 ARCHIVES_LISTING_TIME_BUDGET_SECONDS = 300
 ARCHIVES_LISTING_MAX_WORKERS = 8
 # One range request at the end of the archive gets the end of central directory record and, most of the time, the
@@ -86,7 +87,7 @@ def count_extensions_in_archives(
     if not_done:
         logging.warning(
             f"Listed {len(done)} of {len(paths)} archives in {time_budget_seconds}s. "
-            "The file types are counted from the archives listed so far."
+            "The file types are estimated from the archives listed so far."
         )
     counter = Counter[FileExtensionTuple]()
     for future in futures:
@@ -106,13 +107,16 @@ def get_filetypes_from_archives(
         return [], 1.0
     fs = HfFileSystem(endpoint=hf_endpoint, token=hf_token, skip_instance_cache=True)
     repo_path = f"datasets/{dataset}@{revision}" if revision else f"datasets/{dataset}"
-    counter, num_listed = count_extensions_in_archives(
-        fs=fs, paths=[f"{repo_path}/{archive_filename}" for archive_filename in archive_filenames]
-    )
+    paths = [f"{repo_path}/{archive_filename}" for archive_filename in archive_filenames]
+    # after the time budget, the archives listed are a random sample of all the archives (not only the first
+    # directories), and their counts are scaled up to estimate the counts of all the archives
+    random.Random(dataset).shuffle(paths)  # nosec B311
+    counter, num_listed = count_extensions_in_archives(fs=fs, paths=paths)
+    scale = len(paths) / num_listed if num_listed else 0
     filetypes = [
-        Filetype(extension=extension, count=v, archived_in=archived_in)
+        Filetype(extension=extension, count=round(v * scale), archived_in=archived_in)
         if archived_in
-        else Filetype(extension=extension, count=v)
+        else Filetype(extension=extension, count=round(v * scale))
         for (extension, archived_in), v in counter.items()
     ]
     return filetypes, num_listed / len(archive_filenames)

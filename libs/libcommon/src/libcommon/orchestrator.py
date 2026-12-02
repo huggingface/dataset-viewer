@@ -7,10 +7,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
 
+import httpx2
 import pandas as pd
 from bson import ObjectId
 from huggingface_hub import DatasetCard, HfApi, HfFileSystem, get_session
@@ -24,6 +26,8 @@ from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
+    PREVIEW_JOB_TYPES,
+    PREVIEW_PATH,
     SPLIT_HAS_PREVIEW_KIND,
     YAML_FIELDS_TO_CHECK,
 )
@@ -54,17 +58,14 @@ from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
 
-# (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
-# (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
-# (e.g. config-info, config-parquet-metadata) join the back as before.
-# The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
-PREVIEW_PATH = {
-    ("dataset-init", DATASET_CONFIG_NAMES_KIND),
-    (DATASET_CONFIG_NAMES_KIND, CONFIG_SPLIT_NAMES_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
-}
-PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
+HUB_DEFAULT_SPLITS = ["train", "validation", "test"]
+
+
+def order_split_names(split_names: list[str]) -> list[str]:
+    """Order the split names as the Hub does: train, validation, test when they are all in this set, else unchanged."""
+    ordered = [split for split in HUB_DEFAULT_SPLITS if split in split_names]
+    return ordered if len(ordered) == len(split_names) else split_names
+
 
 # TODO: clean dangling cache entries
 
@@ -259,13 +260,13 @@ def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> Ta
         HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
     except (RevisionNotFoundError, RepositoryNotFoundError):
         return TasksStatistics(num_deleted_ref_branches=0)
-    except HfHubHTTPError as err:
-        if err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+    except (HfHubHTTPError, httpx2.TransportError) as err:
+        if isinstance(err, HfHubHTTPError) and err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
             raise
         # a leftover branch does not prevent the recomputation (the parquet conversion deletes the stale files, and
         # nothing writes to refs/convert/duckdb anymore), and the Hub returns 500s for about an hour after a
         # concurrent deletion left a lock on the ref
-        logging.warning(f"Could not delete the {branch} branch of {dataset}: {err}")
+        logging.warning(f"Could not delete the {branch} branch of {dataset}: {type(err).__name__} {err}")
         return TasksStatistics(num_deleted_ref_branches=0)
     return TasksStatistics(num_deleted_ref_branches=1)
 
@@ -490,6 +491,7 @@ class AfterJobPlan(Plan):
     revision: str = field(init=False)
     priority: Priority = field(init=False)
     queue_place_kept_for: set[str] = field(init=False, default_factory=set)
+    fan_out_priority_given_to: set[str] = field(init=False, default_factory=set)
     min_difficulties: dict[tuple[str, Optional[str], Optional[str]], int] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -582,7 +584,7 @@ class AfterJobPlan(Plan):
                             name_field="config",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
                 for config_name in config_names:
-                    self.update(next_processing_step, config_name, None, cached_job["kind"])
+                    self.update(next_processing_step, config_name, None, cached_job["kind"], fan_out=True)
             elif cached_job_input_type == "config" and next_processing_step.input_type == "split":
                 # going to lower level (fan-out), one job is expected per split, we need the list of splits
                 # C -> S
@@ -595,8 +597,11 @@ class AfterJobPlan(Plan):
                             names_field="splits",
                             name_field="split",
                         )  # Note that we use the cached content even the revision is different (ie. maybe obsolete)
+                    split_names = order_split_names(split_names)
                 for split_name in split_names:
-                    self.update(next_processing_step, cached_job["config"], split_name, cached_job["kind"])
+                    self.update(
+                        next_processing_step, cached_job["config"], split_name, cached_job["kind"], fan_out=True
+                    )
             else:
                 raise NotImplementedError(
                     f"Unsupported input types: {cached_job_input_type} -> {next_processing_step.input_type}"
@@ -616,6 +621,7 @@ class AfterJobPlan(Plan):
         config: Optional[str],
         split: Optional[str],
         parent_kind: str,
+        fan_out: bool = False,
     ) -> None:
         # ignore if job was done using a shortcut
         job_key = get_shortcut_job_key(
@@ -644,18 +650,36 @@ class AfterJobPlan(Plan):
         )
         ok_jobs_mask = jobs_mask & (self.pending_jobs_df["revision"] == self.revision)
         job_type = next_processing_step.job_type
-        keep_queue_place = (parent_kind, job_type) in PREVIEW_PATH and job_type not in self.queue_place_kept_for
+        on_preview_path = (parent_kind, job_type) in PREVIEW_PATH
+        keep_queue_place = on_preview_path and job_type not in self.queue_place_kept_for
+        if keep_queue_place:
+            self.queue_place_kept_for.add(job_type)
+        is_first_fan_out_child = job_type not in self.fan_out_priority_given_to
+        if fan_out:
+            self.fan_out_priority_given_to.add(job_type)
+        if fan_out and not is_first_fan_out_child:
+            # the Hub needs one config and one split to show a preview: the other ones don't hold the workers
+            priority = Priority.LOW
+        elif self.priority == Priority.HIGH and self.job_info["type"] in PREVIEW_JOB_TYPES and not on_preview_path:
+            # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+            priority = Priority.NORMAL
+        else:
+            priority = self.priority
+        first_ok_job = ok_jobs_mask.idxmax() if ok_jobs_mask.any() else None
         # dataset-config-names also triggers dataset-split-names, so it is usually already waiting at the back of the
         # line when split names finishes. Such a waiting job stays in pending_jobs_df, to be deleted, and is replaced
-        # by one that keeps the queue place. A started job is left alone.
+        # by one that keeps the queue place. A started job is left alone, and so is a waiting job of a higher
+        # priority (e.g. the one of the first config, when a LOW config finishes): it will read all the split names.
         replace_waiting_job = (
             keep_queue_place
-            and ok_jobs_mask.any()
-            and self.pending_jobs_df.at[ok_jobs_mask.idxmax(), "status"] == Status.WAITING.value
+            and first_ok_job is not None
+            and self.pending_jobs_df.at[first_ok_job, "status"] == Status.WAITING.value
+            # the priority column is an ordered categorical (LOW < NORMAL < HIGH)
+            and (self.pending_jobs_df["priority"] <= priority.value).at[first_ok_job]
         )
-        if ok_jobs_mask.any() and not replace_waiting_job:
+        if first_ok_job is not None and not replace_waiting_job:
             # remove the first ok job for the list, and keep the others to delete them later
-            self.pending_jobs_df.drop(ok_jobs_mask.idxmax(), inplace=True)
+            self.pending_jobs_df.drop(first_ok_job, inplace=True)
         else:
             # no pending job for the current processing step
             difficulty = next_processing_step.difficulty
@@ -674,18 +698,12 @@ class AfterJobPlan(Plan):
                     "split": split,
                     "revision": self.revision,
                 },
-                # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
-                "priority": Priority.NORMAL
-                if self.priority == Priority.HIGH
-                and self.job_info["type"] in PREVIEW_JOB_TYPES
-                and (parent_kind, job_type) not in PREVIEW_PATH
-                else self.priority,
+                "priority": priority,
                 "difficulty": difficulty,
                 "started_at": None,
                 "first_job_created_at": self.job_info.get("first_job_created_at"),
             }
             if keep_queue_place:
-                self.queue_place_kept_for.add(job_type)
                 self.job_infos_to_create[job_key]["created_at"] = self.job_info.get("created_at")
 
 
@@ -1060,11 +1078,21 @@ def get_impacted_files_from_diff(diff_chunks: Iterable[bytes]) -> set[str]:
         `set[str]`: the impacted files
     """
     impacted_files: set[str] = set()
+    unparsed_header: Optional[bytes] = None
     for line in _iter_diff_lines(diff_chunks):
-        if (impacted_file := _get_impacted_file(line)) is not None:
+        if line.startswith(b"diff --git "):
+            if unparsed_header is not None:
+                break
+            unparsed_header = line
+        elif (impacted_file := _get_impacted_file(line)) is not None:
+            unparsed_header = None
             impacted_files.add(impacted_file)
             if impacted_file not in SMART_UPDATE_FILES:
                 break
+    if unparsed_header is not None:
+        # the diff of a binary file, of a file with a quoted (non-ASCII) name or of a mode change has no line that
+        # gives the name of the file: the header stands for it, and it is not in SMART_UPDATE_FILES
+        impacted_files.add(unparsed_header.decode("utf-8", errors="replace"))
     return impacted_files
 
 
@@ -1152,7 +1180,7 @@ class SmartDatasetUpdatePlan(Plan):
         headers = build_hf_headers(token=self.hf_token, library_name="dataset-viewer")
         with get_session().stream(
             "GET",
-            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.revision}^..{self.revision}",
+            self.hf_endpoint + f"/api/datasets/{self.dataset}/compare/{self.old_revision}..{self.revision}",
             timeout=10,
             headers=headers,
         ) as resp:
@@ -1397,10 +1425,11 @@ def get_failed_runs(job_info: JobInfo) -> int:
         return 0
 
 
-def save_job_result(job_result: JobResult, failed_runs: int) -> None:
+def save_job_result(job_result: JobResult, failed_runs: int) -> Optional[datetime]:
+    """Returns the first_job_created_at kept on the cache entry, that finish_job must give to the children of the job."""
     if not job_result["output"]:
         logging.debug("the job raised an exception, don't update the cache")
-        return
+        return job_result["job_info"].get("first_job_created_at")
     job_info = job_result["job_info"]
     # update the cache
     output = job_result["output"]
@@ -1412,16 +1441,17 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
 
     if output["http_status"] != HTTPStatus.OK:
         failed_runs += 1
-    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker
+    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker. A job
+    # that copies the memory error of a parent (CachedArtifactError) was not killed.
     min_difficulty = (
         WorkerSizeJobsCountDocument.get_next_worker_size_difficulty(job_info["difficulty"])
         if output["error_code"] == EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE
+        and "copied_from_artifact" not in (output["details"] or {})
         else None
     )
 
-    # finish_job plans the children from job_info: give them the start kept on the entry, not a retry's
     with StepProfiler("orchestrator.save_job_result", "upsert_response"):
-        job_info["first_job_created_at"] = upsert_response_params(
+        first_job_created_at, is_first_success = upsert_response_params(
             # inputs
             kind=processing_step.cache_kind,
             job_params=params,
@@ -1443,10 +1473,10 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
             first_job_created_at=job_info.get("first_job_created_at"),
         )
     logging.debug("the job output has been written to the cache.")
-    first_job_created_at = job_info["first_job_created_at"]
     if (
         processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
-        and output["http_status"] == HTTPStatus.OK
+        # a recompute of a split that succeeded before (eg. before the claims existed) is not the first preview
+        and is_first_success
         and first_job_created_at is not None
         and claim_first_preview(
             kind=DATASET_CONFIG_NAMES_KIND,
@@ -1456,6 +1486,7 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
         )
     ):
         TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
+    return first_job_created_at
 
 
 def finish_job(

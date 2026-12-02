@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 from datasets import Features, Value
-from libcommon.parquet_utils import EmptyParquetMetadataError, TooBigRows
+from libcommon.exceptions import NotSupportedTagNFAAError
+from libcommon.parquet_utils import EmptyParquetMetadataError, SchemaMismatchError, TooBigRows, UnreadableParquetError
+from libcommon.simple_cache import CachedArtifactNotFoundError
 from libcommon.storage_client import StorageClient
 from starlette.requests import Request
 
@@ -36,8 +38,8 @@ class FakeRowsIndex:
         return pa.table({"a": [offset]}).slice(0, length), []
 
 
-def request(split: str = "train") -> Request:
-    query = f"dataset=ds&config=default&split={split}&offset=0&length=1".encode()
+def request(split: str = "train", dataset: str = "ds") -> Request:
+    query = f"dataset={dataset}&config=default&split={split}&offset=0&length=1".encode()
     return Request({"type": "http", "method": "GET", "path": "/rows", "query_string": query, "headers": []})
 
 
@@ -98,19 +100,119 @@ async def test_a_split_without_parquet_files_is_not_found(tmp_path: Any) -> None
     assert response.headers["X-Error-Code"] == "ResponseNotFound"
 
 
-class TooBigRowsIndex(FakeRowsIndex):
+class FailingRowsIndex(FakeRowsIndex):
+    def __init__(self, error: Exception):
+        self.error = error
+
     async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
-        raise TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes")
+        raise self.error
 
 
 @pytest.mark.anyio
-async def test_a_scan_over_the_limit_is_a_client_error_cached_long(tmp_path: Any) -> None:
+@pytest.mark.parametrize(
+    "error,expected_status,expected_error_code,expected_cache_control",
+    [
+        (
+            TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes"),
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "TooBigContentError",
+            "max-age=120",
+        ),
+        (
+            UnreadableParquetError("Arrow: Parquet argument error: External: snappy: corrupt input"),
+            HTTPStatus.NOT_IMPLEMENTED,
+            "UnreadableParquetFileError",
+            "max-age=120",
+        ),
+        (
+            SchemaMismatchError("The schema of the parquet files does not match the expected schema"),
+            HTTPStatus.NOT_IMPLEMENTED,
+            "ParquetSchemaMismatchError",
+            "max-age=120",
+        ),
+        (
+            OSError("External: Generic Unexpected error: Unexpected (temporary) at read"),
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "UnexpectedApiError",
+            "max-age=10",
+        ),
+    ],
+)
+async def test_the_errors_of_the_parquet_files_are_cached_long(
+    tmp_path: Any,
+    error: Exception,
+    expected_status: HTTPStatus,
+    expected_error_code: str,
+    expected_cache_control: str,
+) -> None:
     with (
-        patch.object(rows, "RowsIndex", lambda **_: TooBigRowsIndex()),
+        patch.object(rows, "RowsIndex", lambda **_: FailingRowsIndex(error)),
         patch.object(rows, "auth_check", no_auth_check),
     ):
         response = await endpoint(tmp_path, max_age_long=120, max_age_short=10)(request())
 
-    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert response.headers["X-Error-Code"] == "TooBigContentError"
-    assert response.headers["Cache-Control"] == "max-age=120"
+    assert response.status_code == expected_status
+    assert response.headers["X-Error-Code"] == expected_error_code
+    assert response.headers["Cache-Control"] == expected_cache_control
+
+
+class TooBigScanRowsIndex(FakeRowsIndex):
+    async def scan_size(self, offset: int, length: int) -> int:
+        raise TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes")
+
+    async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+        raise AssertionError("a scan over the limit must not be queried")
+
+
+@pytest.mark.anyio
+async def test_a_scan_over_the_limit_does_not_wait_for_the_budget(tmp_path: Any) -> None:
+    rows_index = FakeRowsIndex()
+
+    def rows_index_of(split: str, **_: Any) -> FakeRowsIndex:
+        return TooBigScanRowsIndex() if split == "too-big" else rows_index
+
+    with (
+        patch.object(rows, "RowsIndex", rows_index_of),
+        patch.object(rows, "auth_check", no_auth_check),
+        patch.object(rows, "QUERY_SLOT_WAIT_SECONDS", 0.05),
+    ):
+        rows_endpoint = endpoint(tmp_path, max_concurrent_queries=1, max_age_long=120, max_age_short=10)
+        busy, too_big = await asyncio.gather(rows_endpoint(request()), rows_endpoint(request(split="too-big")))
+
+    assert busy.status_code == HTTPStatus.OK
+    assert too_big.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert too_big.headers["X-Error-Code"] == "TooBigContentError"
+    assert too_big.headers["Cache-Control"] == "max-age=120"
+
+
+def no_parquet_metadata(**_: Any) -> FakeRowsIndex:
+    raise CachedArtifactNotFoundError(kind="config-parquet-metadata", dataset="ds", config="default", split=None)
+
+
+@pytest.mark.anyio
+async def test_a_cyberharem_dataset_without_cache_is_not_found_and_not_backfilled(tmp_path: Any) -> None:
+    with (
+        patch.object(rows, "RowsIndex", no_parquet_metadata),
+        patch.object(rows, "auth_check", no_auth_check),
+        patch("libapi.utils.update_dataset") as update_dataset,
+    ):
+        response = await endpoint(tmp_path)(request(dataset="CyberHarem/ds"))
+
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert response.headers["X-Error-Code"] == "ResponseNotFound"
+    update_dataset.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_an_unsupported_dataset_without_cache_gets_its_error(tmp_path: Any) -> None:
+    with (
+        patch.object(rows, "RowsIndex", no_parquet_metadata),
+        patch.object(rows, "auth_check", no_auth_check),
+        patch(
+            "libapi.utils.update_dataset", side_effect=NotSupportedTagNFAAError("Not supported: dataset tagged NFAA.")
+        ),
+    ):
+        response = await endpoint(tmp_path)(request())
+
+    assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+    assert response.headers["X-Error-Code"] == "NotSupportedTagNFAAError"

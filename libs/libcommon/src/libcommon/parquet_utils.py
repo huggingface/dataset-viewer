@@ -44,8 +44,21 @@ class TooBigRows(Exception):
     pass
 
 
+def too_big_rows(reason: str) -> TooBigRows:
+    return TooBigRows(
+        f"{reason}\n\n"
+        f"Make sure that\n\n"
+        "1. the Parquet files contain a page index to enable random access without loading entire row groups"
+        "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
+    )
+
+
 class SchemaMismatchError(Exception):
     pass
+
+
+# a parquet file is corrupt, or uses a feature that the reader does not support
+UnreadableParquetError = lv.UnreadableParquetError
 
 
 class ParquetFileMetadataItem(TypedDict):
@@ -142,12 +155,38 @@ def get_num_parquet_files_to_process(
     return num_parquet_files_to_process, num_bytes, num_rows
 
 
-def is_list_pa_type(parquet_file_path: Path, feature_name: str) -> bool:
+def is_list_pa_type(arrow_schema: pa.Schema, feature_name: str) -> bool:
     # Check if (Sequence) feature is internally a List, because it can also be Struct in datasets<4, see
     # https://huggingface.co/docs/datasets/v2.18.0/en/package_reference/main_classes#datasets.Features
-    feature_arrow_type = pq.read_schema(parquet_file_path).field(feature_name).type
+    feature_arrow_type = arrow_schema.field(feature_name).type
     is_list: bool = pa.types.is_list(feature_arrow_type) or pa.types.is_large_list(feature_arrow_type)
     return is_list
+
+
+def _uuid_to_storage_type(arrow_type: pa.DataType) -> pa.DataType:
+    if isinstance(arrow_type, pa.UuidType):
+        return arrow_type.storage_type
+    if pa.types.is_struct(arrow_type):
+        return pa.struct([field.with_type(_uuid_to_storage_type(field.type)) for field in arrow_type])
+    if pa.types.is_list(arrow_type):
+        return pa.list_(arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)))
+    if pa.types.is_large_list(arrow_type):
+        return pa.large_list(arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)))
+    if pa.types.is_fixed_size_list(arrow_type):
+        return pa.list_(
+            arrow_type.value_field.with_type(_uuid_to_storage_type(arrow_type.value_type)), arrow_type.list_size
+        )
+    return arrow_type
+
+
+def features_from_arrow_schema(arrow_schema: pa.Schema) -> Features:
+    # datasets has no feature for the arrow.uuid extension type, that pyarrow>=26 reads from the UUID logical type
+    return Features.from_arrow_schema(
+        pa.schema(
+            [field.with_type(_uuid_to_storage_type(field.type)) for field in arrow_schema],
+            metadata=arrow_schema.metadata,
+        )
+    )
 
 
 def truncate_binary_columns(table: pa.Table, max_binary_length: int, features: Features) -> tuple[pa.Table, list[str]]:
@@ -218,7 +257,7 @@ class RowsIndex:
             # config-parquet version<6 didn't have features
             first_metadata_file = self.parquet_metadata_directory / parquet_files[0]["parquet_metadata_subpath"]
             arrow_schema = pq.read_schema(first_metadata_file)
-            self.features = Features.from_arrow_schema(arrow_schema)
+            self.features = features_from_arrow_schema(arrow_schema)
 
     def _init_viewer_index(
         self, hf_token: Optional[str], hf_endpoint: Optional[str], data_store: Optional[str]
@@ -249,8 +288,17 @@ class RowsIndex:
         )
 
     async def scan_size(self, offset: int, length: int) -> int:
-        """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them."""
+        """The number of bytes that query() decodes for these rows, from the parquet metadata, before reading them.
+
+        Raises:
+            [~`libcommon.parquet_utils.TooBigRows`]:
+              if the size is above max_scan_size, as query() would.
+        """
         size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        if self.max_scan_size is not None and size > self.max_scan_size:
+            raise too_big_rows(
+                f"Scan size limit exceeded: attempted to read {size} bytes, limit is {self.max_scan_size} bytes"
+            )
         return size
 
     # note that this cache size is global for the class, not per instance
@@ -290,16 +338,8 @@ class RowsIndex:
             batches, _files_to_index = await self.viewer_index.scan(
                 offset=offset, limit=length, scan_size_limit=self.max_scan_size
             )
-        except lv.DatasetError as e:
-            if "Scan size limit exceeded" in str(e):
-                raise TooBigRows(
-                    f"{e}\n\n"
-                    f"Make sure that\n\n"
-                    "1. the Parquet files contain a page index to enable random access without loading entire row groups"
-                    "2. otherwise use smaller row-group sizes when serializing the Parquet files\n"
-                ) from e
-            else:
-                raise
+        except lv.ScanSizeExceededError as e:
+            raise too_big_rows(str(e)) from e
 
         if len(batches) > 0:
             try:
