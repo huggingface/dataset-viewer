@@ -102,6 +102,7 @@ CacheableErrorCode = Literal[
     "JobManagerCrashedError",
     "JobManagerExceededMaximumDurationError",
     "JobManagerExceededMaximumMemoryError",
+    "JobManagerTerminatedError",
     "LockedDatasetTimeoutError",
     "MissingSpawningTokenError",
     "NoSupportedFeaturesError",
@@ -338,6 +339,19 @@ class JobManagerExceededMaximumDurationError(CacheableError):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             code="JobManagerExceededMaximumDurationError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class JobManagerTerminatedError(CacheableError):
+    """The worker was restarted (SIGTERM, for example on a deploy) while it ran the job."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="JobManagerTerminatedError",
             cause=cause,
             disclose_cause=False,
         )

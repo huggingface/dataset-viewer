@@ -104,8 +104,8 @@ def start_worker_loop_with_long_job() -> None:
 
 
 @fixture
-def set_worker_state(worker_state_file_path: str) -> Iterator[WorkerState]:
-    job_info = get_job_info()
+def set_worker_state(request: pytest.FixtureRequest, worker_state_file_path: str) -> Iterator[WorkerState]:
+    job_info = getattr(request, "param", get_job_info())
     worker_state = WorkerState(current_job_info=job_info, last_updated=get_datetime(), results_saved=False)
     write_worker_state(worker_state, worker_state_file_path)
     yield worker_state
@@ -379,10 +379,10 @@ def test_executor_kill_terminated_jobs(
     responses = CachedResponseDocument.objects()
     assert len(responses) == 1
     response = responses[0]
-    expected_message = "Job has been terminated due to a temporary spike in resource usage and may be restarted later."
+    expected_message = "The worker was restarted while running this job. The job will be retried later."
     expected_error = {"error": expected_message}
     assert response.http_status == HTTPStatus.NOT_IMPLEMENTED
-    assert response.error_code == "JobManagerCrashedError"
+    assert response.error_code == "JobManagerTerminatedError"
     assert response.dataset == terminated_job.dataset
     assert response.config == terminated_job.config
     assert response.split == terminated_job.split
@@ -413,6 +413,7 @@ def test_executor_sigterm_stop_records_termination(
     assert executor.get_state() is not None
 
 
+@pytest.mark.parametrize("set_worker_state", [get_job_info(), None], ids=["busy", "idle"], indirect=True)
 def test_executor_sigterm_stop_creates_sigterm_file(
     app_config: AppConfig,
     executor: WorkerExecutor,
@@ -421,7 +422,10 @@ def test_executor_sigterm_stop_creates_sigterm_file(
     worker_state_file_path: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test that sigterm_stop() creates a 'sigterm' file next to the state file directory."""
+    """Test that sigterm_stop() creates a 'sigterm' file next to the state file directory.
+
+    An idle worker loop must stop too, else it starts a job that the SIGKILL interrupts.
+    """
     sigterm_file_path = os.path.join(os.path.dirname(worker_state_file_path), "sigterm")
 
     # Verify the sigterm file does not exist before calling sigterm_stop

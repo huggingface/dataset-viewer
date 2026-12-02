@@ -79,6 +79,8 @@ MAX_FAILED_RUNS_PER_ERROR_CODE = {
     "CreateCommitError": LARGE_MAX_FAILED_RUNS,
     "HfHubError": LARGE_MAX_FAILED_RUNS,
     "LockedDatasetTimeoutError": LARGE_MAX_FAILED_RUNS,
+    # a deploy restarts the workers several times a day, whatever the job
+    "JobManagerTerminatedError": LARGE_MAX_FAILED_RUNS,
     PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE: LARGE_MAX_FAILED_RUNS,
 }
 # The errors that make the backfill-retryable-errors cron select a dataset. PreviousStepStillProcessingError is not a
