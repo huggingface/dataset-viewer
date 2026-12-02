@@ -152,26 +152,35 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
     return all(is_non_empty_string(s) for s in parameters)
 
 
-# HIGH jobs are started before all the others: in each one-minute window, each API process promotes at most this
-# number of datasets, and each dataset once, so that a client that retries or asks for many datasets cannot push all
-# their jobs to the front of the queue.
+# HIGH jobs are started before all the others: in each one-minute window, each API process promotes the jobs of at
+# most this number of datasets, and tries each dataset once, so that a client that retries or asks for many datasets
+# cannot push all their jobs to the front of the queue. A try that promotes no job does not count, but the tries are
+# capped too, since each one queries the queue and the cache.
 MAX_PREVIEW_PROMOTIONS_PER_MINUTE = 20
+MAX_PREVIEW_PROMOTION_TRIES_PER_MINUTE = 5 * MAX_PREVIEW_PROMOTIONS_PER_MINUTE
 _promotion_window_start = 0.0
 _promoted_datasets: set[str] = set()
+_num_promotions = 0
 
 
 def promote_preview_jobs_on_demand(dataset: str) -> None:
     """Promote the preview jobs of a dataset to the HIGH priority, within the rate limit of the process."""
-    global _promotion_window_start
+    global _promotion_window_start, _num_promotions
     now = time.monotonic()
     if now - _promotion_window_start >= 60:
         _promotion_window_start = now
         _promoted_datasets.clear()
-    if dataset in _promoted_datasets or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE:
+        _num_promotions = 0
+    if (
+        dataset in _promoted_datasets
+        or _num_promotions >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE
+        or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTION_TRIES_PER_MINUTE
+    ):
         return
     _promoted_datasets.add(dataset)
     try:
-        promote_preview_jobs(dataset=dataset)
+        if promote_preview_jobs(dataset=dataset):
+            _num_promotions += 1
     except Exception:
         logging.exception(f"Failed to promote the preview jobs of {dataset}")
 

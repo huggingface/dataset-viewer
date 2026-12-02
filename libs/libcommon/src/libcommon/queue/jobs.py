@@ -1216,10 +1216,14 @@ class Queue:
         )
         return df
 
-    def has_pending_jobs(self, dataset: str, job_types: Optional[list[str]] = None) -> bool:
-        filters = {}
+    def has_pending_jobs(
+        self, dataset: str, job_types: Optional[list[str]] = None, status: Optional[Status] = None
+    ) -> bool:
+        filters: dict[str, Any] = {}
         if job_types:
             filters["type__in"] = job_types
+        if status:
+            filters["status"] = status
         return JobDocument.objects(**filters, dataset=dataset).count() > 0
 
     # special reports

@@ -23,7 +23,7 @@ import pyarrow as pa
 from filelock import FileLock
 from huggingface_hub import HfFileSystem
 from libcommon.constants import PREVIEW_PATH
-from libcommon.dtos import CachedJob, JobInfo, JobResult, Priority
+from libcommon.dtos import CachedJob, JobInfo, JobResult, Priority, Status
 from libcommon.prometheus import START_JOB_NO_JOB_TOTAL, LongStepProfiler, StepProfiler
 from libcommon.queue.jobs import (
     FAIRNESS_CACHE_TTL_SECONDS,
@@ -484,8 +484,14 @@ class Loop:
         if job_info["priority"] == Priority.LOW:
             return
         job_types = get_next_preview_job_types(job_info["type"], [job["kind"] for job in shortcut_jobs])
+        params = job_info["params"]
+        if "dataset-split-names" in job_types and self.queue.has_pending_jobs(
+            dataset=params["dataset"], job_types=[job_info["type"]], status=Status.STARTED
+        ):
+            # it would read the config that still runs as pending, and that config, when it finishes, would find it
+            # started and not queue it again: let it wait in the queue
+            job_types.remove("dataset-split-names")
         if job_types:
-            params = job_info["params"]
             self.next_preview_jobs = NextPreviewJobs(
                 job_types=job_types,
                 dataset=params["dataset"],

@@ -1574,7 +1574,7 @@ def has_pending_ancestor_jobs(
     return Queue().has_pending_jobs(dataset=dataset, job_types=job_types)
 
 
-def promote_preview_jobs(dataset: str) -> None:
+def promote_preview_jobs(dataset: str) -> int:
     """
     Set the HIGH priority on the waiting and started jobs of the preview path (PREVIEW_JOB_TYPES) of the dataset, so
         that someone who asks for the dataset viewer gets the preview soon. The children of a HIGH job on the preview
@@ -1582,8 +1582,11 @@ def promote_preview_jobs(dataset: str) -> None:
 
     Args:
         dataset (`str`): The name of the dataset.
+
+    Returns:
+        `int`: The number of promoted jobs.
     """
-    Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
+    return Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
 def get_revision(dataset: str) -> Optional[str]:

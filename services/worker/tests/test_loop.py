@@ -10,7 +10,7 @@ from typing import Optional
 import orjson
 import pytest
 from huggingface_hub import HfFileSystem
-from libcommon.dtos import JobInfo, Priority
+from libcommon.dtos import JobInfo, Priority, Status
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
 from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
@@ -182,6 +182,40 @@ def test_the_loop_starts_the_next_preview_step_of_its_previous_job_first(
             job_type="config-split-names", dataset=dataset, revision="revision", config="config"
         )
     ] == [dataset_left_waiting]
+
+
+@pytest.mark.parametrize(
+    "other_config_status,expected_next_job_types",
+    [
+        (Status.STARTED, ["split-first-rows"]),
+        (Status.WAITING, ["dataset-split-names", "split-first-rows"]),
+    ],
+)
+def test_the_loop_does_not_start_dataset_split_names_while_another_config_runs(
+    app_config: AppConfig,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+    other_config_status: Status,
+    expected_next_job_types: list[str],
+) -> None:
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    other_config_job = loop.queue.add_job(
+        job_type="config-split-names", dataset="dataset", revision="revision", config="config2", difficulty=60
+    )
+    other_config_job.update(status=other_config_status)
+    job_info: JobInfo = {
+        "job_id": "job_id",
+        "type": "config-split-names",
+        "params": {"dataset": "dataset", "revision": "revision", "config": "config1", "split": None},
+        "priority": Priority.NORMAL,
+        "difficulty": 60,
+        "started_at": None,
+    }
+
+    loop.set_next_preview_jobs(job_info, shortcut_jobs=[])
+
+    assert loop.next_preview_jobs is not None
+    assert loop.next_preview_jobs.job_types == expected_next_job_types
 
 
 def make_loop(

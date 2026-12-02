@@ -26,6 +26,7 @@ from libapi.utils import (
     get_cache_entry_from_step,
     get_json_api_error_response,
     get_json_error_response,
+    promote_preview_jobs_on_demand,
 )
 
 
@@ -417,6 +418,7 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
     with (
         patch.object(utils, "_promoted_datasets", set()),
         patch.object(utils, "_promotion_window_start", time.monotonic()),
+        patch.object(utils, "_num_promotions", 0),
         patch.object(utils, "MAX_PREVIEW_PROMOTIONS_PER_MINUTE", 2),
     ):
         for dataset in datasets:
@@ -429,6 +431,25 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
         assert priorities("dataset1")["dataset-config-names"] == Priority.HIGH
         # the third dataset is over the per-minute limit
         assert priorities("dataset2")["dataset-config-names"] == Priority.NORMAL
+
+
+def test_promote_preview_jobs_on_demand_counts_only_the_datasets_with_promoted_jobs() -> None:
+    revision = "revision"
+    queue = Queue()
+    queue.add_job(job_type="config-parquet-and-info", dataset="nothing_to_promote", revision=revision, difficulty=50)
+    queue.add_job(job_type="dataset-config-names", dataset="dataset", revision=revision, difficulty=50)
+
+    with (
+        patch.object(utils, "_promoted_datasets", set()),
+        patch.object(utils, "_promotion_window_start", time.monotonic()),
+        patch.object(utils, "_num_promotions", 0),
+        patch.object(utils, "MAX_PREVIEW_PROMOTIONS_PER_MINUTE", 1),
+    ):
+        promote_preview_jobs_on_demand("nothing_to_promote")
+        promote_preview_jobs_on_demand("dataset")
+
+    [job] = JobDocument.objects(dataset="dataset")
+    assert job.priority == Priority.HIGH
 
 
 @pytest.mark.parametrize(
