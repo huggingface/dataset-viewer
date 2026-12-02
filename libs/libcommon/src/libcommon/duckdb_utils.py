@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional
 
 import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 from datasets.features.features import (
     Features,
     FeatureType,
@@ -221,12 +222,12 @@ def compute_transformed_data(
     hash: str,
 ) -> Optional[pl.DataFrame]:
     transformed_df = None
+    first_parquet_schema = pq.read_schema(parquet_paths[0])
     for feature_name, feature in features.items():
         if isinstance(feature, list) or (
             isinstance(feature, dict) and feature.get("_type") in ("LargeList", "List", "Sequence")
         ):
-            first_parquet_file = parquet_paths[0]
-            if is_list_pa_type(first_parquet_file, feature_name):
+            if is_list_pa_type(first_parquet_schema, feature_name):
                 transformed_df = compute_length_column(parquet_paths, feature_name, transformed_df, dtype="list")
 
         elif isinstance(feature, dict):
@@ -279,9 +280,9 @@ def create_index(
         build_config = {**DUCKDB_BUILD_CONFIG, "temp_directory": f"{tmp_dir}/spill"}
         with duckdb_connect(database=database, extensions_directory=extensions_directory, config=build_config) as con:
             # check input_table and get number of rows
-            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchone()
-            if _count and isinstance(_count[0], int):
-                count = _count[0]
+            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchall()
+            if _count and isinstance(_count[0][0], int):
+                count = _count[0][0]
             else:
                 raise RuntimeError(f"failed to count rows from {input_table}")
 

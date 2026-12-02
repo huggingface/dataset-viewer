@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
@@ -24,6 +25,8 @@ from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
+    PREVIEW_JOB_TYPES,
+    PREVIEW_PATH,
     SPLIT_HAS_PREVIEW_KIND,
     YAML_FIELDS_TO_CHECK,
 )
@@ -53,18 +56,6 @@ from libcommon.simple_cache import (
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
-
-# (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
-# (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
-# (e.g. config-info, config-parquet-metadata) join the back as before.
-# The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
-PREVIEW_PATH = {
-    ("dataset-init", DATASET_CONFIG_NAMES_KIND),
-    (DATASET_CONFIG_NAMES_KIND, CONFIG_SPLIT_NAMES_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
-}
-PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
 
 # TODO: clean dangling cache entries
 
@@ -847,6 +838,22 @@ class DatasetBackfillPlan(Plan):
             raise ValueError(f"Duplicate artifact states for processing_step {processing_step}")
         return artifact_states
 
+    def _get_parent_artifact_states(self, artifact_state: ArtifactState) -> Iterator[ArtifactState]:
+        for parent_step in self.processing_graph.get_parents(artifact_state.processing_step.name):
+            yield from self._get_artifact_states_for_step(
+                processing_step=parent_step,
+                config=artifact_state.config,
+                split=artifact_state.split,
+            )
+
+    def _has_parent_to_compute(self, artifact_state: ArtifactState) -> bool:
+        # A parent still has a job after this plan if it is computed by this plan, or if its job is started (the plan
+        # only deletes waiting jobs). That job creates the jobs of its children when it finishes (see AfterJobPlan).
+        return any(
+            parent_artifact_state.id not in self.cache_status.up_to_date or parent_artifact_state.job_state.is_started
+            for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
+        )
+
     def _get_cache_status(self) -> CacheStatus:
         cache_status = CacheStatus()
 
@@ -863,12 +870,7 @@ class DatasetBackfillPlan(Plan):
                 # any of the parents is more recent?
                 if any(
                     artifact_state.cache_state.is_older_than(parent_artifact_state.cache_state)
-                    for parent_step in self.processing_graph.get_parents(processing_step.name)
-                    for parent_artifact_state in self._get_artifact_states_for_step(
-                        processing_step=parent_step,
-                        config=artifact_state.config,
-                        split=artifact_state.split,
-                    )
+                    for parent_artifact_state in self._get_parent_artifact_states(artifact_state)
                 ):
                     cache_status.cache_is_outdated_by_parent[artifact_state.id] = artifact_state
                     continue
@@ -934,7 +936,9 @@ class DatasetBackfillPlan(Plan):
 
         for artifact_state in artifact_states:
             valid_pending_jobs_df = artifact_state.job_state.valid_pending_jobs_df
-            if valid_pending_jobs_df.empty:
+            if not valid_pending_jobs_df.empty:
+                pending_jobs_to_delete_df.drop(valid_pending_jobs_df.index, inplace=True)
+            elif not self._has_parent_to_compute(artifact_state):
                 difficulty = artifact_state.processing_step.difficulty
                 if isinstance(artifact_state.config, str) and is_big(config=artifact_state.config):
                     difficulty += artifact_state.processing_step.bonus_difficulty_if_dataset_is_big
@@ -967,8 +971,6 @@ class DatasetBackfillPlan(Plan):
                         "started_at": None,
                     }
                 )
-            else:
-                pending_jobs_to_delete_df.drop(valid_pending_jobs_df.index, inplace=True)
         # Better keep this order: delete, then create
         # Note that all the waiting jobs for other revisions will be deleted
         # The started jobs are ignored, for now.
@@ -1386,10 +1388,11 @@ def get_failed_runs(job_info: JobInfo) -> int:
         return 0
 
 
-def save_job_result(job_result: JobResult, failed_runs: int) -> None:
+def save_job_result(job_result: JobResult, failed_runs: int) -> Optional[datetime]:
+    """Returns the first_job_created_at kept on the cache entry, that finish_job must give to the children of the job."""
     if not job_result["output"]:
         logging.debug("the job raised an exception, don't update the cache")
-        return
+        return job_result["job_info"].get("first_job_created_at")
     job_info = job_result["job_info"]
     # update the cache
     output = job_result["output"]
@@ -1401,16 +1404,17 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
 
     if output["http_status"] != HTTPStatus.OK:
         failed_runs += 1
-    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker
+    # a job killed for memory is killed again on the next revisions: their jobs go to the next bigger worker. A job
+    # that copies the memory error of a parent (CachedArtifactError) was not killed.
     min_difficulty = (
         WorkerSizeJobsCountDocument.get_next_worker_size_difficulty(job_info["difficulty"])
         if output["error_code"] == EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE
+        and "copied_from_artifact" not in (output["details"] or {})
         else None
     )
 
-    # finish_job plans the children from job_info: give them the start kept on the entry, not a retry's
     with StepProfiler("orchestrator.save_job_result", "upsert_response"):
-        job_info["first_job_created_at"] = upsert_response_params(
+        first_job_created_at, is_first_success = upsert_response_params(
             # inputs
             kind=processing_step.cache_kind,
             job_params=params,
@@ -1432,10 +1436,10 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
             first_job_created_at=job_info.get("first_job_created_at"),
         )
     logging.debug("the job output has been written to the cache.")
-    first_job_created_at = job_info["first_job_created_at"]
     if (
         processing_step.cache_kind == SPLIT_HAS_PREVIEW_KIND
-        and output["http_status"] == HTTPStatus.OK
+        # a recompute of a split that succeeded before (eg. before the claims existed) is not the first preview
+        and is_first_success
         and first_job_created_at is not None
         and claim_first_preview(
             kind=DATASET_CONFIG_NAMES_KIND,
@@ -1445,6 +1449,7 @@ def save_job_result(job_result: JobResult, failed_runs: int) -> None:
         )
     ):
         TIME_TO_FIRST_PREVIEW.observe(get_duration(first_job_created_at))
+    return first_job_created_at
 
 
 def finish_job(

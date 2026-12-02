@@ -510,6 +510,13 @@ workers:
     maxMemoryPct: 60
     killJobMemoryPct: 90
     maxSystemMemoryPct: 80
+    # Heavy jobs are long: a deploy must not kill the whole pool at once. maxSurge 0 creates no pod above the replica
+    # count (only the stopping pods overlap with their replacements).
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 25%
     nodeSelector:
       role-datasets-server-worker: "true"
     tolerations:
@@ -543,6 +550,13 @@ workers:
     maxMemoryPct: 70
     killJobMemoryPct: 90
     maxSystemMemoryPct: 80
+    # The preview jobs must not wait for the whole pool to restart on a deploy. maxSurge 0 creates no pod above the
+    # replica count (only the stopping pods overlap with their replacements).
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 25%
     nodeSelector:
       role-datasets-server-worker: "true"
     tolerations:

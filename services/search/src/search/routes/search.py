@@ -15,7 +15,6 @@ from libapi.duckdb import (
     get_index_file_location_and_build_if_missing,
 )
 from libapi.exceptions import (
-    ApiError,
     ResponseNotFoundError,
     SearchFeatureNotAvailableError,
     UnexpectedApiError,
@@ -36,6 +35,7 @@ from libapi.utils import (
 from libcommon.constants import HF_FTS_SCORE, MAX_NUM_ROWS_PER_PAGE, ROW_IDX_COLUMN
 from libcommon.dtos import PaginatedResponse
 from libcommon.duckdb_utils import duckdb_connect, get_indexable_columns, key_sql
+from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
 from libcommon.storage import StrPath, clean_dir
@@ -63,7 +63,7 @@ def full_text_search(
     with duckdb_connect(
         extensions_directory=extensions_directory, database=index_file_location, read_only=True
     ) as con:
-        fts_stage_table = con.execute(query=FTS_STAGE_TABLE_COMMAND, parameters=[query]).arrow().read_all()
+        fts_stage_table = con.sql(FTS_STAGE_TABLE_COMMAND, params=[query]).to_arrow_table()
         num_rows_total = fts_stage_table.num_rows
         logging.info(f"got {num_rows_total=} results for {query=} using {offset=} {length=}")
         fts_stage_table = fts_stage_table.sort_by([(HF_FTS_SCORE, "descending")]).slice(offset, length)
@@ -75,7 +75,7 @@ def full_text_search(
         con.execute("USE memory;")
         con.from_arrow(fts_stage_table).create_view("fts_stage_table")
         con.execute("USE db;")
-        pa_table = con.execute(query=join_stage_and_data_query).arrow().read_all()
+        pa_table = con.sql(join_stage_and_data_query).to_arrow_table()
     return num_rows_total, pa_table
 
 
@@ -272,7 +272,7 @@ def create_search_endpoint(
                 with StepProfiler(method="search_endpoint", step="generate the OK response"):
                     return get_json_ok_response(response, max_age=max_age_long, revision=revision)
             except Exception as e:
-                error = e if isinstance(e, ApiError) else UnexpectedApiError("Unexpected error.", e)
+                error = e if isinstance(e, CustomError) else UnexpectedApiError("Unexpected error.", e)
                 with StepProfiler(method="search_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age_short, revision=revision)
 

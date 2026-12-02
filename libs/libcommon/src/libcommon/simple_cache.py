@@ -181,6 +181,8 @@ class CachedResponseDocument(Document):
     meta = {
         "collection": CACHE_COLLECTION_RESPONSES,
         "db_alias": CACHE_MONGOENGINE_ALIAS,
+        # the pods of a rollout (or a rollback) load the entries that the pods of the other version wrote
+        "strict": False,
         "indexes": [
             ("kind", "dataset", "config", "split"),
             ("dataset", "kind", "http_status"),
@@ -275,8 +277,9 @@ class CachedArtifactNotFoundError(Exception):
 
 
 def _update_metrics(kind: str, http_status: HTTPStatus, increase_by: int, error_code: Optional[str] = None) -> None:
-    CacheTotalMetricDocument.objects(kind=kind, http_status=http_status, error_code=error_code).upsert_one(
-        inc__total=increase_by
+    # not upsert_one: it reads the document back, and raises if the metrics collector deleted it in between
+    CacheTotalMetricDocument.objects(kind=kind, http_status=http_status, error_code=error_code).update_one(
+        upsert=True, inc__total=increase_by
     )
 
 
@@ -316,12 +319,14 @@ def upsert_response(
     first_job_created_at: Optional[datetime] = None,
     failed_runs: int = 0,
     min_difficulty: Optional[int] = None,
-) -> Optional[datetime]:
-    """Returns the first_job_created_at stored on the entry, which is kept from earlier computes of the revision.
+) -> tuple[Optional[datetime], bool]:
+    """Returns the first_job_created_at stored on the entry, which is kept from earlier computes of the revision, and
+    whether the response is the first success of the step for the revision.
 
     The min_difficulty only grows, and is kept whatever the revision and the status of the next computes."""
     updated_at = updated_at or get_datetime()
     first_success_at = updated_at if http_status == HTTPStatus.OK else None
+    succeeded_before = False
     previous = (
         CachedResponseDocument.objects(kind=kind, dataset=dataset, config=config, split=split)
         .only("http_status", "error_code", "dataset_git_revision", "first_job_created_at", "first_success_at")
@@ -334,6 +339,7 @@ def upsert_response(
             first_job_created_at = previous.first_job_created_at
             if previous.first_success_at is not None or previous.http_status == HTTPStatus.OK:
                 first_success_at = previous.first_success_at
+                succeeded_before = True
     # not upsert_one: it reads the document again after the write, and raises if a deletion of the dataset's cache
     # removed it in between, which stopped the worker loop
     CachedResponseDocument.objects(kind=kind, dataset=dataset, config=config, split=split).update_one(
@@ -358,7 +364,7 @@ def upsert_response(
     if previous is not None:
         decrease_metric(kind=kind, http_status=previous.http_status, error_code=previous.error_code)
     increase_metric(kind=kind, http_status=http_status, error_code=error_code)
-    return first_job_created_at
+    return first_job_created_at, http_status == HTTPStatus.OK and not succeeded_before
 
 
 def upsert_response_params(
@@ -377,7 +383,7 @@ def upsert_response_params(
     first_job_created_at: Optional[datetime] = None,
     failed_runs: int = 0,
     min_difficulty: Optional[int] = None,
-) -> Optional[datetime]:
+) -> tuple[Optional[datetime], bool]:
     dataset, config, split, revision = (
         job_params["dataset"],
         job_params["config"],
@@ -410,7 +416,8 @@ def claim_first_preview(kind: str, dataset: str, revision: str, first_job_create
     """Returns True for only one call per dataset revision: the first one.
 
     The claim is an atomic update of the dataset-level entry of the kind for the revision. Its first_job_created_at must
-    be the one of the caller's job, so that a job planned later (eg. by the backfill) is not measured."""
+    be the one of the caller's job, so that a job planned later (eg. by the backfill) for a split without an entry for the
+    revision is not measured."""
     return bool(
         CachedResponseDocument.objects(
             kind=kind,

@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from duckdb import OutOfMemoryException
+from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_utils import ParquetFileMetadataItem
 from pytest import TempPathFactory
 
@@ -192,7 +193,14 @@ async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("error,builds", [(OutOfMemoryException("Out of Memory Error"), 1), (RuntimeError("Hub"), 2)])
+@pytest.mark.parametrize(
+    "error,builds",
+    [
+        (OutOfMemoryException("Out of Memory Error"), 1),
+        (ParquetBrotliCompressionNotSupportedError("Brotli"), 1),
+        (RuntimeError("Hub"), 2),
+    ],
+)
 async def test_failed_index_builds_are_not_retried_right_away(tmp_path: Path, error: Exception, builds: int) -> None:
     parquet_metadata_directory = tmp_path / "parquet-metadata"
     (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
@@ -363,3 +371,95 @@ def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
     assert complete
     with duckdb_lib.connect(str(index_file), read_only=True) as con:
         assert con.sql('SELECT "a.length" FROM data ORDER BY __hf_index_id').fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.anyio
+async def test_a_held_index_lock_is_marked_as_used(tmp_path: Path) -> None:
+    index_file_location = str(tmp_path / "index.duckdb")
+    lock_file = Path(index_file_location + ".lock")
+    lock_file.touch()
+    os.utime(lock_file, (0, 0))
+    last_used_during_build = None
+
+    def build_index_file_unless_stale(*_: Any) -> bool:
+        nonlocal last_used_during_build
+        last_used_during_build = os.path.getatime(lock_file)
+        return False
+
+    with patch.object(duckdb, "_build_index_file_unless_stale", build_index_file_unless_stale):
+        await duckdb._build_index_file_once(index_file_location, None)
+
+    assert last_used_during_build is not None
+    assert last_used_during_build > time.time() - 60
+
+
+def _build_index_file(tmp_path: Path, table: pa.Table, features: dict[str, Any]) -> bool:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    pq.write_table(table, parquet_metadata_directory / "ds/default/train/0000.parquet")
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": table.num_rows,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    return duckdb.build_index_file(
+        tmp_path / "cache",
+        tmp_path / "index",
+        "ds",
+        "revision",
+        "default",
+        "train",
+        "default/train/index.duckdb",
+        None,
+        10**9,
+        None,
+        parquet_metadata_directory,
+        split_parquet_files,
+        features,
+    )
+
+
+def test_index_build_refuses_a_downloaded_brotli_file(tmp_path: Path) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    table = pa.table({"text": ["a"]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file, compression="brotli")
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        patch.object(duckdb, "duckdb_connect") as duckdb_connect,
+        pytest.raises(ParquetBrotliCompressionNotSupportedError),
+    ):
+        _build_index_file(tmp_path, table, {"text": {"dtype": "string", "_type": "Value"}})
+    duckdb_connect.assert_not_called()
+
+
+def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
+    table = pa.table({"a": [1]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file)
+    # a file already in the hub cache keeps the time of its first download
+    os.utime(downloaded_file, (0, 0))
+    last_used_at_build = None
+
+    def duckdb_connect(**_: Any) -> None:
+        nonlocal last_used_at_build
+        last_used_at_build = downloaded_file.stat().st_mtime
+        raise RuntimeError("stop the build")
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        patch.object(duckdb, "duckdb_connect", duckdb_connect),
+        pytest.raises(RuntimeError),
+    ):
+        _build_index_file(tmp_path, table, {"a": {"dtype": "int64", "_type": "Value"}})
+
+    assert last_used_at_build is not None
+    assert last_used_at_build > time.time() - 60

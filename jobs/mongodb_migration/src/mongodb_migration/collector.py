@@ -105,6 +105,9 @@ from mongodb_migration.migrations._20261125160000_cache_add_min_difficulty_index
 from mongodb_migration.migrations._20261126120000_queue_add_started_job_unicity_index import (
     MigrationQueueAddStartedJobUnicityIndex,
 )
+from mongodb_migration.migrations._20261130120000_queue_add_next_waiting_preview_job_index import (
+    MigrationQueueAddNextWaitingPreviewJobIndex,
+)
 from mongodb_migration.renaming_migrations import (
     CacheRenamingMigration,
     QueueRenamingMigration,
@@ -435,5 +438,8 @@ class MigrationsCollector:
             ),
             MigrationQueueAddStartedJobUnicityIndex(
                 version="20261126120000", description="add the unique index on the started jobs of the queue"
+            ),
+            MigrationQueueAddNextWaitingPreviewJobIndex(
+                version="20261130120000", description="add the index of the next waiting preview job to the queue"
             ),
         ]
