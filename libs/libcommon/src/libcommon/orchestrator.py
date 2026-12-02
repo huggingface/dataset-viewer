@@ -25,6 +25,8 @@ from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
+    PREVIEW_JOB_TYPES,
+    PREVIEW_PATH,
     SPLIT_HAS_PREVIEW_KIND,
     YAML_FIELDS_TO_CHECK,
 )
@@ -54,18 +56,6 @@ from libcommon.simple_cache import (
 from libcommon.state import ArtifactState, DatasetState, FirstStepsDatasetState
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_duration
-
-# (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
-# (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
-# (e.g. config-info, config-parquet-metadata) join the back as before.
-# The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
-PREVIEW_PATH = {
-    ("dataset-init", DATASET_CONFIG_NAMES_KIND),
-    (DATASET_CONFIG_NAMES_KIND, CONFIG_SPLIT_NAMES_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
-    (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
-}
-PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
 
 # TODO: clean dangling cache entries
 

@@ -20,6 +20,18 @@ QUEUE_COLLECTION_JOBS = "jobsBlue"
 QUEUE_STARTED_JOB_UNICITY_INDEX_NAME = "unicity_id_started"
 QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS = ["unicity_id"]
 QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER = {"status": "started"}
+QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS = [
+    "priority",
+    "status",
+    "worker_size",
+    "type",
+    "namespace",
+    "created_at",
+    "dataset",
+]
+QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME = "_".join(
+    f"{field}_1" for field in QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS
+)
 QUEUE_COLLECTION_PAST_JOBS = "pastJobs"
 QUEUE_COLLECTION_LOCKS = "locks"
 QUEUE_COLLECTION_DATASET_BLOCKAGES = "datasetBlockages"
@@ -88,6 +100,19 @@ DATASET_CONFIG_NAMES_KIND = "dataset-config-names"
 DATASET_INFO_KIND = "dataset-info"
 SPLIT_HAS_PREVIEW_KIND = "split-first-rows"
 SPLIT_HAS_STATISTICS_KIND = "split-descriptive-statistics"
+
+# (parent, child) steps on the path to a first preview: the first child keeps its parent's queue place
+# (created_at) instead of joining the back, so a preview waits in line once. Re-runs from other parents
+# (e.g. config-info, config-parquet-metadata) join the back as before.
+# The Hub shows a preview once both split-first-rows and dataset-split-names (its /splits?dataset= call) exist.
+PREVIEW_PATH = {
+    ("dataset-init", DATASET_CONFIG_NAMES_KIND),
+    (DATASET_CONFIG_NAMES_KIND, CONFIG_SPLIT_NAMES_KIND),
+    (CONFIG_SPLIT_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND),
+    (CONFIG_SPLIT_NAMES_KIND, "dataset-split-names"),
+}
+PREVIEW_JOB_TYPES = sorted({step for pair in PREVIEW_PATH for step in pair})
+
 ROW_IDX_COLUMN = "__hf_index_id"
 HF_FTS_SCORE = "__hf_fts_score"
 CROISSANT_MAX_CONFIGS = 100
