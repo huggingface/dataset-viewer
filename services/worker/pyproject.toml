@@ -60,6 +60,7 @@ module = [
     "pyarrow.*",
     "tqdm.*",
     "fsspec.*",
+    "hf_xet.*",
     "boto3.*",
     "moto.*",
     "prometheus_client.*",

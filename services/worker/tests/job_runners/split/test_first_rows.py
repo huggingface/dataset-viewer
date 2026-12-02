@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 from datasets.packaged_modules import csv
 from fsspec import AbstractFileSystem
 from libcommon.dtos import Priority
 from libcommon.exceptions import CustomError, TooLongColumnNameError
+from libcommon.parquet_utils import TooBigRows
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
 from libcommon.storage import StrPath
@@ -22,7 +24,7 @@ from libcommon.utils import get_json_size
 from libviewer import Dataset as OriginalDataset
 
 from worker.config import AppConfig
-from worker.job_runners.split.first_rows import SplitFirstRowsJobRunner
+from worker.job_runners.split.first_rows import SplitFirstRowsJobRunner, compute_first_rows_from_parquet_response
 from worker.resources import LibrariesResource
 
 from ...constants import ASSETS_BASE_URL
@@ -345,3 +347,42 @@ def test_long_column_name(
         else:
             list(job_runner.compute())
     job_runner.post_compute()
+
+
+def test_compute_from_parquet_falls_back_to_fewer_rows(ds: Dataset, tmp_path: Path) -> None:
+    class TooBigRowsIndex:
+        features = ds.features
+        num_rows_total = 1_000
+        lengths: list[int] = []
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+            self.lengths.append(length)
+            if length > 2:
+                raise TooBigRows("too big")
+            return ds.data.table.slice(offset, length), []
+
+    with patch("worker.job_runners.split.first_rows.RowsIndex", TooBigRowsIndex):
+        response = compute_first_rows_from_parquet_response(
+            dataset="dataset",
+            revision=REVISION_NAME,
+            config="config",
+            split="train",
+            storage_client=StorageClient(
+                protocol="file", storage_root=str(tmp_path / "assets"), base_url=ASSETS_BASE_URL
+            ),
+            min_cell_bytes=10,
+            rows_max_bytes=1_000,
+            rows_max_number=100,
+            rows_min_number=2,
+            columns_max_number=10,
+            hf_token=None,
+            hf_endpoint="unused",
+            max_arrow_data_in_memory=1_000,
+            parquet_metadata_directory=tmp_path,
+        )
+    assert TooBigRowsIndex.lengths == [100, 2]
+    assert [row["row"] for row in response["rows"]] == [{"col1": 1, "col2": "a"}, {"col1": 2, "col2": "b"}]
+    assert response["truncated"]

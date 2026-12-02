@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import groupby
 from pathlib import Path
 from types import TracebackType
@@ -111,6 +111,33 @@ ImageFolderBuilder.EXTENSIONS = list(set(ImageFolderBuilder.EXTENSIONS) - {".h5"
 def http_backoff_with_timeout(method: HTTP_METHOD_T, url: str, **kwargs: Any) -> httpx.Response:
     kwargs["timeout"] = kwargs.get("timeout", 10)
     return http_backoff(method, url, **kwargs)
+
+
+# HfFileSystem reads the Xet files through hf_xet, not through http_backoff. A session is not fork-safe: one per process.
+_xet_session_with_timeout: tuple[int, Any] | None = None
+
+
+def get_xet_session_with_timeout() -> Any:
+    global _xet_session_with_timeout
+    from hf_xet import XetConfig, XetSession
+
+    if _xet_session_with_timeout is None or _xet_session_with_timeout[0] != os.getpid():
+        _xet_session_with_timeout = (
+            os.getpid(),
+            XetSession(
+                config=XetConfig().with_config({"client.connect_timeout": "10s", "client.read_timeout": "10s"})
+            ),
+        )
+    return _xet_session_with_timeout[1]
+
+
+@contextmanager
+def hf_file_system_reads_with_timeout() -> Iterator[None]:
+    with (
+        patch("huggingface_hub.hf_file_system.http_backoff", http_backoff_with_timeout),
+        patch("huggingface_hub.hf_file_system.get_xet_session", get_xet_session_with_timeout),
+    ):
+        yield
 
 
 def repo_file_rfilename_sort_key(repo_file: RepoSibling) -> str:
@@ -1374,7 +1401,7 @@ def compute_config_parquet_and_info_response(
             logging.info(f"{dataset=} {config=} is already in parquet, validating and copying original parquet files.")
             parquet_operations = copy_parquet_files(builder)
             logging.info(f"{len(parquet_operations)} parquet files to copy for {dataset=} {config=}.")
-            with patch("huggingface_hub.hf_file_system.http_backoff", http_backoff_with_timeout):
+            with hf_file_system_reads_with_timeout():
                 fill_builder_info(builder, hf_endpoint=hf_endpoint, hf_token=hf_token)
         else:
             # stream_convert_to_parquet disallows embedding local files for safety

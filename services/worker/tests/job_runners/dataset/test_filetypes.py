@@ -177,6 +177,30 @@ def test_get_filetypes_from_archives(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert fs_kwargs["token"] == "token"
 
 
+def test_get_filetypes_from_archives_after_time_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset = "user/dataset"
+    revision = "abc123"
+    archive_filenames = [f"audio/{i}.zip" for i in range(5)] + [f"images/{i}.zip" for i in range(5)]
+    for archive_filename in archive_filenames:
+        member = "file.wav" if archive_filename.startswith("audio/") else "file.jpg"
+        write_zip(tmp_path / f"datasets/{dataset}@{revision}/{archive_filename}", [member])
+    monkeypatch.setattr(
+        filetypes_module, "HfFileSystem", lambda **kwargs: DirFileSystem(path=str(tmp_path), fs=LocalFileSystem())
+    )
+
+    def count_half_of_the_archives(fs: Any, paths: list[str]) -> Any:
+        return count_extensions_in_archives(fs, paths[: len(paths) // 2])
+
+    monkeypatch.setattr(filetypes_module, "count_extensions_in_archives", count_half_of_the_archives)
+    filetypes, progress = get_filetypes_from_archives(
+        dataset=dataset, archive_filenames=archive_filenames, hf_endpoint="unused", revision=revision
+    )
+    assert progress == 0.5
+    # the archives listed are a sample of both directories, and the counts estimate all the archives
+    assert {filetype["extension"] for filetype in filetypes} == {".wav", ".jpg"}
+    assert sum(filetype["count"] for filetype in filetypes) == len(archive_filenames)
+
+
 def test_get_filetypes_from_archives_without_archives() -> None:
     assert get_filetypes_from_archives(dataset="user/dataset", archive_filenames=[], hf_endpoint="unused") == ([], 1.0)
 
