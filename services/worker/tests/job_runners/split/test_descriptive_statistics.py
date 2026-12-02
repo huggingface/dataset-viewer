@@ -3,9 +3,12 @@
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 from libcommon.dtos import Priority
@@ -20,7 +23,7 @@ from worker.config import AppConfig
 from worker.job_runners.config.parquet import ConfigParquetJobRunner
 from worker.job_runners.config.parquet_and_info import ConfigParquetAndInfoJobRunner
 from worker.job_runners.config.parquet_metadata import ConfigParquetMetadataJobRunner
-from worker.job_runners.split.descriptive_statistics import SplitDescriptiveStatisticsJobRunner
+from worker.job_runners.split.descriptive_statistics import SplitDescriptiveStatisticsJobRunner, read_column
 from worker.resources import LibrariesResource
 
 from ...fixtures.hub import HubDatasetTest
@@ -529,3 +532,21 @@ def test_compute(
             else:
                 raise ValueError("Incorrect data type")
     job_runner.post_compute()
+
+
+def test_read_column(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"score": [7], "a.b": [1], "a": [{"b": 2}]}), tmp_path / "0000.parquet")
+    pq.write_table(pa.table({"a.b": [3, 4]}), tmp_path / "0001.parquet")
+    parquet_files = [pq.ParquetFile(tmp_path / f"{shard:04d}.parquet") for shard in range(2)]
+
+    def read(column_name: str) -> list[Any]:
+        schema = pa.schema([(column_name, pa.int64())])
+        values: list[Any] = pa.concat_tables(
+            read_column(parquet_file, set(parquet_file.schema_arrow.names), schema) for parquet_file in parquet_files
+        )[column_name].to_pylist()
+        return values
+
+    # a shard without the column gives nulls
+    assert read("score") == [7, None, None]
+    # the struct "a" with a child "b" is not the column "a.b"
+    assert read("a.b") == [1, 3, 4]

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
+import errno
 import io
 import os
 import zipfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import datasets.builder
 import datasets.config
+import datasets.exceptions
 import datasets.info
 import fsspec
 import pandas as pd
@@ -26,7 +28,7 @@ from datasets.utils.py_utils import asdict
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
 from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
-from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
+from libcommon.exceptions import DatasetGenerationError, ParquetBrotliCompressionNotSupportedError
 from libcommon.queue.jobs import Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
@@ -155,6 +157,39 @@ def test_compute(
     assert content
     assert len(content["parquet_files"]) == 1
     assert_content_is_equal(content, hub_responses_public["parquet_and_info_response"])
+
+
+@pytest.mark.parametrize(
+    "cause,expected_error",
+    [
+        (OSError(errno.ENOSPC, "No space left on device"), OSError),
+        (MemoryError(), MemoryError),
+        (ValueError("bad row"), DatasetGenerationError),
+    ],
+)
+def test_compute_keeps_the_worker_errors_out_of_the_dataset_generation_error(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_responses_public: HubDatasetTest,
+    cause: Exception,
+    expected_error: type[Exception],
+) -> None:
+    # the worker errors are not cached as a DatasetGenerationError (501, a dataset problem)
+    dataset = hub_responses_public["name"]
+    config = hub_responses_public["config_names_response"]["config_names"][0]["config"]
+    job_runner = get_job_runner(dataset, config, app_config)
+
+    def raise_a_generation_error(*args: Any, **kwargs: Any) -> Any:
+        raise datasets.exceptions.DatasetGenerationError("An error occurred while generating the dataset") from cause
+
+    job_runner.pre_compute()
+    with (
+        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", raise_a_generation_error),
+        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", raise_a_generation_error),
+        pytest.raises(expected_error),
+    ):
+        list(job_runner.compute())
+    job_runner.post_compute()
 
 
 @pytest.mark.parametrize(

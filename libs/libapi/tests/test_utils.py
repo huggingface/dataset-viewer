@@ -279,7 +279,7 @@ def test_get_cache_entry_from_step_no_cache_blocked(hf_endpoint: str) -> None:
 
 
 def test_get_cache_entry_from_step_no_cache_no_backfill(hf_endpoint: str) -> None:
-    with patch("libapi.utils.try_backfill_dataset_then_raise") as try_backfill:
+    with patch("libapi.utils.update_dataset") as update_dataset:
         with raises(ResponseNotFoundError):
             get_cache_entry_from_step(
                 processing_step_name="dataset-split-names",
@@ -289,7 +289,25 @@ def test_get_cache_entry_from_step_no_cache_no_backfill(hf_endpoint: str) -> Non
                 hf_endpoint=hf_endpoint,
                 blocked_datasets=[],
             )
-        try_backfill.assert_not_called()
+        update_dataset.assert_not_called()
+
+
+def test_get_cache_entry_from_step_no_cache_no_backfill_with_pending_jobs(hf_endpoint: str) -> None:
+    with (
+        patch("libapi.utils.has_pending_ancestor_jobs", return_value=True),
+        patch("libapi.utils.promote_preview_jobs_on_demand"),
+        patch("libapi.utils.update_dataset") as update_dataset,
+    ):
+        with raises(ResponseNotReadyError):
+            get_cache_entry_from_step(
+                processing_step_name="dataset-split-names",
+                dataset="CyberHarem/dataset",
+                config=None,
+                split=None,
+                hf_endpoint=hf_endpoint,
+                blocked_datasets=[],
+            )
+        update_dataset.assert_not_called()
 
 
 def test_not_ready_response_is_a_503_with_retry_after() -> None:
@@ -418,6 +436,9 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
     [
         ("EmptyDatasetError", HTTPStatus.NOT_IMPLEMENTED),
         ("DataFilesNotFoundError", HTTPStatus.NOT_IMPLEMENTED),
+        ("StreamingRowsError", HTTPStatus.NOT_IMPLEMENTED),
+        ("FeaturesError", HTTPStatus.NOT_IMPLEMENTED),
+        ("RowsPostProcessingError", HTTPStatus.NOT_IMPLEMENTED),
         ("PreviousStepStillProcessingError", HTTPStatus.SERVICE_UNAVAILABLE),
         ("UnexpectedError", HTTPStatus.INTERNAL_SERVER_ERROR),
         (None, HTTPStatus.INTERNAL_SERVER_ERROR),
