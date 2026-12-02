@@ -2,12 +2,14 @@
 # Copyright 2023 The HuggingFace Authors.
 
 from datetime import datetime
+from http import HTTPStatus
 from typing import Optional
 from unittest.mock import patch
 
 import pytest
 
 from libcommon.constants import (
+    DEFAULT_MAX_FAILED_RUNS,
     ERROR_CODES_TO_RETRY,
     PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
 )
@@ -444,6 +446,42 @@ def test_plan_retry_error_max_failed_runs(failed_runs: int, max_failed_runs: int
             # DC waits for the retry of DA. When DA is not retried, DC copies its error.
             jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
         )
+
+
+@pytest.mark.parametrize(
+    "failed_runs,should_create",
+    [
+        (0, True),
+        (DEFAULT_MAX_FAILED_RUNS - 1, True),
+        (DEFAULT_MAX_FAILED_RUNS, False),
+    ],
+)
+def test_plan_retry_streaming_rows_error_stored_as_501(failed_runs: int, should_create: bool) -> None:
+    processing_graph = PROCESSING_GRAPH_GENEALOGY
+    compute_all(processing_graph=processing_graph)
+
+    put_cache(
+        step=STEP_DA,
+        dataset=DATASET_NAME,
+        revision=REVISION_NAME,
+        error_code="StreamingRowsError",
+        failed_runs=failed_runs,
+        error_http_status=HTTPStatus.NOT_IMPLEMENTED,
+    )
+    dataset_backfill_plan = get_dataset_backfill_plan(processing_graph=processing_graph)
+    cache_is_error_to_retry = [ARTIFACT_DA] if should_create else []
+    assert_dataset_backfill_plan(
+        dataset_backfill_plan=dataset_backfill_plan,
+        config_names=[],
+        cache_status={
+            "cache_is_error_to_retry": cache_is_error_to_retry,
+            "cache_is_outdated_by_parent": [ARTIFACT_DC],
+        },
+        queue_status={"in_process": []},
+        tasks=[],
+        # DC waits for the retry of DA. When DA is not retried, DC copies its error.
+        jobs_to_create=[ARTIFACT_DA] if should_create else [ARTIFACT_DC],
+    )
 
 
 @pytest.mark.parametrize(

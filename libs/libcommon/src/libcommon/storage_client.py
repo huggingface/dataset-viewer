@@ -17,6 +17,10 @@ class StorageClientInitializeError(Exception):
     pass
 
 
+class StorageClientError(Exception):
+    """The storage could not be read or written, whatever the dataset."""
+
+
 class StorageClient:
     """
     A resource that represents a connection to a storage client.
@@ -84,7 +88,17 @@ class StorageClient:
         return f"{self.storage_root}/{path}"
 
     def exists(self, path: str) -> bool:
-        return bool(self._fs.exists(self.get_full_path(path)))
+        try:
+            return bool(self._fs.exists(self.get_full_path(path)))
+        except Exception as err:
+            raise StorageClientError("Cannot check if a file exists in the storage.") from err
+
+    def write_file(self, path: str, data: bytes) -> None:
+        try:
+            with self._fs.open(self.get_full_path(path), "wb") as f:
+                f.write(data)
+        except Exception as err:
+            raise StorageClientError("Cannot write a file to the storage.") from err
 
     def get_url(self, path: str, revision: str) -> str:
         return self.prepare_url(self.get_unprepared_url(path), revision=revision)

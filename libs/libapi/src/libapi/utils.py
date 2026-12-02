@@ -17,8 +17,11 @@ from libcommon.exceptions import (
     DatasetGenerationCastError,
     DatasetGenerationError,
     EmptyDatasetError,
+    FeaturesError,
     FileFormatMismatchBetweenSplitsError,
     PreviousStepStillProcessingError,
+    RowsPostProcessingError,
+    StreamingRowsError,
 )
 from libcommon.operations import update_dataset
 from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
@@ -97,8 +100,11 @@ STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
             DatasetGenerationCastError,
             DatasetGenerationError,
             EmptyDatasetError,
+            FeaturesError,
             FileFormatMismatchBetweenSplitsError,
             PreviousStepStillProcessingError,
+            RowsPostProcessingError,
+            StreamingRowsError,
         )
     )
 }
