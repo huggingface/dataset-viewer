@@ -475,6 +475,8 @@ async def test_rows_index_query_with_too_big_rows(
     # test the same with page pruning API
     with pytest.raises(TooBigRows):
         await index.query_libviewer_index(offset=0, length=2)
+    with pytest.raises(TooBigRows):
+        await index.scan_size(offset=0, length=2)
 
 
 @pytest.mark.anyio

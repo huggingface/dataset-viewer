@@ -194,6 +194,8 @@ def try_backfill_dataset_then_raise(
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
+    if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
+        raise ResponseNotFoundError("Not found.")
     logging.debug("No pending job that could create the expected cache entry")
     if has_some_cache(dataset=dataset):
         logging.debug(
@@ -254,8 +256,6 @@ def get_cache_entry_from_step(
     try:
         return get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
     except CachedArtifactNotFoundError:
-        if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
-            raise ResponseNotFoundError("Not found.")
         try_backfill_dataset_then_raise(
             processing_step_name=processing_step_name,
             dataset=dataset,

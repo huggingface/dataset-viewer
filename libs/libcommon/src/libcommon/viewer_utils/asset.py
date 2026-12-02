@@ -7,6 +7,7 @@ import gc
 import logging
 import os
 import threading
+import traceback
 from collections import Counter
 from collections.abc import Callable, Hashable
 from io import BufferedReader, BytesIO
@@ -944,8 +945,7 @@ def _render_trimesh_scene_to_png(
 
     # 5. Initialize the offscreen renderer: an OpenGL context, and the pyrender renderer which uses
     # it. They are not managed by pyrender's OffscreenRenderer, as deleting it would terminate the
-    # EGL display shared by the whole process (see _delete_pyrender_platform), and would run a full
-    # garbage collection for every rendered row.
+    # EGL display shared by the whole process (see _delete_pyrender_platform).
     viewport_width = width * MESH_THUMBNAIL_SUPERSAMPLING
     viewport_height = height * MESH_THUMBNAIL_SUPERSAMPLING
     platform = _create_pyrender_platform(viewport_width, viewport_height)
@@ -1021,6 +1021,10 @@ def create_mesh_thumbnail(
                 _render_trimesh_scene_to_png(
                     load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
                 )
+            except BaseException as err:
+                # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
+                traceback.clear_frames(err.__traceback__)
+                raise
             finally:
                 # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
                 # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
