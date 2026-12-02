@@ -297,7 +297,9 @@ def test_the_memory_watchdog_logs_the_running_job_close_to_the_limit(
 
 class PidJobRunner(DummyJobRunner):
     def compute(self) -> Iterator[CompleteJobResult]:
-        yield CompleteJobResult({"pid": os.getpid()})
+        had_cache = bool(HfFileSystem._cache)
+        HfFileSystem()  # fills the instance cache, like a job reading from the Hub
+        yield CompleteJobResult({"pid": os.getpid(), "had_cache": had_cache})
 
 
 class SlowJobRunner(DummyJobRunner):
@@ -369,14 +371,17 @@ def test_the_jobs_reuse_the_child_process(
         job_info=job_info, app_config=loop.app_config
     )
     loop._get_pod_memory_limit_bytes = lambda: 10 * 1024**3  # type: ignore[method-assign]
-    pids = []
+    monkeypatch.setattr(loop_module, "_get_private_memory_bytes", lambda pid: 0)
+    contents = []
     try:
         for dataset in ["dataset1", "dataset2"]:
             loop.queue.add_job(job_type=JOB_TYPE, dataset=dataset, revision="revision", difficulty=60)
             assert loop.process_next_job()
-            pids.append(get_response(kind=JOB_TYPE, dataset=dataset)["content"]["pid"])
+            contents.append(get_response(kind=JOB_TYPE, dataset=dataset)["content"])
             loop.queue.delete_dataset_waiting_jobs(dataset)  # the follow-up jobs the job created
+        pids = [content["pid"] for content in contents]
         assert pids[0] == pids[1] != os.getpid()
+        assert not contents[1]["had_cache"]
 
         # a child that holds too much memory is replaced after its job
         monkeypatch.setattr(loop_module, "_get_private_memory_bytes", lambda pid: 10 * 1024**3)

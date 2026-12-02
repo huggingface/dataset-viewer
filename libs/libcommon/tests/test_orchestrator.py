@@ -625,7 +625,11 @@ def assert_failed_runs(failed_runs: int) -> None:
 
 
 def run_job(
-    revision: str, http_status: HTTPStatus, error_code: Optional[str] = None, difficulty: int = DIFFICULTY
+    revision: str,
+    http_status: HTTPStatus,
+    error_code: Optional[str] = None,
+    difficulty: int = DIFFICULTY,
+    details: Optional[Mapping[str, Any]] = None,
 ) -> None:
     Queue().add_job(
         dataset=DATASET_NAME,
@@ -645,7 +649,7 @@ def run_job(
             content=CONFIG_NAMES_CONTENT,
             http_status=http_status,
             error_code=error_code,
-            details=None,
+            details=details,
             progress=1.0,
         ),
         duration=1,
@@ -699,6 +703,16 @@ def test_a_memory_kill_sets_a_min_difficulty_kept_across_revisions_and_successes
 def test_a_memory_kill_sends_the_next_jobs_to_the_next_worker_size(difficulty: int, expected: int) -> None:
     run_job(REVISION_NAME, HTTPStatus.NOT_IMPLEMENTED, "JobManagerExceededMaximumMemoryError", difficulty=difficulty)
     assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] == expected
+
+
+def test_a_memory_error_copied_from_a_parent_sets_no_min_difficulty() -> None:
+    run_job(
+        REVISION_NAME,
+        HTTPStatus.NOT_IMPLEMENTED,
+        "JobManagerExceededMaximumMemoryError",
+        details={"copied_from_artifact": {"kind": "parent", "dataset": DATASET_NAME, "config": None, "split": None}},
+    )
+    assert get_response_metadata(kind=STEP_DA, dataset=DATASET_NAME)["min_difficulty"] is None
 
 
 def test_other_errors_set_no_min_difficulty() -> None:
