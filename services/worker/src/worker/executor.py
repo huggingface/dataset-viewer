@@ -19,14 +19,12 @@ from libcommon.queue.jobs import Queue
 from libcommon.utils import get_datetime, get_duration
 from mirakuru import OutputExecutor, ProcessExitedWithError, TCPExecutor
 
-from worker import start_web_app, start_worker_loop
 from worker.config import AppConfig, UvicornConfig
 from worker.job_manager import JobManager
-from worker.job_runner_factory import JobRunnerFactory
-from worker.loop import WorkerState, get_max_job_duration_seconds
+from worker.shared import WorkerState, get_max_job_duration_seconds
 
-START_WORKER_LOOP_PATH = start_worker_loop.__file__
-START_WEB_APP_PATH = start_web_app.__file__
+START_WORKER_LOOP_PATH = os.path.join(os.path.dirname(__file__), "start_worker_loop.py")
+START_WEB_APP_PATH = os.path.join(os.path.dirname(__file__), "start_web_app.py")
 
 # Seconds to wait for the web app to accept connections. It has to cover a cold start on a
 # CPU-throttled worker, where the imports alone can take tens of seconds: timing out here
@@ -85,9 +83,8 @@ def _parse_job_info(job_info: Optional[dict[str, Any]]) -> Optional[JobInfo]:
 
 
 class WorkerExecutor:
-    def __init__(self, app_config: AppConfig, job_runner_factory: JobRunnerFactory, state_file_path: str) -> None:
+    def __init__(self, app_config: AppConfig, state_file_path: str) -> None:
         self.app_config = app_config
-        self.job_runner_factory = job_runner_factory
         self.state_file_path = state_file_path
 
         max_missing_heartbeats = self.app_config.worker.max_missing_heartbeats
@@ -231,8 +228,7 @@ class WorkerExecutor:
         queue = Queue()
         stuck = queue.get_stuck_jobs(max_seconds_without_heartbeat=self.max_seconds_without_heartbeat_for_zombies)
         for job_info, reason in stuck:
-            job_runner = self.job_runner_factory.create_job_runner(job_info)
-            job_manager = JobManager(job_info=job_info, app_config=self.app_config, job_runner=job_runner)
+            job_manager = JobManager(job_info=job_info, app_config=self.app_config)
             if reason == "terminated":
                 job_manager.set_terminated()
             else:
@@ -258,8 +254,7 @@ class WorkerExecutor:
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
                 finally:
-                    job_runner = self.job_runner_factory.create_job_runner(long_job)
-                    job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
+                    job_manager = JobManager(job_info=long_job, app_config=self.app_config)
                     # the loop can be killed after the job saved its result (eg. in finish_job), or the state can be
                     # older than the end of the job: the result must not be overwritten with an error
                     if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:

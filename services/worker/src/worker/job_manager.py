@@ -59,14 +59,14 @@ class JobManager:
     priority: Priority
     worker_config: WorkerConfig
     common_config: CommonConfig
-    job_runner: JobRunner
+    job_runner: Optional[JobRunner]
     job_runner_version: int
 
     def __init__(
         self,
         job_info: JobInfo,
         app_config: AppConfig,
-        job_runner: JobRunner,
+        job_runner: Optional[JobRunner] = None,
     ) -> None:
         self.job_info = job_info
         self.job_type = job_info["type"]
@@ -82,11 +82,20 @@ class JobManager:
         self.setup()
 
     def setup(self) -> None:
+        if self.job_runner is None:
+            return
         job_type = self.job_runner.get_job_type()
         if self.job_type != job_type:
             raise ValueError(
                 f"The submitted job type is {self.job_type}, but the job manager only processes {job_type}"
             )
+
+    @property
+    def runner(self) -> JobRunner:
+        # the executor creates its job managers without a job runner: it only saves errors and finishes jobs
+        if self.job_runner is None:
+            raise ValueError("This job manager has no job runner: it can't compute the job.")
+        return self.job_runner
 
     @property
     def failed_runs(self) -> int:
@@ -119,7 +128,7 @@ class JobManager:
     def run_job(self) -> Iterator[JobResult]:
         job_result: Optional[JobResult] = None
         try:
-            self.job_runner.validate()
+            self.runner.validate()
             for job_result in self.process():
                 yield job_result
         except Exception:
@@ -176,8 +185,8 @@ class JobManager:
         started_at = self.job_info["started_at"]
         try:
             try:
-                self.job_runner.pre_compute()
-                for job_result in self.job_runner.compute():
+                self.runner.pre_compute()
+                for job_result in self.runner.compute():
                     content = job_result.content
 
                     # Validate content size
@@ -233,7 +242,7 @@ class JobManager:
                 )
             finally:
                 # ensure the post_compute hook is called even if the compute raises an exception
-                self.job_runner.post_compute()
+                self.runner.post_compute()
             self.debug(
                 f"dataset={self.job_params['dataset']} revision={self.job_params['revision']} job_info={self.job_info}"
                 " is valid"
