@@ -1535,6 +1535,13 @@ def finish_job(
     return statistics
 
 
+def _get_steps_leading_to(processing_step_name: str, processing_graph: ProcessingGraph) -> list[ProcessingStep]:
+    return [
+        *processing_graph.get_ancestors(processing_step_name),
+        processing_graph.get_processing_step(processing_step_name),
+    ]
+
+
 def has_pending_ancestor_jobs(
     dataset: str,
     processing_step_name: str,
@@ -1563,9 +1570,7 @@ def has_pending_ancestor_jobs(
     Returns:
         `bool`: True if any of the artifact could exist, False otherwise.
     """
-    processing_step = processing_graph.get_processing_step(processing_step_name)
-    ancestors = processing_graph.get_ancestors(processing_step_name)
-    job_types = [ancestor.job_type for ancestor in ancestors] + [processing_step.job_type]
+    job_types = [step.job_type for step in _get_steps_leading_to(processing_step_name, processing_graph)]
     logging.debug(f"looking at ancestor jobs of {processing_step_name}: {job_types}")
     # check if a pending job exists for the artifact or one of its ancestors
     # note that we cannot know if the ancestor is really for the artifact (ie: ancestor is for config1,
@@ -1587,6 +1592,39 @@ def promote_preview_jobs(dataset: str) -> int:
         `int`: The number of promoted jobs.
     """
     return Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
+
+
+def promote_config_jobs(
+    dataset: str,
+    config: str,
+    split: Optional[str],
+    processing_step_name: str,
+    processing_graph: ProcessingGraph = processing_graph,
+) -> int:
+    """
+    Set the NORMAL priority on the LOW waiting and started jobs of a config (and of a split, if any) that lead to a
+        processing step, so that someone who asks for a config that is not the first one of the dataset gets it. Only
+        the first config of a dataset, and the first split of a config, get the priority of their parent (see
+        AfterJobPlan).
+
+    Args:
+        dataset (`str`): The name of the dataset.
+        config (`str`): The name of the config.
+        split (`str`, *optional*): The name of the split, if the asked step is at the split level.
+        processing_step_name (`str`): The processing step name (artifact) that was asked for.
+        processing_graph (`ProcessingGraph`, *optional*): The processing graph.
+
+    Returns:
+        `int`: The number of promoted jobs.
+    """
+    job_types = [
+        step.job_type
+        for step in _get_steps_leading_to(processing_step_name, processing_graph)
+        if step.input_type != "dataset"
+    ]
+    return Queue().promote_jobs(
+        dataset=dataset, job_types=job_types, config=config, split=split, priority=Priority.NORMAL
+    )
 
 
 def get_revision(dataset: str) -> Optional[str]:

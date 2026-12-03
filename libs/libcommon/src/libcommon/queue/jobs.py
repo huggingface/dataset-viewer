@@ -539,33 +539,50 @@ class Queue:
                 )
         return job
 
-    def promote_jobs(self, dataset: str, job_types: list[str]) -> int:
-        """Set the HIGH priority on the NORMAL and LOW waiting and started jobs of a dataset, for the given job types.
+    def promote_jobs(
+        self,
+        dataset: str,
+        job_types: list[str],
+        config: Optional[str] = None,
+        split: Optional[str] = None,
+        priority: Priority = Priority.HIGH,
+    ) -> int:
+        """Raise to a priority the lower priority waiting and started jobs of a dataset, for the given job types.
 
         A new revision deletes the waiting jobs of the other revisions, so the waiting jobs are the ones of the current
-        revision. A started job is promoted too: finish_job reads its priority again, so its children are created HIGH.
-        The metrics do not depend on the priority, so they are left untouched.
+        revision. A started job is promoted too: finish_job reads its priority again, so its children are created with
+        it. The metrics do not depend on the priority, so they are left untouched.
 
         Args:
             dataset (`str`): the dataset name
             job_types (`list[str]`): the job types to promote
+            config (`str`, *optional*): if not None, only the jobs of this config are promoted
+            split (`str`, *optional*): if not None, only the config-level jobs and the jobs of this split are promoted
+            priority (`Priority`, *optional*): the priority to set, HIGH by default
 
         Returns:
             `int`: the number of promoted jobs
         """
+        priorities = list(Priority)
+        lower_priorities = priorities[priorities.index(priority) + 1 :]
+        query: dict[str, Any] = {
+            "type": {"$in": job_types},
+            "dataset": dataset,
+            "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
+            "priority": {"$in": [lower_priority.value for lower_priority in lower_priorities]},
+        }
+        if config is not None:
+            query["config"] = config
+        if split is not None:
+            query["split"] = {"$in": [None, split]}
         # mongoengine's update() drops the hint, so the update goes through pymongo
         result = JobDocument._get_collection().update_many(
-            {
-                "type": {"$in": job_types},
-                "dataset": dataset,
-                "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
-                "priority": {"$in": [Priority.NORMAL.value, Priority.LOW.value]},
-            },
-            {"$set": {"priority": Priority.HIGH.value}},
-            hint=PROMOTE_JOBS_INDEX,
+            query, {"$set": {"priority": priority.value}}, hint=PROMOTE_JOBS_INDEX
         )
         if result.modified_count:
-            logging.info(f"Promoted {result.modified_count} jobs of {dataset} to the HIGH priority")
+            logging.info(
+                f"Promoted {result.modified_count} jobs of {dataset} {config=} {split=} to the {priority.value} priority"
+            )
         return result.modified_count
 
     def delete_job(self, job_id: str) -> JobDocument:
