@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from libapi.config import UvicornConfig
-from libapi.jwt_token import get_jwt_public_keys
+from libapi.jwt_token import get_jwt_public_keys, refresh_jwt_public_keys_regularly
 from libapi.routes.healthcheck import healthcheck_endpoint
 from libapi.routes.metrics import create_metrics_endpoint
 from libapi.utils import EXPOSED_HEADERS
@@ -116,9 +117,19 @@ def create_app_with_config(app_config: AppConfig, endpoint_config: EndpointConfi
     @asynccontextmanager
     async def lifespan(_app: Starlette):  # type: ignore[no-untyped-def]
         # Starlette 1.0 removed on_shutdown in favor of the ASGI lifespan protocol.
+        refreshing_keys = asyncio.create_task(
+            refresh_jwt_public_keys_regularly(
+                hf_jwt_public_keys,
+                algorithm_name=app_config.api.hf_jwt_algorithm,
+                public_key_url=app_config.api.hf_jwt_public_key_url,
+                additional_public_keys=app_config.api.hf_jwt_additional_public_keys,
+                timeout_seconds=app_config.api.hf_timeout_seconds,
+            )
+        )
         try:
             yield
         finally:
+            refreshing_keys.cancel()
             for resource in resources:
                 resource.release()
 
