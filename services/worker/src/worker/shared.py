@@ -8,9 +8,29 @@ from datetime import datetime
 from typing import NotRequired, Optional, TypedDict
 
 from libcommon.dtos import JobInfo
+from pymongo.errors import AutoReconnect, OperationFailure
 
 # the jobs of these datasets get this many times the maximum duration
 MAX_JOB_DURATION_COEFFICIENTS = {"cerebras/SlimPajama-627B": 10}
+
+# The codes of the errors of a replica set member that restarts or steps down: the next try reaches the new primary.
+TRANSIENT_MONGO_ERROR_CODES = {6, 7, 89, 91, 189, 9001, 10107, 11600, 11602, 13435, 13436}
+
+
+def is_transient_mongo_error(err: BaseException) -> bool:
+    # mongoengine raises its own errors (eg. OperationError("Update failed ...")) while it handles the pymongo error
+    seen: set[int] = set()
+    current: Optional[BaseException] = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AutoReconnect):
+            return True
+        if isinstance(current, OperationFailure) and (
+            current.code in TRANSIENT_MONGO_ERROR_CODES or current.has_error_label("RetryableWriteError")
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def get_max_job_duration_seconds(job_info: JobInfo, max_job_duration_seconds: float) -> float:

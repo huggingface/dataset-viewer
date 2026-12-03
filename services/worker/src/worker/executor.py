@@ -21,7 +21,7 @@ from mirakuru import OutputExecutor, ProcessExitedWithError, TCPExecutor
 
 from worker.config import AppConfig, UvicornConfig
 from worker.job_manager import JobManager
-from worker.shared import WorkerState, get_max_job_duration_seconds
+from worker.shared import WorkerState, get_max_job_duration_seconds, is_transient_mongo_error
 
 START_WORKER_LOOP_PATH = os.path.join(os.path.dirname(__file__), "start_worker_loop.py")
 START_WEB_APP_PATH = os.path.join(os.path.dirname(__file__), "start_web_app.py")
@@ -43,7 +43,14 @@ async def every(
     **kwargs: Any,
 ) -> None:
     while True:
-        out = func(*args, **kwargs)
+        try:
+            out = func(*args, **kwargs)
+        except Exception as err:
+            # an error ends the task for good, and the executor would stop killing the stuck and long jobs
+            if not is_transient_mongo_error(err):
+                raise
+            logging.warning(f"{func.__name__} failed while the database is not available: {err}")
+            out = None
         if stop_on is not None and out == stop_on:
             break
         delay = (

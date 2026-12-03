@@ -40,7 +40,7 @@ from worker.config import AppConfig
 from worker.job_manager import JobManager
 from worker.job_runner_factory import BaseJobRunnerFactory
 from worker.job_runners._job_runner_with_cache import JobRunnerWithCache
-from worker.shared import WorkerState, get_max_job_duration_seconds
+from worker.shared import WorkerState, get_max_job_duration_seconds, is_transient_mongo_error
 
 # glibc keeps freed memory in its arenas until asked to return it to the OS; malloc_trim is glibc-only.
 _MALLOC_TRIM = getattr(ctypes.CDLL(ctypes.util.find_library("c")), "malloc_trim", None)
@@ -345,7 +345,7 @@ class Loop:
                         return
                 else:
                     self.blocked_by_pod_memory_since = None
-                    if self.has_system_memory() and self.has_cpu() and self.process_next_job():
+                    if self.has_system_memory() and self.has_cpu() and self.try_process_next_job():
                         # loop immediately to try another job
                         # see https://github.com/huggingface/dataset-viewer/issues/265
                         continue
@@ -386,6 +386,17 @@ class Loop:
     def is_pod_memory_above(self, pct: int) -> bool:
         ratio = self.pod_memory_ratio()
         return ratio is not None and ratio >= pct / 100
+
+    def try_process_next_job(self) -> bool:
+        """Process the next job, and sleep instead of quitting when the database changes its primary."""
+        try:
+            return self.process_next_job()
+        except Exception as err:
+            if not is_transient_mongo_error(err):
+                raise
+            logging.warning(f"the database is not available, trying again after a sleep: {err}")
+            self.set_worker_state(current_job_info=None)
+            return False
 
     def process_next_job(self) -> bool:
         """Start the next job of the queue and process it.
