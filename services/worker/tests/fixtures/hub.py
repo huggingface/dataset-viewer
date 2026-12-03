@@ -10,10 +10,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, Optional, TypedDict, cast
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import requests
 from datasets import Dataset, Features, Value
 from huggingface_hub import HfApi
+from huggingface_hub.errors import BadRequestError
 from libcommon.viewer_utils.asset import DATASET_GIT_REVISION_PLACEHOLDER
 
 from ..constants import ASSETS_BASE_URL, CI_HUB_ENDPOINT, CI_URL_TEMPLATE, CI_USER, CI_USER_TOKEN
@@ -23,11 +26,26 @@ hf_api = HfApi(endpoint=CI_HUB_ENDPOINT)
 
 ANOTHER_CONFIG_NAME = "another_config_name"  # starts with "a" to be able to test ordre wrt "default" config
 
+# Just after a Xet upload, hub-ci can reject the commit because its Xet index doesn't list the file yet.
+XET_INDEX_LAG_ERROR = "LFS pointer pointed to a file that does not exist"
+UPLOAD_ATTEMPTS = 4
+
 
 def get_default_config_split() -> tuple[str, str]:
     config = "default"
     split = "train"
     return config, split
+
+
+def retry_on_xet_index_lag(upload: Callable[[], Any]) -> None:
+    for attempt in range(UPLOAD_ATTEMPTS):
+        try:
+            upload()
+            return
+        except BadRequestError as err:
+            if XET_INDEX_LAG_ERROR not in str(err) or attempt == UPLOAD_ATTEMPTS - 1:
+                raise
+            time.sleep(2**attempt)
 
 
 def create_hub_dataset_repo(
@@ -42,15 +60,21 @@ def create_hub_dataset_repo(
     dataset_name = f"{prefix}-{int(time.time() * 10e3)}"
     repo_id = f"{CI_USER}/{dataset_name}"
     if dataset is not None:
-        dataset.push_to_hub(repo_id=repo_id, private=private, token=CI_USER_TOKEN, embed_external_files=True)
+        retry_on_xet_index_lag(
+            lambda: dataset.push_to_hub(
+                repo_id=repo_id, private=private, token=CI_USER_TOKEN, embed_external_files=True
+            )
+        )
     elif configs is not None:
-        for config_name, dataset in configs.items():
-            dataset.push_to_hub(
-                repo_id=repo_id,
-                private=private,
-                token=CI_USER_TOKEN,
-                embed_external_files=True,
-                config_name=config_name,
+        for config_name, config_dataset in configs.items():
+            retry_on_xet_index_lag(
+                lambda: config_dataset.push_to_hub(
+                    repo_id=repo_id,
+                    private=private,
+                    token=CI_USER_TOKEN,
+                    embed_external_files=True,
+                    config_name=config_name,
+                )
             )
     else:
         hf_api.create_repo(repo_id=repo_id, token=CI_USER_TOKEN, repo_type=DATASET, private=private)
@@ -65,12 +89,14 @@ def create_hub_dataset_repo(
 
     if file_paths is not None:
         for file_path in file_paths:
-            hf_api.upload_file(
-                token=CI_USER_TOKEN,
-                path_or_fileobj=file_path,
-                path_in_repo=Path(file_path).name.replace("{dataset_name}", dataset_name),
-                repo_id=repo_id,
-                repo_type=DATASET,
+            retry_on_xet_index_lag(
+                lambda: hf_api.upload_file(
+                    token=CI_USER_TOKEN,
+                    path_or_fileobj=file_path,
+                    path_in_repo=Path(file_path).name.replace("{dataset_name}", dataset_name),
+                    repo_id=repo_id,
+                    repo_type=DATASET,
+                )
             )
     return repo_id
 
@@ -375,6 +401,15 @@ def hub_public_parquet_splits_empty_rows(tmp_path_factory: pytest.TempPathFactor
 
     repo_id = create_hub_dataset_repo(prefix="hub_public_parquet_splits_empty_rows", file_paths=[path])
 
+    yield repo_id
+    delete_hub_dataset_repo(repo_id=repo_id)
+
+
+@pytest.fixture(scope="session")
+def hub_public_brotli_parquet(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    path = str(tmp_path_factory.mktemp("data") / "train.parquet")
+    pq.write_table(pa.table({"col": ["a", "b", "c"]}), path, compression="brotli")
+    repo_id = create_hub_dataset_repo(prefix="hub_public_brotli_parquet", file_paths=[path])
     yield repo_id
     delete_hub_dataset_repo(repo_id=repo_id)
 
@@ -801,7 +836,9 @@ PRESIDIO_SCAN_rows = [
 @pytest.fixture
 def hub_responses_does_not_exist() -> HubDatasetTest:
     return {
-        "name": "does_not_exist",
+        # must be a well-formed "namespace/name" repo id: an id without a namespace is rejected as
+        # invalid before any Hub call, so it would not exercise the "does not exist on the Hub" path
+        "name": f"{CI_USER}/does_not_exist",
         "config_names_response": None,
         "splits_response": None,
         "first_rows_response": None,

@@ -16,7 +16,7 @@ watchdog = { extras = ["watchmedo"], version = "^2.2.1" }
 bandit = "^1.7.4"
 mypy = "^1.10.0"
 pip-audit = "^2.7.3"
-pytest = "^8.2.2"
+pytest = "^9.1.1"
 pytest-memray = "^1.6.0"
 ruff = "^0"
 types-jsonschema = "^4.17.0.4"
@@ -59,4 +59,8 @@ extend-select = [
     # flake8-pep585:
     "UP006",  # non-pep585-annotation
     "UP035",  # deprecated-import
+    "TID251",  # banned-api
 ]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"tqdm.contrib.concurrent".msg = "its global lock deadlocks under concurrent calls, use libcommon.utils.thread_map"

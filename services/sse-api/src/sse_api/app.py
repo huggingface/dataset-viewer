@@ -4,11 +4,11 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-import uvicorn
 from libapi.config import UvicornConfig
 from libapi.routes.healthcheck import healthcheck_endpoint
 from libapi.routes.metrics import create_metrics_endpoint
 from libapi.utils import EXPOSED_HEADERS
+from libapi.uvicorn import run as serve
 from libcommon.constants import CACHE_COLLECTION_RESPONSES
 from libcommon.log import init_logging
 from libcommon.resources import CacheMongoResource
@@ -73,9 +73,7 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):  # type: ignore[no-untyped-def]
-        # Starlette 1.0 removed on_startup/on_shutdown in favor of the ASGI lifespan
-        # protocol. start_watching is sync; stop_watching is async.
-        hub_cache_watcher.start_watching()
+        await hub_cache_watcher.start_watching()
         try:
             yield
         finally:
@@ -90,10 +88,9 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
 
 def start() -> None:
     uvicorn_config = UvicornConfig.from_env()
-    uvicorn.run(
+    serve(
         "app:create_app",
         host=uvicorn_config.hostname,
         port=uvicorn_config.port,
-        factory=True,
         workers=uvicorn_config.num_workers,
     )

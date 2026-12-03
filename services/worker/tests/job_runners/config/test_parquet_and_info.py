@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
+import errno
 import io
 import os
 import zipfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import datasets.builder
 import datasets.config
+import datasets.exceptions
 import datasets.info
 import fsspec
 import pandas as pd
@@ -23,8 +25,11 @@ from datasets.packaged_modules.generator.generator import (
     Generator as ParametrizedGeneratorBasedBuilder,
 )
 from datasets.utils.py_utils import asdict
-from huggingface_hub.hf_api import CommitOperation, CommitOperationAdd, HfApi
+from huggingface_hub import hf_file_system
+from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
+from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
+from libcommon.exceptions import DatasetGenerationError, ParquetBrotliCompressionNotSupportedError
 from libcommon.queue.jobs import Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
@@ -43,6 +48,7 @@ from worker.job_runners.config.parquet_and_info import (
     get_delete_operations,
     get_urlpaths_in_gen_kwargs,
     get_writer_batch_size_from_info,
+    hf_file_system_reads_with_timeout,
     limit_parquet_writes,
     list_generated_parquet_files,
     parse_repo_filename,
@@ -52,7 +58,7 @@ from worker.job_runners.config.parquet_and_info import (
 from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner
 from worker.resources import LibrariesResource
 
-from ...constants import CI_HUB_ENDPOINT, CI_USER_TOKEN
+from ...constants import CI_HUB_ENDPOINT, CI_URL_TEMPLATE, CI_USER_TOKEN
 from ...fixtures.hub import HubDatasetTest
 from ..utils import REVISION_NAME
 
@@ -156,6 +162,39 @@ def test_compute(
 
 
 @pytest.mark.parametrize(
+    "cause,expected_error",
+    [
+        (OSError(errno.ENOSPC, "No space left on device"), OSError),
+        (MemoryError(), MemoryError),
+        (ValueError("bad row"), DatasetGenerationError),
+    ],
+)
+def test_compute_keeps_the_worker_errors_out_of_the_dataset_generation_error(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_responses_public: HubDatasetTest,
+    cause: Exception,
+    expected_error: type[Exception],
+) -> None:
+    # the worker errors are not cached as a DatasetGenerationError (501, a dataset problem)
+    dataset = hub_responses_public["name"]
+    config = hub_responses_public["config_names_response"]["config_names"][0]["config"]
+    job_runner = get_job_runner(dataset, config, app_config)
+
+    def raise_a_generation_error(*args: Any, **kwargs: Any) -> Any:
+        raise datasets.exceptions.DatasetGenerationError("An error occurred while generating the dataset") from cause
+
+    job_runner.pre_compute()
+    with (
+        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", raise_a_generation_error),
+        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", raise_a_generation_error),
+        pytest.raises(expected_error),
+    ):
+        list(job_runner.compute())
+    job_runner.post_compute()
+
+
+@pytest.mark.parametrize(
     "name,expected",
     [("public", False), ("big", True)],
 )
@@ -219,6 +258,21 @@ def test_supported_if_big_parquet(
     assert content
     assert len(content["parquet_files"]) == 1
     assert_content_is_equal(content, hub_responses_big["parquet_and_info_response"])
+
+
+def test_brotli_parquet_is_refused(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_public_brotli_parquet: str,
+) -> None:
+    dataset = hub_public_brotli_parquet
+    job_runner = get_job_runner(dataset, "default", app_config)
+    job_runner.pre_compute()
+    with pytest.raises(ParquetBrotliCompressionNotSupportedError):
+        list(job_runner.compute())
+    job_runner.post_compute()
+    hf_api = HfApi(endpoint=CI_HUB_ENDPOINT, token=CI_USER_TOKEN)
+    assert not hf_api.list_repo_refs(dataset, repo_type="dataset").converts
 
 
 def test_partially_converted_if_big_non_parquet(
@@ -461,14 +515,19 @@ class JobRunnerArgs(TypedDict):
 
 
 def launch_job_runner(job_runner_args: JobRunnerArgs) -> CompleteJobResult:
-    from libcommon.resources import CacheMongoResource
+    from libcommon.resources import CacheMongoResource, QueueMongoResource
 
     config = job_runner_args["config"]
     dataset = job_runner_args["dataset"]
     revision = job_runner_args["revision"]
     app_config = job_runner_args["app_config"]
     tmp_path = job_runner_args["tmp_path"]
-    with CacheMongoResource(database=app_config.cache.mongo_database, host=app_config.cache.mongo_url):
+    # the queue connection is required by the git branch lock, and a pool worker only inherits it
+    # from the parent process when it is forked
+    with (
+        CacheMongoResource(database=app_config.cache.mongo_database, host=app_config.cache.mongo_url),
+        QueueMongoResource(database=app_config.queue.mongo_database, host=app_config.queue.mongo_url),
+    ):
         job_runner = ConfigParquetAndInfoJobRunner(
             job_info=JobInfo(
                 job_id=f"job_{config}",
@@ -496,6 +555,9 @@ def set_hub_ci_env() -> None:
     os.environ["HF_ENDPOINT"] = CI_HUB_ENDPOINT
     datasets.config.HF_ENDPOINT = CI_HUB_ENDPOINT
     huggingface_hub.constants.ENDPOINT = CI_HUB_ENDPOINT
+    # huggingface_hub builds this template from the endpoint at import time, so it still points to
+    # prod in a child process that did not inherit the monkeypatches from `monkeypatch_session`
+    huggingface_hub.constants.HUGGINGFACE_CO_URL_TEMPLATE = CI_URL_TEMPLATE
 
 
 def test_concurrency(
@@ -964,3 +1026,13 @@ def test_disallow_embed_local_files(text_file: str, tmp_path: Path) -> None:
         builder.download_and_prepare(file_format="parquet")
         table = pq.read_table(list(Path(cache_dir).rglob("*.parquet"))[0])
         assert table.to_pydict() == {"image": [{"bytes": None, "path": text_file}]}
+
+
+def test_hf_file_system_reads_with_timeout() -> None:
+    # HfFileSystem reads the Xet files with the session that its module-level get_xet_session returns
+    with hf_file_system_reads_with_timeout():
+        session = hf_file_system.get_xet_session()
+        assert session is hf_file_system.get_xet_session()
+    assert hf_file_system.get_xet_session() is not session
+    assert "client.read_timeout=datetime.timedelta(seconds=10)" in repr(session)
+    assert "client.connect_timeout=datetime.timedelta(seconds=10)" in repr(session)

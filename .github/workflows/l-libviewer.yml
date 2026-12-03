@@ -19,19 +19,24 @@ env:
   python-version: "3.14.5"
   poetry-version: "2.1.4"
 
+
+permissions: {}
+
 jobs:
   quality-libviewer:
-    runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+    runs-on: "ubuntu-24.04"
     defaults:
       run:
         shell: bash
         working-directory: libs/libviewer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }}
       - name: Use Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.python-version }}
       - name: Install dependencies
@@ -45,23 +50,27 @@ jobs:
         run: cargo check --all --all-targets
       - name: Cargo Clippy
         run: cargo clippy --all --all-targets -- -D warnings
+      - name: Cargo Test
+        run: cargo test --all
       - name: Ruff Check
         run: poetry run ruff check .
       - name: Ruff Format
         run: poetry run ruff format --check .
 
   unit-tests-libviewer:
-    runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+    runs-on: "ubuntu-24.04"
     defaults:
       run:
         shell: bash
         working-directory: libs/libviewer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }} maturin
       - name: Use Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.python-version }}
       - name: Install dependencies
@@ -72,4 +81,4 @@ jobs:
       - name: Build libviewer
         run: poetry run maturin develop
       - name: Run unit tests
-        run: poetry run python -m pytest -sv libviewer/tests
+        run: poetry run python -m pytest -sv libviewer/tests tests/test_scan_size_limit.py

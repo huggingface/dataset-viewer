@@ -10,6 +10,7 @@ from mongoengine.fields import DateTimeField, EnumField, IntField, ObjectIdField
 from mongoengine.queryset.queryset import QuerySet
 
 from libcommon.constants import (
+    DEFAULT_DIFFICULTY_MAX,
     QUEUE_MONGOENGINE_ALIAS,
     TYPE_STATUS_AND_DATASET_STATUS_JOB_COUNTS_COLLECTION,
     WORKER_TYPE_JOB_COUNTS_COLLECTION,
@@ -101,6 +102,18 @@ class WorkerSizeJobsCountDocument(Document):
             return WorkerSize.medium
         return WorkerSize.heavy
 
+    @staticmethod
+    def get_worker_size_max_difficulty(difficulty: int) -> int:
+        """The highest difficulty of the worker size of this difficulty."""
+        return {WorkerSize.light: 40, WorkerSize.medium: 70}.get(
+            WorkerSizeJobsCountDocument.get_worker_size(difficulty), DEFAULT_DIFFICULTY_MAX
+        )
+
+    @staticmethod
+    def get_next_worker_size_difficulty(difficulty: int) -> int:
+        """The lowest difficulty of the next bigger worker size, or the max difficulty for the biggest one."""
+        return min(WorkerSizeJobsCountDocument.get_worker_size_max_difficulty(difficulty) + 1, DEFAULT_DIFFICULTY_MAX)
+
     meta = {
         "collection": WORKER_TYPE_JOB_COUNTS_COLLECTION,
         "db_alias": QUEUE_MONGOENGINE_ALIAS,
@@ -144,6 +157,27 @@ def decrease_metric(job_type: str, status: str, difficulty: int) -> None:
 
 def decrease_worker_size_metrics(difficulty: int) -> None:
     _update_worker_size_metrics(DEFAULT_DECREASE_AMOUNT, difficulty)
+
+
+def update_worker_size_metrics(dataset: str, previous_difficulty: int, new_difficulty: int) -> None:
+    """Move one waiting job from the worker size of the previous difficulty to the one of the new difficulty.
+
+    It's used when the difficulty of a job in the queue is updated: the job is not deleted nor created, only the
+    bucket it is counted in changes. It's a no-op if both difficulties are handled by the same worker size.
+
+    Args:
+        dataset (`str`): the dataset of the job. The jobs of the blocked datasets are not counted.
+        previous_difficulty (`int`): the difficulty the job had
+        new_difficulty (`int`): the difficulty the job has now
+    """
+    if is_blocked(dataset):
+        # as in increase_metric, the jobs of the blocked datasets are not counted in these metrics
+        return
+    previous_worker_size = WorkerSizeJobsCountDocument.get_worker_size(difficulty=previous_difficulty)
+    new_worker_size = WorkerSizeJobsCountDocument.get_worker_size(difficulty=new_difficulty)
+    if previous_worker_size is not new_worker_size:
+        _update_worker_size_metrics(DEFAULT_DECREASE_AMOUNT, previous_difficulty)
+        _update_worker_size_metrics(DEFAULT_INCREASE_AMOUNT, new_difficulty)
 
 
 def update_metrics_for_type(

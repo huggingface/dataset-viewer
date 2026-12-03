@@ -10,6 +10,7 @@
   {{ include "envS3" . | nindent 2 }}
   {{ include "envCloudfront" . | nindent 2 }}
   {{ include "envQueue" . | nindent 2 }}
+  {{ include "envSecrets" . | nindent 2 }}
   {{ include "envCommon" . | nindent 2 }}
   {{ include "envHf" . | nindent 2 }}
   {{ include "envLog" . | nindent 2 }}
@@ -32,6 +33,7 @@
     value: {{ .Values.api.uvicornNumWorkers | quote }}
   - name: API_UVICORN_PORT
     value: {{ .Values.api.uvicornPort | quote }}
+  {{- include "datasetsServer.csi.volumeMountBlock" . | nindent 2 }}
   securityContext:
     allowPrivilegeEscalation: false
   readinessProbe:
@@ -42,6 +44,13 @@
       port: {{ .Values.api.uvicornPort }}
   livenessProbe:
     failureThreshold: 30
+    periodSeconds: 5
+    httpGet:
+      path: /healthcheck
+      port: {{ .Values.api.uvicornPort }}
+  # the uvicorn workers can take more than the 150 s of the liveness probe to start when the pods start together
+  startupProbe:
+    failureThreshold: 60
     periodSeconds: 5
     httpGet:
       path: /healthcheck

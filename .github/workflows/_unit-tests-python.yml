@@ -12,31 +12,48 @@ on:
         required: false
         type: string
         default: ""
+
+
 env:
   # required to get access to use a cached poetry venv in "/home/runner/.cache/pypoetry/virtualenvs"
   POETRY_VIRTUALENVS_IN_PROJECT: false
   mongo-port: "27017"
-  mongo-version: "6.0.9"
+  mongo-version: "8.3.13-4"
   python-version: "3.14.5"
   poetry-version: "2.1.4"
   replicaset: "rs0"
+permissions: {}
+
 jobs:
   unit-tests:
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
         working-directory: ${{ inputs.working-directory }}
-    runs-on: "ubuntu-latest"
+    # MongoDB 8.x refuses to start on Linux kernel 6.19+ (SERVER-121912), which ubuntu-latest now runs.
+    # Move back to ubuntu-latest once the test image supports its kernel (8.3.14+ on kernel 7.0.14+).
+    runs-on: "ubuntu-22.04"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }}
       - name: Use Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.python-version }}
       - name: Install packages
-        run: sudo apt update; sudo apt install -y ffmpeg libavcodec-extra libsndfile1 libjpeg-dev zlib1g-dev
+        run: sudo apt update; sudo apt install -y ffmpeg libavcodec-extra libsndfile1 libjpeg-dev zlib1g-dev libegl1 libegl-mesa0
+      - name: Cache the libviewer Rust build
+        # every package installs libviewer through libcommon, and building it takes about 5 minutes. A cache key is
+        # saved once: only the libcommon unit tests write it, after a full build, and every other job reads it.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: libs/libviewer
+          shared-key: libviewer
+          add-job-id-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.working-directory == 'libs/libcommon' }}
       - name: Install dependencies
         # "poetry env use" is required: https://github.com/actions/setup-python/issues/374#issuecomment-1088938718
         run: |
@@ -46,7 +63,9 @@ jobs:
         env:
           MONGO_PORT: ${{ env.mongo-port }}
           MONGO_REPLICASET: ${{ env.replicaset }}
-        run: docker compose -f docker-compose-mongo.yml up -d --wait --wait-timeout 20
+        run: |
+          uname -r
+          docker compose -f docker-compose-mongo.yml up -d --wait --wait-timeout 20
         working-directory: ./tools
       - name: Run unit tests
         env:
@@ -56,8 +75,4 @@ jobs:
           CI_SPAWNING_TOKEN: ${{ secrets.CI_SPAWNING_TOKEN }}
           ASSETS_STORAGE_ROOT: /tmp/assets
           CACHED_ASSETS_STORAGE_ROOT: /tmp/cached-assets
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-          CLOUDFRONT_KEY_PAIR_ID: "K1MTLUUQ6YN2UZ"
-          CLOUDFRONT_PRIVATE_KEY: ${{ secrets.CLOUDFRONT_PRIVATE_KEY }}
         run: poetry run python -m pytest -s -m "not real_dataset and not integration"

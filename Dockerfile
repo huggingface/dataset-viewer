@@ -26,9 +26,16 @@ RUN maturin build --release --strip --out /tmp/dist
 # Base stage with shared setup
 FROM python:${PYTHON_VERSION}-slim AS libcommon
 
-# System dependencies
-RUN apt-get update \
-    && apt-get install -y unzip wget procps htop ffmpeg libavcodec-extra libsndfile1 libjpeg-dev zlib1g-dev \
+# System dependencies.
+# APT_SNAPSHOT is bumped weekly (see cd.yml) to bust this layer's build cache so
+# Debian security updates reach the published images.
+ARG APT_SNAPSHOT=base
+RUN echo "apt snapshot: ${APT_SNAPSHOT}" \
+    && apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y unzip wget procps htop ffmpeg libavcodec-extra libsndfile1 libjpeg-dev zlib1g-dev libzstd1 \
+      libegl1 libegl-mesa0 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge 1.5.7+dfsg-1+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Common environment variables
@@ -100,12 +107,14 @@ CMD ["poetry", "run", "python", "src/rows/main.py"]
 
 # Search service
 FROM libapi AS search
+ARG DUCKDB_INDEX_EXTENSIONS_DIRECTORY="/tmp/duckdb-extensions"
 COPY services/search /src/services/search
 WORKDIR /src/services/search
 RUN poetry install --no-cache
 # Install libviewer wheel built in the viewer stage
 COPY --from=viewer /tmp/dist /tmp/dist
 RUN pip install /tmp/dist/libviewer-*.whl
+RUN python -c "import duckdb; duckdb.execute(\"SET extension_directory = '$DUCKDB_INDEX_EXTENSIONS_DIRECTORY'; INSTALL 'fts';\")"
 CMD ["poetry", "run", "python", "src/search/main.py"]
 
 # SSE API service

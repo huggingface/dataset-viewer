@@ -13,7 +13,9 @@ ApiErrorCode = Literal[
     "ExternalAuthenticatedError",
     "ExternalUnauthenticatedError",
     "InvalidParameter",
+    "JobNotFound",
     "JWTExpiredSignature",
+    "JWTInvalidClaimIss",
     "JWTInvalidClaimRead",
     "JWTInvalidClaimSub",
     "JWTInvalidKeyOrAlgorithm",
@@ -22,6 +24,7 @@ ApiErrorCode = Literal[
     "JWTMissingRequiredClaim",
     "MissingProcessingStepsError",
     "MissingRequiredParameter",
+    "ParquetSchemaMismatchError",
     "RenamedDatasetError",
     "ResponseNotFound",
     "ResponseNotReady",
@@ -30,6 +33,7 @@ ApiErrorCode = Literal[
     "TransformRowsProcessingError",
     "UnexpectedApiError",
     "UnprocessableIndexError",
+    "UnreadableParquetFileError",
 ]
 
 
@@ -47,6 +51,7 @@ class ApiError(CustomError):
         super().__init__(
             message=message, status_code=status_code, code=code, cause=cause, disclose_cause=disclose_cause
         )
+        self.headers: dict[str, str] = {}
 
 
 class AuthCheckHubRequestError(ApiError):
@@ -94,6 +99,13 @@ class InvalidParameterError(ApiError):
         super().__init__(message, HTTPStatus.UNPROCESSABLE_ENTITY, "InvalidParameter")
 
 
+class JobNotFoundError(ApiError):
+    """The job has not been found in the queue."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_FOUND, "JobNotFound", cause=cause, disclose_cause=False)
+
+
 class JWTKeysError(ApiError):
     """The public keys for decoding JWT could not be created."""
 
@@ -106,6 +118,13 @@ class MissingRequiredParameterError(ApiError):
 
     def __init__(self, message: str):
         super().__init__(message, HTTPStatus.UNPROCESSABLE_ENTITY, "MissingRequiredParameter")
+
+
+class ParquetSchemaMismatchError(ApiError):
+    """The parquet files of the split do not match the features of the split."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "ParquetSchemaMismatchError", cause, True)
 
 
 class ResponseNotFoundError(ApiError):
@@ -123,10 +142,11 @@ class RenamedDatasetError(ApiError):
 
 
 class ResponseNotReadyError(ApiError):
-    """The response has not been processed yet."""
+    """The response has not been processed yet: the client can retry later."""
 
     def __init__(self, message: str):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "ResponseNotReady")
+        super().__init__(message, HTTPStatus.SERVICE_UNAVAILABLE, "ResponseNotReady")
+        self.headers = {"Retry-After": "10"}
 
 
 class SearchFeatureNotAvailableError(ApiError):
@@ -141,7 +161,7 @@ class TooBigContentError(ApiError):
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         super().__init__(
-            message, HTTPStatus.INTERNAL_SERVER_ERROR, "TooBigContentError", cause=cause, disclose_cause=True
+            message, HTTPStatus.UNPROCESSABLE_ENTITY, "TooBigContentError", cause=cause, disclose_cause=True
         )
 
 
@@ -157,6 +177,13 @@ class JWTExpiredSignature(ApiError):
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         super().__init__(message, HTTPStatus.UNAUTHORIZED, "JWTExpiredSignature", cause, True)
+
+
+class JWTInvalidClaimIss(ApiError):
+    """The 'iss' claim in the JWT payload is not one of the trusted issuers."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.UNAUTHORIZED, "JWTInvalidClaimIss", cause, True)
 
 
 class JWTInvalidClaimRead(ApiError):
@@ -200,6 +227,13 @@ class UnexpectedApiError(ApiError):
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         logging.error(message, exc_info=cause)
         super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "UnexpectedApiError", cause)
+
+
+class UnreadableParquetFileError(ApiError):
+    """A parquet file of the split is corrupt, or uses a feature that the viewer does not support."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "UnreadableParquetFileError", cause, True)
 
 
 class UnprocessableIndexError(ApiError):

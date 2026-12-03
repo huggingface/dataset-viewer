@@ -6,22 +6,24 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from libcommon.dtos import SplitHubFile
+from libcommon.dtos import FullSplitItem, JobInfo, Priority, SplitHubFile
+from libcommon.parquet_utils import ParquetFileMetadataItem
 
 from worker.config import AppConfig
 from worker.dtos import (
     ConfigParquetAndInfoResponse,
     ConfigParquetMetadataResponse,
     ConfigParquetResponse,
-    ParquetFileMetadataItem,
+    DatasetConfigNamesResponse,
     ShortcutCompleteJobResult,
     ShortcutJobResult,
+    SplitsList,
 )
 from worker.job_runners.config.parquet import ConfigParquetJobRunner
 from worker.job_runners.config.parquet_and_info import ConfigParquetAndInfoJobRunner
 from worker.job_runners.config.parquet_metadata import ConfigParquetMetadataJobRunner
-from worker.job_runners.config.split_names import ConfigSplitNamesJobRunner, FullSplitItem, SplitsList
-from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner, DatasetConfigNamesResponse
+from worker.job_runners.config.split_names import ConfigSplitNamesJobRunner
+from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner
 from worker.job_runners.dataset.init import DatasetInitJobRunner, compute_init_responses
 
 logging.basicConfig(level=logging.INFO)
@@ -39,7 +41,7 @@ class TestDatasetInitJobRunner:
         return "hf_test_token"
 
     @pytest.fixture
-    def job_info(self, hf_endpoint: str, hf_token: str) -> dict:
+    def job_info(self) -> JobInfo:
         return {
             "job_id": "test-job",
             "type": "dataset-init",
@@ -49,8 +51,9 @@ class TestDatasetInitJobRunner:
                 "split": None,
                 "revision": "main",
             },
-            "assets_directory": None,
+            "priority": Priority.NORMAL,
             "difficulty": 0,
+            "started_at": None,
         }
 
     @pytest.fixture
@@ -110,7 +113,7 @@ class TestDatasetInitJobRunner:
             )(),
         )
 
-    def test_compute_returns_config_names_result(self, job_info: dict, app_config: AppConfig) -> None:
+    def test_compute_returns_config_names_result(self, job_info: JobInfo, app_config: AppConfig) -> None:
         """Test that DatasetInitJobRunner.compute returns config names."""
         with patch(
             "worker.job_runners.dataset.init.compute_init_responses",
@@ -133,12 +136,14 @@ class TestDatasetInitJobRunner:
                 job_info=job_info,
                 app_config=app_config,
                 hf_datasets_cache=Path("/tmp/test-cache"),
+                parquet_metadata_directory=Path("/tmp/metadata-cache"),
+                storage_client=MagicMock(),
             )
             results = list(job_runner.compute())
             assert len(results) == 1
             assert isinstance(results[0], ShortcutJobResult)
 
-    def test_compute_for_parquet_dataset_returns_all_shortcuts(self, job_info: dict, app_config: AppConfig) -> None:
+    def test_compute_for_parquet_dataset_returns_all_shortcuts(self, job_info: JobInfo, app_config: AppConfig) -> None:
         """Test that DatasetInitJobRunner.compute returns all shortcuts for parquet datasets."""
         with patch(
             "worker.job_runners.dataset.init.compute_init_responses",
@@ -148,6 +153,8 @@ class TestDatasetInitJobRunner:
                 job_info=job_info,
                 app_config=app_config,
                 hf_datasets_cache=Path("/tmp/test-cache"),
+                parquet_metadata_directory=Path("/tmp/metadata-cache"),
+                storage_client=MagicMock(),
             )
             results = list(job_runner.compute())
             assert len(results) >= 0  # Just verify it doesn't crash
@@ -182,13 +189,13 @@ class TestComputeInitResponsesShortcuts:
 
             # Run the shortcut with non-parquet builder
             results = list(
-                compute_init_responses(  # type: ignore
+                compute_init_responses(
                     dataset="test-dataset",
                     max_num_configs=10,
                     hf_endpoint=hf_endpoint,
                     hf_token=hf_token,
                     data_store=None,
-                    parquet_metadata_directory=None,
+                    parquet_metadata_directory=Path("/tmp/metadata-cache"),
                     max_parallelism=1,
                 )
             )
@@ -318,7 +325,7 @@ class TestComputeInitResponsesShortcuts:
                         mock_storage_client = MagicMock()
 
                         results = list(
-                            compute_init_responses(  # type: ignore
+                            compute_init_responses(
                                 dataset="test-dataset",
                                 max_num_configs=10,
                                 hf_endpoint=hf_endpoint,

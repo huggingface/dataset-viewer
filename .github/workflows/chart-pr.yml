@@ -7,21 +7,27 @@ on:
     paths:
       - "chart/**"
       - ".github/workflows/chart-pr.yml"
+
+
+permissions: {}
+
 jobs:
   code-quality-helm:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Update dependencies
         run: helm dependencies update
         working-directory: chart
       - name: Lint chart with default values
-        run: helm lint
+        run: helm lint .
         working-directory: chart
       - name: Lint chart with staging values
-        run: helm lint --values env/staging.yaml
+        run: helm lint . --values env/staging.yaml
         working-directory: chart
       - name: Lint chart with prod values
-        run: helm lint --values env/prod.yaml
+        run: helm lint . --values env/prod.yaml
         working-directory: chart

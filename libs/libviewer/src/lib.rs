@@ -1,4 +1,5 @@
 mod dataset;
+mod hub;
 mod parquet;
 
 use arrow::pyarrow::IntoPyArrow;
@@ -14,10 +15,19 @@ use crate::parquet::{
 const DEFAULT_SCAN_SIZE_LIMIT: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 create_exception!(libviewer, PyDatasetError, pyo3::exceptions::PyException);
+create_exception!(libviewer, PyUnreadableParquetError, PyDatasetError);
+create_exception!(libviewer, PyScanSizeExceededError, PyDatasetError);
 
 impl From<DatasetError> for PyErr {
     fn from(err: DatasetError) -> Self {
-        PyDatasetError::new_err(err.to_string())
+        let message = hub::error_chain(&err);
+        if err.is_unreadable_parquet() {
+            PyUnreadableParquetError::new_err(message)
+        } else if err.is_scan_size_exceeded() {
+            PyScanSizeExceededError::new_err(message)
+        } else {
+            PyDatasetError::new_err(message)
+        }
     }
 }
 
@@ -62,7 +72,7 @@ pub struct IndexedFile {
     pub metadata_path: String,
 }
 
-#[pyclass(subclass)]
+#[pyclass(subclass, from_py_object)]
 #[derive(Debug, Clone)]
 struct PyDataset {
     /// The wrapped dataset object
@@ -129,6 +139,19 @@ impl PyDataset {
         })
     }
 
+    #[pyo3(signature = (limit=None, offset=None))]
+    fn scan_size<'py>(
+        &self,
+        py: Python<'py>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(this.dataset.scan_size(limit, offset).await?)
+        })
+    }
+
     #[pyo3(signature = (files=None, max_parallelism=16))]
     fn index<'py>(
         &self,
@@ -156,6 +179,14 @@ fn dv(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyDataset>()?;
     m.add("PyDatasetError", m.py().get_type::<PyDatasetError>())?;
+    m.add(
+        "PyUnreadableParquetError",
+        m.py().get_type::<PyUnreadableParquetError>(),
+    )?;
+    m.add(
+        "PyScanSizeExceededError",
+        m.py().get_type::<PyScanSizeExceededError>(),
+    )?;
     m.add_function(wrap_pyfunction!(is_content_defined_chunked_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(is_optimized_parquet_from_hub, m)?)?;
     Ok(())

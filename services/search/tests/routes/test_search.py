@@ -2,17 +2,26 @@
 # Copyright 2023 The HuggingFace Authors.
 
 import os
+from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import duckdb
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from libapi.duckdb import get_download_folder
-from libcommon.constants import ROW_IDX_COLUMN
+from libcommon.constants import CONFIG_PARQUET_METADATA_KIND, ROW_IDX_COLUMN
+from libcommon.simple_cache import upsert_response
 from libcommon.storage import StrPath
+from libcommon.storage_client import StorageClient
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
 
-from search.routes.search import full_text_search
+from search.config import AppConfig
+from search.routes.search import create_search_endpoint, full_text_search
 
 
 def test_get_download_folder(duckdb_index_cache_directory: StrPath) -> None:
@@ -105,3 +114,107 @@ def test_full_text_search(
     con.close()
 
     os.remove(index_file_location)
+
+
+def _search(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    dataset: str,
+    table: pa.Table,
+    features: dict[str, Any],
+) -> Any:
+    config, split = "default", "train"
+    pq.write_table(table, tmp_path / "0000.parquet")
+    upsert_response(
+        kind=CONFIG_PARQUET_METADATA_KIND,
+        dataset=dataset,
+        config=config,
+        dataset_git_revision="revision",
+        http_status=HTTPStatus.OK,
+        content={
+            "parquet_files_metadata": [
+                {
+                    "dataset": dataset,
+                    "config": config,
+                    "split": split,
+                    "url": f"https://huggingface.co/datasets/{dataset}/resolve/refs%2Fconvert%2Fparquet/{config}/{split}/0000.parquet",
+                    "filename": "0000.parquet",
+                    "size": 100,
+                    "num_rows": table.num_rows,
+                    "parquet_metadata_subpath": "0000.parquet",
+                }
+            ],
+            "features": features,
+        },
+    )
+    endpoint = create_search_endpoint(
+        duckdb_index_file_directory=duckdb_index_cache_directory,
+        cached_assets_storage_client=StorageClient(
+            protocol="file", storage_root=str(tmp_path), base_url=app_config.cached_assets.base_url
+        ),
+        parquet_metadata_directory=tmp_path,
+        hf_endpoint=hf_endpoint,
+        blocked_datasets=[],
+    )
+    client = TestClient(Starlette(routes=[Route(search_endpoint, endpoint=endpoint)]))
+    return client.get(search_endpoint, params={"dataset": dataset, "config": config, "split": split, "query": "foo"})
+
+
+def test_search_split_without_string_columns(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(tmp_path / "0000.parquet"))
+
+    response = _search(
+        app_config,
+        duckdb_index_cache_directory,
+        hf_endpoint,
+        search_endpoint,
+        tmp_path,
+        "dataset",
+        pa.table({"timestamp": [0.0, 0.1], "action": [[1.0, 2.0], [3.0, 4.0]]}),
+        {
+            "timestamp": {"dtype": "float32", "_type": "Value"},
+            "action": {"feature": {"dtype": "float32", "_type": "Value"}, "_type": "List"},
+        },
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.headers["X-Error-Code"] == "SearchFeatureNotAvailableError"
+
+
+def test_search_split_with_a_brotli_file(
+    app_config: AppConfig,
+    duckdb_index_cache_directory: StrPath,
+    hf_endpoint: str,
+    search_endpoint: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    table = pa.table({"text": ["a"]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file, compression="brotli")
+    monkeypatch.setattr("libapi.duckdb.download_file_from_hub", lambda **kwargs: str(downloaded_file))
+
+    response = _search(
+        app_config,
+        duckdb_index_cache_directory,
+        hf_endpoint,
+        search_endpoint,
+        tmp_path,
+        "brotli-dataset",
+        table,
+        {"text": {"dtype": "string", "_type": "Value"}},
+    )
+
+    assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+    assert response.headers["X-Error-Code"] == "ParquetBrotliCompressionNotSupportedError"

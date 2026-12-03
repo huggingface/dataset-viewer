@@ -13,14 +13,13 @@ from datasets.data_files import EmptyDatasetError as _EmptyDatasetError
 from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
 )
-from datasets.exceptions import DatasetNotFoundError
 from datasets.load import dataset_module_factory, get_dataset_builder_class
 from datasets.packaged_modules.parquet.parquet import Parquet
 from datasets.utils.file_utils import is_relative_path
 from datasets.utils.py_utils import asdict
 from huggingface_hub import HfFileSystem
-from huggingface_hub.utils import HfHubHTTPError
-from libcommon.dtos import CachedJob, JobInfo, SplitFirstRowsResponse, SplitHubFile
+from libcommon.constants import DATASET_SEPARATOR
+from libcommon.dtos import CachedJob, FullSplitItem, JobInfo, SplitFirstRowsResponse, SplitHubFile
 from libcommon.duckdb_utils import get_indexable_columns
 from libcommon.exceptions import (
     ConfigNamesError,
@@ -34,6 +33,7 @@ from libcommon.exceptions import (
 from libcommon.parquet_utils import ParquetFileMetadataItem
 from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
+from libcommon.viewer_utils.parquet_metadata import create_parquet_metadata_dir
 
 from worker.config import AppConfig
 from worker.dtos import (
@@ -41,6 +41,7 @@ from worker.dtos import (
     ConfigNameItem,
     ConfigParquetAndInfoResponse,
     ConfigParquetMetadataResponse,
+    ConfigParquetResponse,
     ConfigSize,
     ConfigSizeContent,
     ConfigSizeResponse,
@@ -55,26 +56,25 @@ from worker.dtos import (
     ShortcutCompleteJobResult,
     ShortcutJobResult,
     SplitSize,
+    SplitsList,
+)
+from worker.dtos import (
+    ParquetFileMetadataItem as WorkerParquetFileMetadataItem,
 )
 from worker.job_runners.config.info import ConfigInfoJobRunner
 from worker.job_runners.config.is_valid import ConfigIsValidJobRunner
-from worker.job_runners.config.parquet import ConfigParquetJobRunner, ConfigParquetResponse
+from worker.job_runners.config.parquet import ConfigParquetJobRunner
 from worker.job_runners.config.parquet_and_info import (
     ConfigParquetAndInfoJobRunner,
     backward_compat_features,
     fill_builder_info,
     http_backoff_with_timeout,
-    raise_if_long_column_name,
     retry_get_features_num_examples_size_and_num_bytes,
 )
-from worker.job_runners.config.parquet_metadata import (
-    DATASET_SEPARATOR,
-    ConfigParquetMetadataJobRunner,
-    create_parquet_metadata_dir,
-)
+from worker.job_runners.config.parquet_metadata import ConfigParquetMetadataJobRunner
 from worker.job_runners.config.size import ConfigSizeJobRunner
-from worker.job_runners.config.split_names import ConfigSplitNamesJobRunner, FullSplitItem, SplitsList
-from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner
+from worker.job_runners.config.split_names import ConfigSplitNamesJobRunner
+from worker.job_runners.dataset.config_names import RETRYABLE_CONFIG_NAMES_ERRORS, DatasetConfigNamesJobRunner
 from worker.job_runners.dataset.dataset_job_runner import (
     DatasetJobRunnerWithDatasetsCache,
 )
@@ -83,10 +83,10 @@ from worker.job_runners.dataset.is_valid import DatasetIsValidJobRunner
 from worker.job_runners.dataset.size import DatasetSizeJobRunner
 from worker.job_runners.split.first_rows import SplitFirstRowsJobRunner, compute_first_rows_from_parquet_response
 from worker.job_runners.split.is_valid import SplitIsValidJobRunner
-from worker.utils import resolve_hf_path
+from worker.utils import raise_if_long_column_name, resolve_hf_path
 
 try:
-    import libviewer as lv  # type: ignore
+    import libviewer as lv
 except ImportError:
     pass
 
@@ -230,7 +230,7 @@ def compute_init_responses(
         if "Couldn't infer the same data file format for all splits" in str(err):
             raise FileFormatMismatchBetweenSplitsError(str(err), cause=err) from err
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
-    except (HfHubHTTPError, BrokenPipeError, DatasetNotFoundError, PermissionError, ConnectionError) as err:
+    except RETRYABLE_CONFIG_NAMES_ERRORS as err:
         raise RetryableConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
     except Exception as err:
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
@@ -419,7 +419,20 @@ def compute_init_responses(
         dataset_init_response["successes"].append(job)
         yield ShortcutCompleteJobResult(
             content=ConfigParquetMetadataResponse(
-                parquet_files_metadata=parquet_files_metadata,
+                # libcommon.parquet_utils and worker.dtos define the same TypedDict: convert between them
+                parquet_files_metadata=[
+                    WorkerParquetFileMetadataItem(
+                        dataset=item["dataset"],
+                        config=item["config"],
+                        split=item["split"],
+                        url=item["url"],
+                        filename=item["filename"],
+                        size=item["size"],
+                        num_rows=item["num_rows"],
+                        parquet_metadata_subpath=item["parquet_metadata_subpath"],
+                    )
+                    for item in parquet_files_metadata
+                ],
                 features=features_dict,
                 partial=False,
             ),
@@ -691,9 +704,11 @@ class DatasetInitJobRunner(DatasetJobRunnerWithDatasetsCache):
         job_info: JobInfo,
         app_config: AppConfig,
         hf_datasets_cache: Path,
-        storage_client: Optional[StorageClient] = None,
+        parquet_metadata_directory: StrPath,
+        storage_client: StorageClient,
     ) -> None:
         super().__init__(job_info=job_info, app_config=app_config, hf_datasets_cache=hf_datasets_cache)
+        self.parquet_metadata_directory = parquet_metadata_directory
         self.storage_client = storage_client
 
     @staticmethod
@@ -707,7 +722,7 @@ class DatasetInitJobRunner(DatasetJobRunnerWithDatasetsCache):
             hf_endpoint=self.app_config.common.hf_endpoint,
             hf_token=self.app_config.common.hf_token,
             data_store=None,
-            parquet_metadata_directory=self.app_config.parquet_metadata.storage_directory,
+            parquet_metadata_directory=self.parquet_metadata_directory,
             max_parallelism=self.app_config.parquet_metadata.max_parallelism,
             hf_datasets_cache=self.app_config.datasets_based.hf_datasets_cache,
             storage_client=self.storage_client,

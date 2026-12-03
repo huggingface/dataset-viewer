@@ -16,16 +16,22 @@ on:
       - "docs/source/openapi.json"
       - ".github/workflows/openapi-spec.yml"
       - ".spectral.yml"
+
+permissions: {}
+
 jobs:
   check-openapi-spec-against-spectral:
+    permissions:
+      checks: write
+      contents: read
     name: Run Spectral
     runs-on: ubuntu-latest
     steps:
       # Check out the repository
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Run Spectral
-      - uses: stoplightio/spectral-action@latest
+      - uses: stoplightio/spectral-action@6416fd018ae38e60136775066eb3e98172143141 # v0.8.13
         with:
           file_glob: 'docs/source/openapi.json'
           spectral_ruleset: '.spectral.yml'

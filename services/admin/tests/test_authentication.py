@@ -6,13 +6,12 @@ from typing import Optional
 
 import pytest
 from libapi.exceptions import ExternalAuthenticatedError, ExternalUnauthenticatedError
-from pytest_httpx import HTTPXMock
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from admin.authentication import auth_check
 
-from .utils import request_callback
+from .utils import HTTPXMock, request_callback
 
 pytestmark = pytest.mark.anyio
 
@@ -83,7 +82,7 @@ async def test_valid_responses_with_request(httpx_mock: HTTPXMock) -> None:
     url = "https://auth.check"
     organization = "org1"
 
-    httpx_mock.add_callback(method="GET", url=url, callback=request_callback)
+    httpx_mock.add_callback(method="GET", url=url, callback=request_callback, is_reusable=True)
 
     with pytest.raises(ExternalAuthenticatedError):
         await auth_check(

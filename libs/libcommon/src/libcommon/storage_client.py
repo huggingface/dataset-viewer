@@ -17,6 +17,10 @@ class StorageClientInitializeError(Exception):
     pass
 
 
+class StorageClientError(Exception):
+    """The storage could not be read or written, whatever the dataset."""
+
+
 class StorageClient:
     """
     A resource that represents a connection to a storage client.
@@ -68,11 +72,15 @@ class StorageClient:
             raise StorageClientInitializeError("unsupported protocol")
         self._validate()
 
+    def reset_after_fork(self) -> None:
+        """Open a new filesystem in a forked process: s3fs refuses to use the event loop of the parent process."""
+        self._fs = type(self._fs)(*self._fs.storage_args, **self._fs.storage_options)
+
     def _validate(self) -> None:
+        # not ls: on S3, it lists the whole prefix (one entry per dataset)
         try:
-            self._fs.ls(self.storage_root)
-        except FileNotFoundError:
-            self._fs.mkdir(self.storage_root)
+            if not self._fs.exists(self.storage_root):
+                self._fs.mkdir(self.storage_root)
         except Exception as e:
             raise StorageClientInitializeError("error when trying to initialize client", e)
 
@@ -80,7 +88,17 @@ class StorageClient:
         return f"{self.storage_root}/{path}"
 
     def exists(self, path: str) -> bool:
-        return bool(self._fs.exists(self.get_full_path(path)))
+        try:
+            return bool(self._fs.exists(self.get_full_path(path)))
+        except Exception as err:
+            raise StorageClientError("Cannot check if a file exists in the storage.") from err
+
+    def write_file(self, path: str, data: bytes) -> None:
+        try:
+            with self._fs.open(self.get_full_path(path), "wb") as f:
+                f.write(data)
+        except Exception as err:
+            raise StorageClientError("Cannot write a file to the storage.") from err
 
     def get_url(self, path: str, revision: str) -> str:
         return self.prepare_url(self.get_unprepared_url(path), revision=revision)

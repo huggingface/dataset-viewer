@@ -13,13 +13,13 @@ from datasets import IterableDataset, get_dataset_config_info
 from libcommon.constants import MAX_NUM_ROWS_PER_PAGE
 from libcommon.dtos import JobInfo, RowsContent, SplitFirstRowsResponse
 from libcommon.exceptions import (
-    DatasetWithArrowFilesNotSupportedError,
     DatasetWithScriptNotSupportedError,
     FeaturesError,
     InfoError,
     ParquetResponseEmptyError,
     SplitParquetSchemaMismatchError,
     TooBigContentError,
+    UnreadableParquetFileError,
 )
 from libcommon.parquet_utils import (
     EmptyParquetMetadataError,
@@ -27,6 +27,7 @@ from libcommon.parquet_utils import (
     RowsIndex,
     SchemaMismatchError,
     TooBigRows,
+    UnreadableParquetError,
 )
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
 from libcommon.storage import StrPath
@@ -103,6 +104,8 @@ def compute_first_rows_from_parquet_response(
           If the parquet files have different schemas.
         [~`libcommon.exceptions.TooBigContentError`]:
           If the first rows content exceeds the maximum supported size of bytes.
+        [~`libcommon.exceptions.UnreadableParquetFileError`]:
+          If a parquet file is corrupt, or uses a feature that the viewer does not support.
 
     Returns:
         `SplitFirstRowsResponse`: The list of first rows of the split.
@@ -131,12 +134,20 @@ def compute_first_rows_from_parquet_response(
     # get the rows
     def get_rows_content(rows_max_number: int) -> RowsContent:
         try:
-            # Some datasets have very long binary data that we truncate
-            queryfn = functools.partial(rows_index.query, offset=0, length=rows_max_number)
-            pa_table, truncated_columns = anyio.run(queryfn)
+            for num_rows in dict.fromkeys([rows_max_number, rows_min_number]):
+                try:
+                    # Some datasets have very long binary data that we truncate
+                    pa_table, truncated_columns = anyio.run(
+                        functools.partial(rows_index.query, offset=0, length=num_rows)
+                    )
+                    break
+                except TooBigRows:
+                    if rows_min_number >= num_rows:
+                        raise
+                    logging.info(f"The first {num_rows} rows are too big, fetching the first {rows_min_number} rows")
             return RowsContent(
                 rows=pa_table.to_pylist(),
-                all_fetched=rows_index.num_rows_total <= rows_max_number,
+                all_fetched=rows_index.num_rows_total <= num_rows,
                 truncated_columns=truncated_columns,
             )
         except TooBigRows as err:
@@ -146,6 +157,11 @@ def compute_first_rows_from_parquet_response(
                 "Split parquet files being processed have different schemas. Ensure all files have identical column names.",
                 cause=err,
             )
+        except UnreadableParquetError as err:
+            raise UnreadableParquetFileError(
+                "A parquet file of the split is corrupt, or uses a feature that the viewer does not support.",
+                cause=err,
+            ) from err
 
     return create_first_rows_response(
         dataset=dataset,
@@ -229,8 +245,6 @@ def compute_first_rows_from_streaming_response(
           If the split rows could not be obtained using the datasets library in normal mode.
         [~`libcommon.exceptions.DatasetWithScriptNotSupportedError`]:
             If the dataset has a dataset script.
-        [~`libcommon.exceptions.DatasetWithArrowFilesNotSupportedError`]:
-            If the dataset has Arrow IPC files (temporarily not supported).
         [~`libcommon.exceptions.TooLongColumnNameError`]:
             If one of the columns' name is too long (> 500 characters)
 
@@ -242,8 +256,6 @@ def compute_first_rows_from_streaming_response(
     try:
         with safe_inspect:
             info = get_dataset_config_info(path=dataset, config_name=config, token=hf_token)
-    except DatasetWithArrowFilesNotSupportedError:
-        raise
     except Exception as err:
         if isinstance(err, ValueError) and "trust_remote_code" in str(err):
             raise DatasetWithScriptNotSupportedError from err
@@ -267,8 +279,6 @@ def compute_first_rows_from_streaming_response(
             if not isinstance(iterable_dataset, IterableDataset):
                 raise TypeError("load_dataset should return an IterableDataset.")
             features = iterable_dataset.features
-        except DatasetWithArrowFilesNotSupportedError:
-            raise
         except Exception as err:
             if isinstance(err, ValueError) and "trust_remote_code" in str(err):
                 raise DatasetWithScriptNotSupportedError from err

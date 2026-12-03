@@ -4,6 +4,8 @@
 name: Launch end-to-end tests
 on:
   workflow_call:
+
+
 env:
   python-version: 3.14.5
   poetry-version: "2.1.4"
@@ -12,18 +14,44 @@ env:
   working-directory: e2e
   replicaset: "rs0"
   mongo-port: 27017
+permissions: {}
+
 jobs:
   e2e-tests:
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
         working-directory: e2e
-    runs-on: "ubuntu-latest"
+    runs-on: "ubuntu-24.04"
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-      - name: Build and launch the services (no cache)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Assume the AWS role that writes the test fixtures
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::707930574880:role/dataset-viewer-e2e
+          aws-region: us-east-1
+      - name: Get the apt snapshot of the week
+        id: week
+        run: echo "apt_snapshot=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Use the containerd image store
+        # the default docker builder reads the registry build cache that the CD pushes only with this store, and it
+        # loads the images in place: with a docker-container builder, exporting the 7 images took about 4 minutes
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6  # v5.7.0
+        with:
+          daemon-config: |
+            {
+              "features": {
+                "containerd-snapshotter": true
+              }
+            }
+      - name: Build and launch the services
         env:
+          # same value as the CD (see APT_SNAPSHOT in the Dockerfile), or the apt layer misses the cache
+          APT_SNAPSHOT: ${{ steps.week.outputs.apt_snapshot }}
           ADMIN_UVICORN_NUM_WORKERS: "1"
           ADMIN_UVICORN_PORT: "8081"
           API_HF_JWT_ALGORITHM: "EdDSA"
@@ -54,7 +82,7 @@ jobs:
           MONGO_REPLICASET: ${{ env.replicaset }}
           COMMON_BLOCKED_DATASETS: "DVUser/blocked-*"
           ADMIN_HF_ORGANIZATION: "DVAdminsOrg"
-          E2E_ADMIN_USER_TOKEN: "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"
+          E2E_ADMIN_USER_TOKEN: ${{ secrets.E2E_ADMIN_USER_TOKEN }}
           # the containers need to access S3 and Cloudfront
           ASSETS_BASE_URL: "https://datasets-server-test.us.dev.moon.huggingface.tech/assets"
           ASSETS_STORAGE_PROTOCOL: "s3"
@@ -62,8 +90,9 @@ jobs:
           CACHED_ASSETS_BASE_URL: "https://datasets-server-test.us.dev.moon.huggingface.tech/cached-assets"
           CACHED_ASSETS_STORAGE_PROTOCOL: "s3"
           CACHED_ASSETS_STORAGE_ROOT: "hf-datasets-server-statics-test/cached-assets"
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          # The step above exported AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+          # AWS_SESSION_TOKEN; docker-compose forwards them to the containers.
+          S3_USE_IRSA: "true"
           S3_REGION_NAME: "us-east-1"
           CLOUDFRONT_KEY_PAIR_ID: "K1MTLUUQ6YN2UZ"
           CLOUDFRONT_PRIVATE_KEY: ${{ secrets.CLOUDFRONT_PRIVATE_KEY }}
@@ -71,7 +100,7 @@ jobs:
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }}
       - name: Use Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.python-version }}
           cache: "poetry"
@@ -111,6 +140,6 @@ jobs:
           WORKER_SLEEP_SECONDS: "1"
           COMMON_BLOCKED_DATASETS: "DVUser/blocked-*"
           ADMIN_HF_ORGANIZATION: "DVAdminsOrg"
-          E2E_ADMIN_USER_TOKEN: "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"
+          E2E_ADMIN_USER_TOKEN: ${{ secrets.E2E_ADMIN_USER_TOKEN }}
         run: |
           poetry run python -m pytest -vv -s tests

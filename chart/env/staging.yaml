@@ -132,6 +132,10 @@ cachedAssets:
   storageRoot: "hf-datasets-server-statics-staging/cached-assets"
   storageProtocol: "s3"
 
+s3:
+  # when true, drop static S3 credentials and rely on the ServiceAccount IRSA role
+  useIrsa: true
+
 # --- jobs (pre-install/upgrade hooks) ---
 
 mongodbMigration:
@@ -169,6 +173,7 @@ ingress:
     alb.ingress.kubernetes.io/healthcheck-path: "/healthcheck"
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80, "HTTPS": 443}]'
     alb.ingress.kubernetes.io/scheme: "internet-facing"
+    alb.ingress.kubernetes.io/target-type: "ip"
     alb.ingress.kubernetes.io/group.name: "datasets-server"
     kubernetes.io/ingress.class: "alb"
     alb.ingress.kubernetes.io/group.order: "100"
@@ -268,6 +273,7 @@ workers:
     uvicornPort: 8080
     workerDifficultyMax: 100
     workerDifficultyMin: 0
+    killJobMemoryPct: 90
     replicas: 1
     autoscaling:
       enabled: true

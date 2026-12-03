@@ -15,7 +15,8 @@ from libapi.duckdb import (
     get_index_file_location_and_build_if_missing,
 )
 from libapi.exceptions import (
-    ApiError,
+    ResponseNotFoundError,
+    SearchFeatureNotAvailableError,
     UnexpectedApiError,
     UnprocessableIndexError,
 )
@@ -33,7 +34,9 @@ from libapi.utils import (
 )
 from libcommon.constants import HF_FTS_SCORE, MAX_NUM_ROWS_PER_PAGE, ROW_IDX_COLUMN
 from libcommon.dtos import PaginatedResponse
-from libcommon.duckdb_utils import duckdb_connect, key_sql
+from libcommon.duckdb_utils import duckdb_connect, get_indexable_columns, key_sql
+from libcommon.exceptions import CustomError
+from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
 from libcommon.storage import StrPath, clean_dir
 from libcommon.storage_client import StorageClient
@@ -60,7 +63,7 @@ def full_text_search(
     with duckdb_connect(
         extensions_directory=extensions_directory, database=index_file_location, read_only=True
     ) as con:
-        fts_stage_table = con.execute(query=FTS_STAGE_TABLE_COMMAND, parameters=[query]).arrow().read_all()
+        fts_stage_table = con.sql(FTS_STAGE_TABLE_COMMAND, params=[query]).to_arrow_table()
         num_rows_total = fts_stage_table.num_rows
         logging.info(f"got {num_rows_total=} results for {query=} using {offset=} {length=}")
         fts_stage_table = fts_stage_table.sort_by([(HF_FTS_SCORE, "descending")]).slice(offset, length)
@@ -72,7 +75,7 @@ def full_text_search(
         con.execute("USE memory;")
         con.from_arrow(fts_stage_table).create_view("fts_stage_table")
         con.execute("USE db;")
-        pa_table = con.execute(query=join_stage_and_data_query).arrow().read_all()
+        pa_table = con.sql(join_stage_and_data_query).to_arrow_table()
     return num_rows_total, pa_table
 
 
@@ -125,11 +128,13 @@ def create_search_endpoint(
     hf_token: Optional[str] = None,
     hf_jwt_public_keys: Optional[list[str]] = None,
     hf_jwt_algorithm: Optional[str] = None,
+    hf_jwt_issuers: Optional[list[str]] = None,
     hf_timeout_seconds: Optional[float] = None,
     max_age_long: int = 0,
     max_age_short: int = 0,
     storage_clients: Optional[list[StorageClient]] = None,
     extensions_directory: Optional[str] = None,
+    shared_index_directory: Optional[str] = None,
     clean_cache_proba: float = 0.0,
     expiredTimeIntervalSeconds: int = 60,
     max_split_size_bytes: int = 5_000_000_000,
@@ -154,6 +159,7 @@ def create_search_endpoint(
                         request=request,
                         hf_jwt_public_keys=hf_jwt_public_keys,
                         hf_jwt_algorithm=hf_jwt_algorithm,
+                        hf_jwt_issuers=hf_jwt_issuers,
                         hf_timeout_seconds=hf_timeout_seconds,
                     )
 
@@ -180,11 +186,16 @@ def create_search_endpoint(
                             revision=revision,
                         )
                     content_parquet_metadata = parquet_metadata_response["content"]
-                    split_parquet_files = [
-                        parquet_file
-                        for parquet_file in content_parquet_metadata["parquet_files_metadata"]
-                        if parquet_file["config"] == config and parquet_file["split"] == split
-                    ]
+                    try:
+                        split_parquet_files = get_split_parquet_files(
+                            content_parquet_metadata["parquet_files_metadata"], config=config, split=split
+                        )
+                    except EmptyParquetMetadataError:
+                        raise ResponseNotFoundError("Not found.") from None
+                    features = Features.from_dict(content_parquet_metadata["features"])
+                    # the index of a split without string columns has no full-text search index to query
+                    if not get_indexable_columns(features):
+                        raise SearchFeatureNotAvailableError("The split does not have search feature enabled.")
                     index_file_location, partial = await get_index_file_location_and_build_if_missing(
                         duckdb_index_file_directory=duckdb_index_file_directory,
                         dataset=dataset,
@@ -197,9 +208,9 @@ def create_search_endpoint(
                         parquet_metadata_directory=parquet_metadata_directory,
                         split_parquet_files=split_parquet_files,
                         features=content_parquet_metadata["features"],
+                        shared_index_directory=shared_index_directory,
                     )
                     # features must contain the row idx column for full_text_search
-                    features = Features.from_dict(content_parquet_metadata["features"])
                     features[ROW_IDX_COLUMN] = Value("int64")
                     columns = list(features.keys())
 
@@ -261,7 +272,7 @@ def create_search_endpoint(
                 with StepProfiler(method="search_endpoint", step="generate the OK response"):
                     return get_json_ok_response(response, max_age=max_age_long, revision=revision)
             except Exception as e:
-                error = e if isinstance(e, ApiError) else UnexpectedApiError("Unexpected error.", e)
+                error = e if isinstance(e, CustomError) else UnexpectedApiError("Unexpected error.", e)
                 with StepProfiler(method="search_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age_short, revision=revision)
 

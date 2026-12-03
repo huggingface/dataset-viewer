@@ -7,6 +7,7 @@ from http import HTTPStatus
 from typing import Optional
 from uuid import uuid4
 
+from bson.errors import InvalidDocument
 from libcommon.config import CommonConfig
 from libcommon.dtos import CachedJob, JobInfo, JobParams, JobResult, Priority
 from libcommon.exceptions import (
@@ -14,21 +15,29 @@ from libcommon.exceptions import (
     DatasetNotFoundError,
     JobManagerCrashedError,
     JobManagerExceededMaximumDurationError,
+    JobManagerExceededMaximumMemoryError,
+    JobManagerTerminatedError,
     PreviousStepStillProcessingError,
+    ResponseNotStorableError,
     TooBigContentError,
     UnexpectedError,
 )
 from libcommon.orchestrator import finish_job, get_failed_runs, get_shortcut_job_key, save_job_result
 from libcommon.processing_graph import ProcessingStepDoesNotExist, processing_graph
+from libcommon.prometheus import StepProfiler
 from libcommon.simple_cache import (
     CachedArtifactError,
     CachedArtifactNotFoundError,
 )
 from libcommon.utils import get_duration_or_none, orjson_dumps
+from mongoengine.errors import OperationError
 
 from worker.config import AppConfig, WorkerConfig
 from worker.dtos import ShortcutJobResult
 from worker.job_runner import JobRunner
+
+# the server refuses a document over 16 MiB that the driver lets through: the command limit is 16 MiB + 16 KiB
+DOCUMENT_TOO_LARGE_ERROR_CODES = (10334, 17419, 17420)
 
 
 class JobManager:
@@ -82,7 +91,8 @@ class JobManager:
     @property
     def failed_runs(self) -> int:
         if self._failed_runs is None:
-            self._failed_runs = get_failed_runs(self.job_info)
+            with StepProfiler("job_manager", "get_failed_runs"):
+                self._failed_runs = get_failed_runs(self.job_info)
         return self._failed_runs
 
     def __str__(self) -> str:
@@ -124,7 +134,37 @@ class JobManager:
                 self.debug(f"job output with ERROR - {self}")
 
     def save_job_result(self, job_result: JobResult) -> None:
-        save_job_result(job_result=job_result, failed_runs=self.failed_runs)
+        try:
+            first_job_created_at = save_job_result(job_result=job_result, failed_runs=self.failed_runs)
+        # OverflowError: BSON only stores integers of up to 8 bytes
+        except (InvalidDocument, OverflowError, OperationError) as err:
+            if (
+                isinstance(err, OperationError)
+                and getattr(err.__context__, "code", None) not in DOCUMENT_TOO_LARGE_ERROR_CODES
+            ):
+                raise
+            # the message of the exception can contain the content
+            self.warning(f"the response of {job_result['job_info']} could not be stored ({type(err).__name__})")
+            error = ResponseNotStorableError("The response could not be stored in the cache.")
+            first_job_created_at = save_job_result(
+                job_result={
+                    "job_info": job_result["job_info"],
+                    "job_runner_version": job_result["job_runner_version"],
+                    "is_success": False,
+                    "output": {
+                        "content": dict(error.as_response()),
+                        "http_status": error.status_code,
+                        "error_code": error.code,
+                        "details": dict(error.as_response_with_cause()),
+                        "progress": None,
+                    },
+                    "duration": job_result["duration"],
+                },
+                failed_runs=self.failed_runs,
+            )
+        # finish() plans the children from the job info: give them the start kept on the entry, not a retry's
+        if job_result["job_info"]["job_id"] == self.job_id:
+            self.job_info["first_job_created_at"] = first_job_created_at
 
     def finish(self) -> None:
         finish_job(job_info=self.job_info, shortcut_jobs_by_key=self.shortcut_jobs_by_key)
@@ -161,6 +201,8 @@ class JobManager:
                             priority=self.job_info["priority"],
                             difficulty=self.job_info["difficulty"],
                             started_at=self.job_info["started_at"],
+                            created_at=self.job_info.get("created_at"),
+                            first_job_created_at=self.job_info.get("first_job_created_at"),
                         )
                         try:
                             processing_step = processing_graph.get_processing_step_by_job_type(job_result.job["kind"])
@@ -243,36 +285,38 @@ class JobManager:
             }
 
     def set_stuck(self, message: str, reason: str, cause: Optional[BaseException] = None) -> None:
-        self.info(
-            "response for"
-            f" dataset={self.job_params['dataset']} revision={self.job_params['revision']} job_info={self.job_info}"
-            f" had an error ('{reason}')"
-        )
-        error = JobManagerCrashedError(message=message, cause=cause)
-        self.save_job_result(
-            job_result={
-                "job_info": self.job_info,
-                "job_runner_version": self.job_runner_version,
-                "is_success": False,
-                "output": {
-                    "content": dict(error.as_response()),
-                    "http_status": error.status_code,
-                    "error_code": error.code,
-                    "details": dict(error.as_response_with_cause()),
-                    "progress": None,
-                },
-                "duration": get_duration_or_none(self.job_info["started_at"]),
-            }
-        )
-        self.finish()
+        self.save_error(JobManagerCrashedError(message=message, cause=cause), reason=f"'{reason}'")
 
-    def set_exceeded_maximum_duration(self, message: str, cause: Optional[BaseException] = None) -> None:
+    def set_terminated(self) -> None:
+        self.save_error(
+            JobManagerTerminatedError(
+                message="The worker was restarted while running this job. The job will be retried later."
+            ),
+            reason="terminated",
+        )
+
+    def set_exceeded_maximum_memory(self) -> None:
+        self.save_error(
+            JobManagerExceededMaximumMemoryError(
+                message="Job manager was killed while running this job (job exceeded maximum memory)."
+            ),
+            reason="exceeded maximum memory",
+        )
+
+    def set_exceeded_maximum_duration(self) -> None:
+        self.save_error(
+            JobManagerExceededMaximumDurationError(
+                message="Job manager was killed while running this job (job exceeded maximum duration)."
+            ),
+            reason="exceeded maximum duration",
+        )
+
+    def save_error(self, error: CustomError, reason: str) -> None:
         self.info(
             "response for"
             f" dataset={self.job_params['dataset']} revision={self.job_params['revision']} job_info={self.job_info}"
-            " had an error (exceeded maximum duration)"
+            f" had an error ({reason})"
         )
-        error = JobManagerExceededMaximumDurationError(message=message, cause=cause)
         self.save_job_result(
             job_result={
                 "job_info": self.job_info,

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import errno
 import functools
 import logging
 import os
 import re
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import groupby
 from pathlib import Path
 from types import TracebackType
@@ -19,7 +20,7 @@ import datasets.config
 import datasets.exceptions
 import datasets.info
 import fsspec
-import httpx
+import httpx2 as httpx
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,9 +74,11 @@ from libcommon.exceptions import (
     FileSystemError,
     HfHubError,
     LockedDatasetTimeoutError,
+    ParquetBrotliCompressionNotSupportedError,
     PreviousStepFormatError,
 )
-from libcommon.parquet_utils import PART_SUFFIX, PARTIAL_PREFIX
+from libcommon.parquet_compression import raise_if_brotli_compressed
+from libcommon.parquet_utils import PART_SUFFIX, PARTIAL_PREFIX, features_from_arrow_schema
 from libcommon.queue.lock import lock
 from libcommon.simple_cache import get_previous_step_or_raise
 from libcommon.utils import HF_HUB_HTTP_ERROR_RETRY_SLEEPS, retry
@@ -90,6 +93,7 @@ from worker.utils import (
     create_branch,
     hf_hub_url,
     raise_if_long_column_name,
+    raise_if_too_big_json_files,
     retry_on_arrow_invalid_open_file,
     safe_load_dataset_builder,
 )
@@ -107,6 +111,33 @@ ImageFolderBuilder.EXTENSIONS = list(set(ImageFolderBuilder.EXTENSIONS) - {".h5"
 def http_backoff_with_timeout(method: HTTP_METHOD_T, url: str, **kwargs: Any) -> httpx.Response:
     kwargs["timeout"] = kwargs.get("timeout", 10)
     return http_backoff(method, url, **kwargs)
+
+
+# HfFileSystem reads the Xet files through hf_xet, not through http_backoff. A session is not fork-safe: one per process.
+_xet_session_with_timeout: tuple[int, Any] | None = None
+
+
+def get_xet_session_with_timeout() -> Any:
+    global _xet_session_with_timeout
+    from hf_xet import XetConfig, XetSession
+
+    if _xet_session_with_timeout is None or _xet_session_with_timeout[0] != os.getpid():
+        _xet_session_with_timeout = (
+            os.getpid(),
+            XetSession(
+                config=XetConfig().with_config({"client.connect_timeout": "10s", "client.read_timeout": "10s"})
+            ),
+        )
+    return _xet_session_with_timeout[1]
+
+
+@contextmanager
+def hf_file_system_reads_with_timeout() -> Iterator[None]:
+    with (
+        patch("huggingface_hub.hf_file_system.http_backoff", http_backoff_with_timeout),
+        patch("huggingface_hub.hf_file_system.get_xet_session", get_xet_session_with_timeout),
+    ):
+        yield
 
 
 def repo_file_rfilename_sort_key(repo_file: RepoSibling) -> str:
@@ -431,6 +462,7 @@ def retry_get_num_examples_size_and_num_bytes(
     try:
         f = retry_on_arrow_invalid_open_file(url, hf_endpoint, hf_token)
         pf, size = pq.ParquetFile(f), f.size
+        raise_if_brotli_compressed(pf.metadata)
         num_bytes = sum(pf.metadata.row_group(i).total_byte_size for i in range(pf.num_row_groups))
         f.close()
         return pf.metadata.num_rows, size, num_bytes
@@ -456,8 +488,9 @@ def retry_get_features_num_examples_size_and_num_bytes(
     try:
         f = retry_on_arrow_invalid_open_file(url, hf_endpoint, hf_token)
         pf, size = pq.ParquetFile(f), f.size
+        raise_if_brotli_compressed(pf.metadata)
         num_bytes = sum(pf.metadata.row_group(i).total_byte_size for i in range(pf.num_row_groups))
-        features = Features.from_arrow_schema(pf.schema_arrow)
+        features = features_from_arrow_schema(pf.schema_arrow)
         num_examples = pf.metadata.num_rows
         f.close()
         return features, num_examples, size, num_bytes
@@ -511,6 +544,8 @@ def fill_builder_info(
             builder.info.download_size += first_size
             num_examples += first_num_examples
             num_bytes += first_num_bytes
+        except ParquetBrotliCompressionNotSupportedError:
+            raise
         except Exception as e:
             raise FileSystemError(f"Could not read the parquet files: {e}") from e
 
@@ -532,6 +567,8 @@ def fill_builder_info(
                 num_examples += sum(num_examples_list)
                 num_bytes += sum(num_bytes_list)
                 builder.info.download_size += sum(sizes_list)
+            except ParquetBrotliCompressionNotSupportedError:
+                raise
             except Exception as e:
                 raise FileSystemError(f"Could not read the parquet files: {e}") from e
 
@@ -591,7 +628,7 @@ class limit_parquet_writes:
     def __enter__(self) -> "limit_parquet_writes":
         limiter = self
 
-        class _TrackedParquetWriter(pq.ParquetWriter):  # type: ignore
+        class _TrackedParquetWriter(pq.ParquetWriter):  # type: ignore[misc]
             """Count on-the-fly how many bytes are written"""
 
             def track_write_table(self, pa_table: pa.Table) -> None:
@@ -1296,6 +1333,8 @@ def compute_config_parquet_and_info_response(
           The dataset is empty.
         [~`libcommon.exceptions.DatasetWithScriptNotSupportedError`]:
             If the dataset has a dataset script.
+        [~`libcommon.exceptions.ParquetBrotliCompressionNotSupportedError`]:
+            If one of the original Parquet files uses the BROTLI compression codec.
         [~`libcommon.exceptions.PreviousStepFormatError`]:
             If the content of the previous step has not the expected format
         [~`libcommon.exceptions.TooLongColumnNameError`]:
@@ -1340,6 +1379,7 @@ def compute_config_parquet_and_info_response(
             token=hf_token,
             download_config=download_config,
         )
+        raise_if_too_big_json_files(builder)
     except _EmptyDatasetError as err:
         raise EmptyDatasetError(f"{dataset=} is empty.", cause=err) from err
     except ValueError as err:
@@ -1359,7 +1399,7 @@ def compute_config_parquet_and_info_response(
             logging.info(f"{dataset=} {config=} is already in parquet, validating and copying original parquet files.")
             parquet_operations = copy_parquet_files(builder)
             logging.info(f"{len(parquet_operations)} parquet files to copy for {dataset=} {config=}.")
-            with patch("huggingface_hub.hf_file_system.http_backoff", http_backoff_with_timeout):
+            with hf_file_system_reads_with_timeout():
                 fill_builder_info(builder, hf_endpoint=hf_endpoint, hf_token=hf_token)
                 logging.info(
                     f"{len(parquet_operations)} parquet files are ready to be free-copied for {dataset=} {config=}."
@@ -1374,6 +1414,11 @@ def compute_config_parquet_and_info_response(
     except datasets.exceptions.DatasetGenerationCastError as err:
         raise DatasetGenerationCastError("The dataset generation failed because of a cast error", cause=err) from err
     except datasets.exceptions.DatasetGenerationError as err:
+        # the worker ran out of resources: the dataset is not at fault
+        if isinstance(err.__cause__, MemoryError) or (
+            isinstance(err.__cause__, OSError) and err.__cause__.errno == errno.ENOSPC
+        ):
+            raise err.__cause__ from err
         if err.__cause__:
             raise DatasetGenerationError("The dataset generation failed", cause=err.__cause__) from err
         raise DatasetGenerationError("The dataset generation failed") from err

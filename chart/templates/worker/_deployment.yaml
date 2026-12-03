@@ -22,7 +22,11 @@ spec:
   selector:
     matchLabels: {{ include "labels.worker" (merge (dict "workerValues" .workerValues) $ ) | nindent 6 }}
   strategy:
+    {{- if .workerValues.strategy }}
+    {{- toYaml .workerValues.strategy | nindent 4 }}
+    {{- else }}
     type: Recreate
+    {{- end }}
   template:
     metadata:
       labels: {{ include "labels.worker" (merge (dict "workerValues" .workerValues) $ ) | nindent 8 }}
@@ -43,6 +47,7 @@ spec:
       nodeSelector: {{ toYaml .workerValues.nodeSelector | nindent 8 }}
       tolerations: {{ toYaml .workerValues.tolerations | nindent 8 }}
       volumes:
+        {{ include "datasetsServer.csi.volume" (dict "context" $ "workload" "worker") | nindent 8 }}
         {{ include "volumeParquetMetadata" . | nindent 8 }}
       securityContext:
         {{- include "securityContext" . | nindent 8 }}

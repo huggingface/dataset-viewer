@@ -16,6 +16,7 @@ from libapi.request import get_request_parameter
 from libapi.utils import (
     Endpoint,
     are_valid_parameters,
+    fix_legacy_login_in_loading_codes,
     get_cache_entry_from_step,
     get_json_api_error_response,
     get_json_error_response,
@@ -99,6 +100,7 @@ def create_endpoint(
     hf_token: Optional[str] = None,
     hf_jwt_public_keys: Optional[list[str]] = None,
     hf_jwt_algorithm: Optional[str] = None,
+    hf_jwt_issuers: Optional[list[str]] = None,
     external_auth_url: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
     max_age_long: int = 0,
@@ -132,6 +134,7 @@ def create_endpoint(
                         request=request,
                         hf_jwt_public_keys=hf_jwt_public_keys,
                         hf_jwt_algorithm=hf_jwt_algorithm,
+                        hf_jwt_issuers=hf_jwt_issuers,
                         hf_timeout_seconds=hf_timeout_seconds,
                     )
                 # getting result based on processing steps
@@ -173,6 +176,8 @@ def create_endpoint(
                             step="truncate features from croissant-crumbs response",
                         ):
                             truncate_features_from_croissant_crumbs_response(content)
+                    elif endpoint_name == "/compatible-libraries":
+                        fix_legacy_login_in_loading_codes(content)
                     with StepProfiler(method=method, step="generate OK response"):
                         return get_json_ok_response(content=content, max_age=max_age_long, revision=revision)
 

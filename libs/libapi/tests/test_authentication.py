@@ -16,11 +16,12 @@ from starlette.requests import Request
 from werkzeug.wrappers import Request as WerkzeugRequest
 from werkzeug.wrappers import Response as WerkzeugResponse
 
-from libapi.authentication import auth_check
+from libapi.authentication import auth_check, get_auth_kind
 from libapi.exceptions import (
     AuthCheckHubRequestError,
     ExternalAuthenticatedError,
     ExternalUnauthenticatedError,
+    JWTInvalidClaimIss,
     RenamedDatasetError,
 )
 
@@ -182,7 +183,12 @@ def create_request(headers: Mapping[str, str]) -> Request:
 
 def get_jwt(dataset: str) -> str:
     return jwt.encode(
-        {"sub": f"/datasets/{dataset}", "permissions": {"repo.content.read": read_ok}, "exp": exp_ok},
+        {
+            "iss": "https://huggingface.co",
+            "sub": f"/datasets/{dataset}",
+            "permissions": {"repo.content.read": read_ok},
+            "exp": exp_ok,
+        },
         private_key,
         algorithm=algorithm_rs256,
     )
@@ -205,6 +211,7 @@ async def assert_auth_headers(
             request=create_request(headers=headers),
             hf_jwt_public_keys=[public_key],
             hf_jwt_algorithm=algorithm_rs256,
+            hf_jwt_issuers=["https://huggingface.co"],
         )
 
 
@@ -342,3 +349,42 @@ async def test_external_auth_service_dataset_public_renamed(
     expectation: Any,
 ) -> None:
     await assert_auth_headers(httpserver, hf_endpoint, hf_auth_path, dataset_public_renamed, headers, expectation)
+
+
+@pytest.mark.parametrize(
+    "headers,expected_auth_kind",
+    [
+        ({}, "none"),
+        ({"Cookie": cookie_is_not_supported_anymore}, "none"),
+        ({"Authorization": f"Bearer hf_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer api_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer api_org_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer jwt:{get_jwt(dataset_public)}"}, "jwt"),
+        ({"X-Api-Key": get_jwt(dataset_public)}, "jwt"),
+        ({"Authorization": f"Bearer {api_token_ok}"}, "other"),
+        ({"Authorization": "Basic dXNlcjpwYXNz"}, "other"),
+    ],
+)
+def test_get_auth_kind(headers: Mapping[str, str], expected_auth_kind: str) -> None:
+    assert get_auth_kind(create_request(headers)) == expected_auth_kind
+
+
+async def test_jwt_with_unknown_issuer() -> None:
+    token = jwt.encode(
+        {
+            "iss": "https://other.example.com",
+            "sub": f"/datasets/{dataset_protected_with_access}",
+            "permissions": {"repo.content.read": read_ok},
+            "exp": exp_ok,
+        },
+        private_key,
+        algorithm=algorithm_rs256,
+    )
+    with pytest.raises(JWTInvalidClaimIss):
+        await auth_check(
+            dataset_protected_with_access,
+            request=create_request(headers={"X-Api-Key": token}),
+            hf_jwt_public_keys=[public_key],
+            hf_jwt_algorithm=algorithm_rs256,
+            hf_jwt_issuers=["https://huggingface.co"],
+        )

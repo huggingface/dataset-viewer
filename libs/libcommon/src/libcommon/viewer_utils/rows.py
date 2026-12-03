@@ -5,7 +5,7 @@
 from typing import Optional, Protocol
 
 import PIL
-from datasets import Audio, Features, Image, Pdf, Value, Video
+from datasets import Audio, Features, Image, Mesh, Pdf, Value, Video
 from datasets.packaged_modules.json.json import AGENT_TRACES_FEATURES
 
 from libcommon.dtos import Row, RowsContent, SplitFirstRowsResponse
@@ -14,7 +14,7 @@ from libcommon.exceptions import (
     TooBigContentError,
     TooManyColumnsError,
 )
-from libcommon.storage_client import StorageClient
+from libcommon.storage_client import StorageClient, StorageClientError
 from libcommon.utils import get_json_size
 from libcommon.viewer_utils.features import get_cell_value, to_features_list
 from libcommon.viewer_utils.truncate_rows import create_truncated_row_items
@@ -54,6 +54,9 @@ def transform_rows(
                     for (featureName, fieldType) in features.items()
                 }
             )
+        except StorageClientError:
+            # a storage failure is not caused by the dataset: it must not be cached as a RowsPostProcessingError (501)
+            raise
         except Exception as err:
             suggestion_messages: dict[type[Exception], str] = {
                 PIL.UnidentifiedImageError: " It seems the image can't be loaded with PIL.Image and could be corrupted."
@@ -176,7 +179,7 @@ def create_first_rows_response(
     columns_to_keep_untruncated = [
         col
         for col, feature in features.items()
-        if isinstance(feature, (Image, Audio, Pdf, Video))
+        if isinstance(feature, (Image, Audio, Pdf, Video, Mesh))
         or (  # column of URLs
             isinstance(feature, Value)
             and feature.dtype == "string"

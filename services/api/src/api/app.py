@@ -3,12 +3,12 @@
 
 from contextlib import asynccontextmanager
 
-import uvicorn
 from libapi.config import UvicornConfig
 from libapi.jwt_token import get_jwt_public_keys
 from libapi.routes.healthcheck import healthcheck_endpoint
 from libapi.routes.metrics import create_metrics_endpoint
 from libapi.utils import EXPOSED_HEADERS
+from libapi.uvicorn import run as serve
 from libcommon.cloudfront import get_cloudfront_signer
 from libcommon.log import init_logging
 from libcommon.processing_graph import processing_graph
@@ -98,6 +98,7 @@ def create_app_with_config(app_config: AppConfig, endpoint_config: EndpointConfi
                 assets_storage_client=assets_storage_client,
                 hf_jwt_public_keys=hf_jwt_public_keys,
                 hf_jwt_algorithm=app_config.api.hf_jwt_algorithm,
+                hf_jwt_issuers=app_config.api.hf_jwt_issuers,
                 external_auth_url=app_config.api.external_auth_url,
                 hf_timeout_seconds=app_config.api.hf_timeout_seconds,
                 max_age_long=app_config.api.max_age_long,
@@ -126,10 +127,9 @@ def create_app_with_config(app_config: AppConfig, endpoint_config: EndpointConfi
 
 def start() -> None:
     uvicorn_config = UvicornConfig.from_env()
-    uvicorn.run(
+    serve(
         "app:create_app",
         host=uvicorn_config.hostname,
         port=uvicorn_config.port,
-        factory=True,
         workers=uvicorn_config.num_workers,
     )
