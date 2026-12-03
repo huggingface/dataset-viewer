@@ -438,6 +438,10 @@ search:
     bucket: "huggingface/dataset-viewer-duckdb-index-cache"
     secretName: "search-shared-index-cache"
     infisicalSecretKey: "SHARED_INDEX_CACHE_HF_TOKEN"
+    # The hf-mount sidecar reaches 2-2.5 GiB within an hour and 4 GiB within 6 to 8 hours. An OOM kill leaves a dead
+    # mount in the search container (ENOTCONN) until the pod is recreated, and every pod then builds every index.
+    memoryRequest: "4Gi"
+    memoryLimit: "16Gi"
   service:
     type: NodePort
   ingress:
