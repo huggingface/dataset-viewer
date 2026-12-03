@@ -3,6 +3,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 
 from libapi.config import UvicornConfig
 from libapi.jwt_token import get_jwt_public_keys, refresh_jwt_public_keys_regularly
@@ -40,12 +41,14 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     if not exists(parquet_metadata_directory):
         raise RuntimeError("The parquet metadata storage directory could not be accessed. Exiting.")
 
-    hf_jwt_public_keys = get_jwt_public_keys(
+    load_hf_jwt_public_keys = partial(
+        get_jwt_public_keys,
         algorithm_name=app_config.api.hf_jwt_algorithm,
         public_key_url=app_config.api.hf_jwt_public_key_url,
         additional_public_keys=app_config.api.hf_jwt_additional_public_keys,
         timeout_seconds=app_config.api.hf_timeout_seconds,
     )
+    hf_jwt_public_keys = load_hf_jwt_public_keys()
 
     middleware = [
         Middleware(
@@ -126,13 +129,7 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
         # started here, in each uvicorn worker, and not in create_app: the workers don't share their threads
         start_memory_watchdog()
         refreshing_keys = asyncio.create_task(
-            refresh_jwt_public_keys_regularly(
-                hf_jwt_public_keys,
-                algorithm_name=app_config.api.hf_jwt_algorithm,
-                public_key_url=app_config.api.hf_jwt_public_key_url,
-                additional_public_keys=app_config.api.hf_jwt_additional_public_keys,
-                timeout_seconds=app_config.api.hf_timeout_seconds,
-            )
+            refresh_jwt_public_keys_regularly(hf_jwt_public_keys, load_hf_jwt_public_keys)
         )
         try:
             yield

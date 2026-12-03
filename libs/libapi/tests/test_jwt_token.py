@@ -3,10 +3,9 @@
 
 import datetime
 from contextlib import nullcontext as does_not_raise
-from typing import Any, Optional, Union
-from unittest.mock import patch
+from typing import Any, Optional
+from unittest.mock import Mock, patch
 
-import anyio
 import jwt
 import pytest
 from ecdsa import Ed25519, SigningKey
@@ -203,27 +202,16 @@ def test_get_jwt_public_keys(
                 assert keys == expected_keys
 
 
+class StopRefresh(BaseException):
+    pass
+
+
 @pytest.mark.anyio
 async def test_refresh_jwt_public_keys_regularly() -> None:
     keys = [public_key_pem_ok]
-    results: list[Union[list[str], Exception]] = [[other_public_key_pem], RuntimeError("hub down")]
-
-    with anyio.CancelScope() as scope:
-
-        def fake_get_jwt_public_keys(**kwargs: Any) -> list[str]:
-            if not results:
-                anyio.from_thread.run_sync(scope.cancel)
-                return keys
-            result = results.pop(0)
-            if isinstance(result, Exception):
-                raise result
-            return result
-
-        with (
-            patch("libapi.jwt_token.JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS", 0),
-            patch("libapi.jwt_token.get_jwt_public_keys", wraps=fake_get_jwt_public_keys),
-        ):
-            await refresh_jwt_public_keys_regularly(keys, algorithm_name=algorithm_name_eddsa)
+    load_keys = Mock(side_effect=[[other_public_key_pem], RuntimeError("hub down"), StopRefresh()])
+    with patch("libapi.jwt_token.JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS", 0), pytest.raises(StopRefresh):
+        await refresh_jwt_public_keys_regularly(keys, load_keys)
     assert keys == [other_public_key_pem]
 
 

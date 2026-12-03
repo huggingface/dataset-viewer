@@ -2,6 +2,7 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+from collections.abc import Callable
 from typing import Any, Optional, Union
 
 import anyio
@@ -254,30 +255,16 @@ def get_jwt_public_keys(
 JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS = 5 * 60
 
 
-async def refresh_jwt_public_keys_regularly(
-    keys: list[str],
-    algorithm_name: Optional[str] = None,
-    public_key_url: Optional[str] = None,
-    additional_public_keys: Optional[list[str]] = None,
-    timeout_seconds: Optional[float] = None,
-) -> None:
+async def refresh_jwt_public_keys_regularly(keys: list[str], load_keys: Callable[[], list[str]]) -> None:
     """
-    Replace the content of `keys` with the keys returned by `get_jwt_public_keys`, every
-    JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS, so that a key published by the Hub after startup is accepted without a
-    restart. `keys` is updated in place because the routes hold a reference to it. A failed refresh keeps the
-    previous keys.
+    Replace the content of `keys` with the result of `load_keys` every JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS.
+
+    `keys` is updated in place because the routes hold a reference to it. A failed refresh keeps the previous keys.
     """
     while True:
         await anyio.sleep(JWT_PUBLIC_KEYS_REFRESH_INTERVAL_SECONDS)
         try:
-            keys[:] = await anyio.to_thread.run_sync(
-                lambda: get_jwt_public_keys(
-                    algorithm_name=algorithm_name,
-                    public_key_url=public_key_url,
-                    additional_public_keys=additional_public_keys,
-                    timeout_seconds=timeout_seconds,
-                )
-            )
+            keys[:] = await anyio.to_thread.run_sync(load_keys)
         except Exception:
             logging.exception("failed to refresh the JWT public keys, keeping the previous ones")
 
