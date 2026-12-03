@@ -55,6 +55,7 @@ spec:
               tokenKey: {{ .Values.search.sharedIndexCache.tokenKey | quote }}
               memoryRequest: {{ .Values.search.sharedIndexCache.memoryRequest | quote }}
               memoryLimit: {{ .Values.search.sharedIndexCache.memoryLimit | quote }}
+              inodeSoftLimit: {{ .Values.search.sharedIndexCache.inodeSoftLimit | quote }}
               mountFlags: "uid={{ .Values.uid }},gid={{ .Values.gid }}"
             nodePublishSecretRef:
               name: {{ .Values.search.sharedIndexCache.secretName | required "search.sharedIndexCache.secretName is required with a bucket" | quote }}

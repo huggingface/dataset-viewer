@@ -669,6 +669,9 @@ search:
     infisicalSecretKey: ""
     memoryRequest: "2Gi"
     memoryLimit: "4Gi"
+    # Inodes hf-mount keeps in memory before it evicts the least recently used ones. Without a limit, the table grows
+    # with every file of the bucket the pod sees (indexes and .used markers of all the pods) until the OOM kill.
+    inodeSoftLimit: "200000"
 
   nodeSelector: {}
   replicas: 1
