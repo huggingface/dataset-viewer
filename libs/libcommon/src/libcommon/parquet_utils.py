@@ -278,12 +278,17 @@ class RowsIndex:
         features: Optional[dict[str, Any]],
         revision: Optional[str],
     ) -> None:
-        # set the revision of the dataset
-        # note that the revision is also available, and used, in the parquet files URLs
-        self.revision = revision
-
         parquet_files = get_split_parquet_files(parquet_files_metadata, config=self.config, split=self.split)
         self.parquet_files = parquet_files
+
+        # set the revision of the dataset
+        # note that the revision is also available, and used, in the parquet files URLs:
+        # use it as a fallback when the caller does not know it (eg. the 'dataset-init' shortcut)
+        self.revision = (
+            revision
+            if revision is not None
+            else extract_revision_and_path_in_repo_from_parquet_url(self.parquet_files[0]["url"])[0]
+        )
 
         # calculate the total number of rows, required for the `first_rows` response
         self.num_rows_total = sum(f["num_rows"] for f in self.parquet_files)

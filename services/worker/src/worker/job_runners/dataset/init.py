@@ -18,6 +18,7 @@ from datasets.packaged_modules.parquet.parquet import Parquet
 from datasets.utils.file_utils import is_relative_path
 from datasets.utils.py_utils import asdict
 from huggingface_hub import HfFileSystem
+from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 from libcommon.constants import DATASET_SEPARATOR
 from libcommon.dtos import CachedJob, FullSplitItem, JobInfo, SplitFirstRowsResponse, SplitHubFile
 from libcommon.duckdb_utils import get_indexable_columns
@@ -89,6 +90,14 @@ try:
     import libviewer as lv
 except ImportError:
     pass
+
+
+def _resolve_data_file(fs: HfFileSystem, data_file: str) -> HfFileSystemResolvedRepositoryPath:
+    # data files of a dataset builder are always paths in a dataset repository, never bucket paths
+    resolved = fs.resolve_path(data_file)
+    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
+        raise ValueError(f"Unexpected bucket path for data file: {data_file}")
+    return resolved
 
 
 @overload
@@ -352,7 +361,7 @@ def compute_init_responses(
                 config=config,
                 split=str(split),
                 url=fs.url(data_file),
-                filename=fs.resolve_path(data_file).path_in_repo,
+                filename=_resolve_data_file(fs, data_file).path_in_repo,
                 size=all_sizes[fs._strip_protocol(data_file)],
             )
             for split in builder.config.data_files
@@ -373,15 +382,15 @@ def compute_init_responses(
         )
         files = [
             {
-                "path": fs.resolve_path(data_file).path_in_repo,
+                "path": _resolve_data_file(fs, data_file).path_in_repo,
                 "size": all_sizes[fs._strip_protocol(data_file)],
                 "num_rows": None,
-                "metadata_path": f"{dataset}/{DATASET_SEPARATOR}/{fs.resolve_path(data_file).path_in_repo}",
+                "metadata_path": f"{dataset}/{DATASET_SEPARATOR}/{_resolve_data_file(fs, data_file).path_in_repo}",
             }
             for split in builder.config.data_files
             for data_file in builder.config.data_files[split]
         ]
-        revision = fs.resolve_path(first_data_file).revision
+        revision = _resolve_data_file(fs, first_data_file).revision
         viewer = lv.Dataset(
             name=dataset,
             files=files,
