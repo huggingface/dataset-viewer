@@ -25,6 +25,9 @@ spec:
   template:
     metadata:
       labels: {{ include "labels.search" . | nindent 8 }}
+      annotations:
+        # A search pod fills its node disk with indexes over hours: the CAST.AI evictor must not move it to pack nodes.
+        autoscaling.cast.ai/removal-disabled: "true"
     spec:
       serviceAccountName: {{ include "datasetsServer.serviceAccountName" . }}
       {{- include "dnsConfig" . | nindent 6 }}
