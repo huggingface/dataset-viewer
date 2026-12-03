@@ -11,7 +11,7 @@ anyio = ">=3.4.0,<5"
 appdirs = "^1.4.4"
 async-lru = "^2.0.5"
 cryptography = "^50.0.0"
-datasets = { git = "https://github.com/huggingface/datasets", rev = "167807008ac3aa96f9b377efde58767e53a7f3b3" }
+datasets = { git = "https://github.com/huggingface/datasets", rev = "484fb29a6d99bfba7e7a2d176f843e6274c52d09" }
 duckdb = "^2.0.1"
 environs = "^14.3.0"
 filelock = "^3.18.0"
@@ -31,7 +31,7 @@ psutil = "^7.1.0"
 pyarrow = "^26.0.1"
 pydantic = "^2.12.5"
 pyjwt = "^2.15.1"
-pylance = "^9.0.1"
+pylance = "^15.0.0"
 pymongoarrow = "^1.10.0"
 pymupdf = "^1.28.2"
 pymongo = { extras = ["srv", "aws"], version = "^4.15.1" }

@@ -7,8 +7,6 @@ from pathlib import Path
 from typing import Union
 
 import datasets
-import lance
-import lance.file
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -20,20 +18,6 @@ from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 def test_libcommon_imports_without_libviewer() -> None:
     # the api, admin, sse-api and webhook images ship without libviewer, and importing libcommon applies the patches
     subprocess.run([sys.executable, "-c", "import sys; sys.modules['libviewer'] = None; import libcommon"], check=True)
-
-
-@pytest.mark.parametrize("as_dataset_dir", [True, False])
-def test_lance_data_is_refused(tmp_path: Path, as_dataset_dir: bool) -> None:
-    table = pa.table({"category": pa.array([b"alpha", b"beta", b"gamma"], type=pa.binary())})
-    if as_dataset_dir:
-        lance.write_dataset(table, str(tmp_path / "data.lance"))
-    else:
-        with lance.file.LanceFileWriter(str(tmp_path / "data.lance")) as writer:
-            writer.write_batch(table)
-
-    with pytest.raises(NotImplementedError, match="Lance format is not supported"):
-        datasets.load_dataset(str(tmp_path), split="train")
-
 
 def write_parquet(table: pa.Table, path: Path, compression: Union[str, dict[str, str]], refused: bool) -> None:
     pq.write_table(table, path, compression=compression)

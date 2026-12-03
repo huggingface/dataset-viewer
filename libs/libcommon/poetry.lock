@@ -898,8 +898,8 @@ vision = ["Pillow (>=9.4.0)"]
 [package.source]
 type = "git"
 url = "https://github.com/huggingface/datasets"
-reference = "167807008ac3aa96f9b377efde58767e53a7f3b3"
-resolved_reference = "167807008ac3aa96f9b377efde58767e53a7f3b3"
+reference = "484fb29a6d99bfba7e7a2d176f843e6274c52d09"
+resolved_reference = "484fb29a6d99bfba7e7a2d176f843e6274c52d09"
 
 [[package]]
 name = "defusedxml"
@@ -1476,29 +1476,29 @@ files = [
 
 [[package]]
 name = "lance-namespace"
-version = "0.8.6"
+version = "0.13.0"
 description = "Lance Namespace interface and plugin registry"
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "lance_namespace-0.8.6-py3-none-any.whl", hash = "sha256:571eae34f9aad70e5b05020416c2860889b9ec82993ccd0eb015e7b39c3ea309"},
-    {file = "lance_namespace-0.8.6.tar.gz", hash = "sha256:18232e721c8188145f4ec9389cc2dfbeeabf54a619d94885ea1b3375bee9f4af"},
+    {file = "lance_namespace-0.13.0-py3-none-any.whl", hash = "sha256:438c7b17aef421c21c138196e715f2510d62f07e865372047f87c1e75e618c7a"},
+    {file = "lance_namespace-0.13.0.tar.gz", hash = "sha256:24554a0997bdb39595c6e4cb3ac6722069f6cd3bd1a74e7acbba7bfaf774a40d"},
 ]
 
 [package.dependencies]
-lance-namespace-urllib3-client = "0.8.6"
+lance-namespace-urllib3-client = "0.13.0"
 
 [[package]]
 name = "lance-namespace-urllib3-client"
-version = "0.8.6"
+version = "0.13.0"
 description = "Lance Namespace Specification"
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "lance_namespace_urllib3_client-0.8.6-py3-none-any.whl", hash = "sha256:9d78249c3fb15aa3d15d668f78f04a275af3d08d800a7027492f37996ac4968b"},
-    {file = "lance_namespace_urllib3_client-0.8.6.tar.gz", hash = "sha256:b6fb1d306e74a7576e5309919020be744527de484a63dbf5eed10f8b368548df"},
+    {file = "lance_namespace_urllib3_client-0.13.0-py3-none-any.whl", hash = "sha256:fb361eb4f6c7f2d1f9e92809609657b73e38241393e9c4516e12d6b6ee643a0a"},
+    {file = "lance_namespace_urllib3_client-0.13.0.tar.gz", hash = "sha256:1e8a79c6e4e6277033597fd76aa0e2f33d909ca1436c935936e9e569221f43ef"},
 ]
 
 [package.dependencies]
@@ -3550,31 +3550,32 @@ crypto = ["cryptography (>=3.4.0)"]
 
 [[package]]
 name = "pylance"
-version = "9.0.1"
+version = "15.0.0"
 description = "python wrapper for Lance columnar format"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "pylance-9.0.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:951718d675a0819d994a47d650899a40d6a2a4b05f4546481c8c909738e643e9"},
-    {file = "pylance-9.0.1-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e848de293a31663cd25f0f3d7304fe5bef44ce68bb950452bb91ac1f7b7096a4"},
-    {file = "pylance-9.0.1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:353e4fa6d9a49ab98b16709482cf8943f73f2ce0fea3d63ea5872a8891b4e870"},
-    {file = "pylance-9.0.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fb77aff57d44228cf038366d1edd5f5857b411ba3acea7efd0319a9d5f8bb9e7"},
-    {file = "pylance-9.0.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:7a8b32eecf5b99e9195512924154a1a55e39f3a9832f8c13fe6c6b74511033bb"},
-    {file = "pylance-9.0.1-cp310-abi3-win_amd64.whl", hash = "sha256:46fad09c7056267b5be42d573e1dada41bdcd7f7a67ede02fbcf86612b5de263"},
+    {file = "pylance-15.0.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:8780ed88cb924472b30bb21f8013ae91188ec1041b7346da050f8be8a08ae033"},
+    {file = "pylance-15.0.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:a0f59060539d727658044d7f8f769d74a58947a4e1972f9e3e165a6144feffd2"},
+    {file = "pylance-15.0.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:4b2ba51c5b5bf6bbb7d8fe449c60122e9dd327607d0a9854ca64b4ab34dd794f"},
+    {file = "pylance-15.0.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f81ca6627dbef2a3af7a2f7f8d0eabdce1abd4803828ec36eb1517bcfcc86627"},
+    {file = "pylance-15.0.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:72a988b284d2218a636869d2e7270c1b70687b3f9ea5430a6bcf485dff7e9507"},
+    {file = "pylance-15.0.0-cp310-abi3-win_amd64.whl", hash = "sha256:30ecbbb31ab63e0854edab0861b410c84e88188ba1a4e73362e15941269d57a3"},
+    {file = "pylance-15.0.0-cp310-abi3-win_arm64.whl", hash = "sha256:5ef456225ee8d3fe3a5b9d649e0a383837420a69761aa9d0c3f1c868d9074bc4"},
 ]
 
 [package.dependencies]
-lance-namespace = ">=0.8.5,<0.9"
-numpy = ">=1.22"
+lance-namespace = ">=0.13.0,<0.14"
 pyarrow = ">=14"
 
 [package.extras]
 benchmarks = ["pytest-benchmark"]
 dev = ["pyright", "ruff (==0.11.2)"]
 geo = ["geoarrow-rust-core", "geoarrow-rust-io"]
+numpy = ["numpy (>=1.22)"]
 otel = ["opentelemetry-api", "opentelemetry-sdk"]
-tests = ["boto3", "datafusion (>=54,<55)", "datasets (==4.4.0)", "duckdb (>=1.5.0,<1.6.0)", "ml-dtypes", "pandas", "pillow", "polars[pandas,pyarrow]", "psutil", "pytest", "tqdm"]
+tests = ["boto3", "datafusion (>=55,<56)", "datasets (==4.4.0)", "duckdb (>=1.5.0,<1.6.0)", "ml-dtypes", "numpy (>=1.22)", "pandas", "pillow", "polars[pandas,pyarrow]", "psutil", "pytest (==8.4.2)", "pytest-xdist (==3.8.0)", "tqdm"]
 torch = ["torch (>=2.0)"]
 
 [[package]]
@@ -6057,4 +6058,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = "3.14.5"
-content-hash = "80a0c37f70574a45a673c3c3f4161a772f0959f3e4a048d64fb7d4df773c392f"
+content-hash = "571e5814825c3c10c177baaf0d8bfacad4ad74deb710a1a10fbaaf6f58335e20"
