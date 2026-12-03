@@ -321,27 +321,40 @@ def test_promote_jobs_of_a_config_to_normal() -> None:
     queue = Queue()
     job_type, dataset = "job_type", "dataset"
 
-    def add_job(config: str, priority: Priority) -> str:
+    def add_job(config: str, priority: Priority, split: Optional[str] = None) -> str:
         job = queue.add_job(
             job_type=job_type,
             dataset=dataset,
             revision="revision",
             config=config,
-            split=None,
+            split=split,
             difficulty=50,
             priority=priority,
         )
         return job.info()["job_id"]
 
     low = add_job("config", Priority.LOW)
+    split = add_job("config", Priority.LOW, split="split")
+    other_split = add_job("config", Priority.LOW, split="other_split")
     other_config = add_job("other_config", Priority.LOW)
     high = add_job("high", Priority.HIGH)
 
-    assert queue.promote_jobs(dataset=dataset, job_types=[job_type], config="config", priority=Priority.NORMAL) == 1
+    assert (
+        queue.promote_jobs(
+            dataset=dataset, job_types=[job_type], config="config", split="split", priority=Priority.NORMAL
+        )
+        == 2
+    )
     assert queue.promote_jobs(dataset=dataset, job_types=[job_type], config="high", priority=Priority.NORMAL) == 0
 
     priorities = {str(job.pk): job.priority for job in JobDocument.objects()}
-    assert priorities == {low: Priority.NORMAL, other_config: Priority.LOW, high: Priority.HIGH}
+    assert priorities == {
+        low: Priority.NORMAL,
+        split: Priority.NORMAL,
+        other_split: Priority.LOW,
+        other_config: Priority.LOW,
+        high: Priority.HIGH,
+    }
 
 
 def test_update_job_difficulty() -> None:

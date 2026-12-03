@@ -156,45 +156,47 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
 # most this number of datasets, and tries each dataset once, so that a client that retries or asks for many datasets
 # cannot push all their jobs to the front of the queue. A try that promotes no job does not count, but the tries are
 # capped too, since each one queries the queue and the cache.
-MAX_PREVIEW_PROMOTIONS_PER_MINUTE = 20
-MAX_PREVIEW_PROMOTION_TRIES_PER_MINUTE = 5 * MAX_PREVIEW_PROMOTIONS_PER_MINUTE
+MAX_PROMOTIONS_PER_MINUTE = 20
+MAX_PROMOTION_TRIES_PER_MINUTE = 5 * MAX_PROMOTIONS_PER_MINUTE
 _promotion_window_start = 0.0
-_promoted_datasets: set[str] = set()
+_promotion_tries: set[str] = set()
 _num_promotions = 0
 
 
-def promote_preview_jobs_on_demand(
-    dataset: str, config: Optional[str] = None, processing_step_name: Optional[str] = None
+def promote_jobs_on_demand(
+    dataset: str, processing_step_name: str, config: Optional[str] = None, split: Optional[str] = None
 ) -> None:
-    """Promote the jobs someone waits for, within the rate limit of the process.
-
-    The preview jobs of the dataset are set to the HIGH priority. If a config is asked for, its jobs that lead to the
-    processing step are set to the NORMAL priority too: only the first config of a dataset gets the dataset priority.
-    """
+    """Promote the preview jobs of a dataset, and the jobs of the asked config if any, within the rate limit of the
+    process."""
     global _promotion_window_start, _num_promotions
     now = time.monotonic()
     if now - _promotion_window_start >= 60:
         _promotion_window_start = now
-        _promoted_datasets.clear()
+        _promotion_tries.clear()
         _num_promotions = 0
-    key = dataset if config is None else f"{dataset}/{config}"
+    config_key = f"{dataset}/{config}/{split}/{processing_step_name}"
+    try_dataset = dataset not in _promotion_tries
+    try_config = config is not None and config_key not in _promotion_tries
     if (
-        key in _promoted_datasets
-        or _num_promotions >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE
-        or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTION_TRIES_PER_MINUTE
+        not (try_dataset or try_config)
+        or _num_promotions >= MAX_PROMOTIONS_PER_MINUTE
+        or len(_promotion_tries) >= MAX_PROMOTION_TRIES_PER_MINUTE
     ):
         return
-    _promoted_datasets.add(key)
+    num_promoted = 0
     try:
-        num_promoted = promote_preview_jobs(dataset=dataset)
-        if config is not None and processing_step_name is not None:
+        if try_dataset:
+            _promotion_tries.add(dataset)
+            num_promoted += promote_preview_jobs(dataset=dataset)
+        if try_config and config is not None:
+            _promotion_tries.add(config_key)
             num_promoted += promote_config_jobs(
-                dataset=dataset, config=config, processing_step_name=processing_step_name
+                dataset=dataset, config=config, split=split, processing_step_name=processing_step_name
             )
-        if num_promoted:
-            _num_promotions += 1
     except Exception:
-        logging.exception(f"Failed to promote the jobs of {dataset} {config=}")
+        logging.exception(f"Failed to promote the jobs of {dataset} {config=} {split=}")
+    if num_promoted:
+        _num_promotions += 1
 
 
 def try_backfill_dataset_then_raise(
@@ -206,13 +208,14 @@ def try_backfill_dataset_then_raise(
     hf_timeout_seconds: Optional[float] = None,
     storage_clients: Optional[list[StorageClient]] = None,
     config: Optional[str] = None,
+    split: Optional[str] = None,
 ) -> NoReturn:
     """
     Tries to backfill the dataset, and then raises an error.
     """
     if has_pending_ancestor_jobs(dataset=dataset, processing_step_name=processing_step_name):
         logging.debug("Cache entry not found but some jobs are still in progress, so it could exist in the future")
-        promote_preview_jobs_on_demand(dataset=dataset, config=config, processing_step_name=processing_step_name)
+        promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name, config=config, split=split)
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
@@ -287,6 +290,7 @@ def get_cache_entry_from_step(
             hf_token=hf_token,
             storage_clients=storage_clients,
             config=config,
+            split=split,
         )
     if (
         processing_step_name == "dataset-split-names"
@@ -298,7 +302,7 @@ def get_cache_entry_from_step(
         # The Hub shows the first config with split names, else the first pending one. The config that got the
         # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
         # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
-        promote_preview_jobs_on_demand(dataset=dataset)
+        promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name)
     return cache_entry
 
 
