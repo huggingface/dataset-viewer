@@ -2,6 +2,7 @@
 # Copyright 2026 The HuggingFace Authors.
 
 import asyncio
+import json
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import patch
@@ -30,6 +31,9 @@ class FakeRowsIndex:
     async def scan_size(self, offset: int, length: int) -> int:
         return 1
 
+    async def fit_scan(self, offset: int, length: int) -> tuple[int, int]:
+        return length, await self.scan_size(offset=offset, length=length)
+
     async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
         FakeRowsIndex.running += 1
         FakeRowsIndex.max_running = max(FakeRowsIndex.max_running, FakeRowsIndex.running)
@@ -38,8 +42,8 @@ class FakeRowsIndex:
         return pa.table({"a": [offset]}).slice(0, length), []
 
 
-def request(split: str = "train", dataset: str = "ds") -> Request:
-    query = f"dataset={dataset}&config=default&split={split}&offset=0&length=1".encode()
+def request(split: str = "train", dataset: str = "ds", length: int = 1) -> Request:
+    query = f"dataset={dataset}&config=default&split={split}&offset=0&length={length}".encode()
     return Request({"type": "http", "method": "GET", "path": "/rows", "query_string": query, "headers": []})
 
 
@@ -157,7 +161,9 @@ async def test_the_errors_of_the_parquet_files_are_cached_long(
 
 
 class TooBigScanRowsIndex(FakeRowsIndex):
-    async def scan_size(self, offset: int, length: int) -> int:
+    """A split whose rows are so long that even one of them does not fit in the scan size limit."""
+
+    async def fit_scan(self, offset: int, length: int) -> tuple[int, int]:
         raise TooBigRows("Scan size limit exceeded: attempted to read 410817512 bytes, limit is 300000000 bytes")
 
     async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
@@ -183,6 +189,33 @@ async def test_a_scan_over_the_limit_does_not_wait_for_the_budget(tmp_path: Any)
     assert too_big.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert too_big.headers["X-Error-Code"] == "TooBigContentError"
     assert too_big.headers["Cache-Control"] == "max-age=120"
+
+
+class HeavyRowsIndex(FakeRowsIndex):
+    """A split of rows of 10 bytes each, where a scan only reads 30 bytes: only three rows fit at once."""
+
+    max_scan_size = 30
+
+    async def fit_scan(self, offset: int, length: int) -> tuple[int, int]:
+        fitted = min(length, self.max_scan_size // 10)
+        return fitted, 10 * fitted
+
+    async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+        # the rows are read by batches of what fits, and the request is answered with the first rows of the page
+        assert 10 * length <= self.max_scan_size, "only the rows that fit must be queried"
+        return pa.table({"a": list(range(offset, offset + length))}), []
+
+
+@pytest.mark.anyio
+async def test_a_page_bigger_than_the_limit_answers_the_rows_that_fit(tmp_path: Any) -> None:
+    with (
+        patch.object(rows, "RowsIndex", lambda **_: HeavyRowsIndex()),
+        patch.object(rows, "auth_check", no_auth_check),
+    ):
+        response = await endpoint(tmp_path)(request(length=100))
+
+    assert response.status_code == HTTPStatus.OK
+    assert [row_item["row"]["a"] for row_item in json.loads(response.body)["rows"]] == [0, 1, 2]
 
 
 def no_parquet_metadata(**_: Any) -> FakeRowsIndex:

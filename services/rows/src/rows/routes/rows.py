@@ -152,7 +152,10 @@ def create_rows_endpoint(
                         rows_index = get_rows_index(dataset=dataset, config=config, split=split)
                         revision = rows_index.revision
                     with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
-                        scan_size = await rows_index.scan_size(offset=offset, length=length)
+                        # the rows of some datasets are so long (e.g. full-resolution page images) that a whole page
+                        # of them is over the scan size limit, even with small row groups and a page index: answer
+                        # the first rows of the page that fit, rather than failing with 422 (see fit_scan)
+                        length, scan_size = await rows_index.fit_scan(offset=offset, length=length)
                     query_bytes = max(scan_size, query_slot_bytes)
                     async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
                         with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
