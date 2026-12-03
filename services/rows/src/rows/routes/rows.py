@@ -200,6 +200,7 @@ def create_rows_endpoint(
                             hf_token=hf_token,
                             blocked_datasets=blocked_datasets,
                             storage_clients=storage_clients,
+                            config=config,
                         )
                 with StepProfiler(method="rows_endpoint", step="generate the OK response"):
                     return get_json_ok_response(content=response, max_age=max_age_long, revision=revision)

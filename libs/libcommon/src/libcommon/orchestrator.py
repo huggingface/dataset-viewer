@@ -1589,6 +1589,28 @@ def promote_preview_jobs(dataset: str) -> int:
     return Queue().promote_jobs(dataset=dataset, job_types=PREVIEW_JOB_TYPES)
 
 
+def promote_config_jobs(dataset: str, config: str, processing_step_name: str) -> int:
+    """
+    Set the NORMAL priority on the LOW waiting and started jobs of a config that lead to a processing step (the step
+        and its config-level ancestors), so that someone who asks for a config that is not the first one of the
+        dataset gets it. Only the first config of a dataset gets the priority of the dataset (see AfterJobPlan).
+
+    Args:
+        dataset (`str`): The name of the dataset.
+        config (`str`): The name of the config.
+        processing_step_name (`str`): The processing step name (artifact) that was asked for.
+
+    Returns:
+        `int`: The number of promoted jobs.
+    """
+    steps = [
+        *processing_graph.get_ancestors(processing_step_name),
+        processing_graph.get_processing_step(processing_step_name),
+    ]
+    job_types = [step.job_type for step in steps if step.input_type != "dataset"]
+    return Queue().promote_jobs(dataset=dataset, job_types=job_types, config=config, priority=Priority.NORMAL)
+
+
 def get_revision(dataset: str) -> Optional[str]:
     cache_kinds = [processing_step.cache_kind for processing_step in processing_graph.get_first_processing_steps()]
     cache_entries = get_cache_entries_df(

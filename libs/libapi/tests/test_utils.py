@@ -433,6 +433,45 @@ def test_get_cache_entry_from_step_pending_promotes_preview_jobs(hf_endpoint: st
         assert priorities("dataset2")["dataset-config-names"] == Priority.NORMAL
 
 
+def test_get_cache_entry_from_step_pending_promotes_the_jobs_of_the_config(hf_endpoint: str) -> None:
+    dataset, revision = "dataset", "revision"
+    queue = Queue()
+    for config in ["config1", "config2"]:
+        for job_type in ["config-parquet-and-info", "config-info"]:
+            queue.add_job(
+                job_type=job_type,
+                dataset=dataset,
+                revision=revision,
+                config=config,
+                difficulty=50,
+                priority=Priority.LOW,
+            )
+
+    with (
+        patch.object(utils, "_promoted_datasets", set()),
+        patch.object(utils, "_promotion_window_start", time.monotonic()),
+        patch.object(utils, "_num_promotions", 0),
+    ):
+        with raises(ResponseNotReadyError):
+            get_cache_entry_from_step(
+                processing_step_name="config-parquet-metadata",
+                dataset=dataset,
+                config="config2",
+                split=None,
+                hf_endpoint=hf_endpoint,
+                blocked_datasets=[],
+            )
+
+    priorities = {(job.type, job.config): job.priority for job in JobDocument.objects(dataset=dataset)}
+    # only the jobs of the asked config that lead to the asked step
+    assert priorities == {
+        ("config-parquet-and-info", "config1"): Priority.LOW,
+        ("config-info", "config1"): Priority.LOW,
+        ("config-parquet-and-info", "config2"): Priority.NORMAL,
+        ("config-info", "config2"): Priority.LOW,
+    }
+
+
 def test_promote_preview_jobs_on_demand_counts_only_the_datasets_with_promoted_jobs() -> None:
     revision = "revision"
     queue = Queue()

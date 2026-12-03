@@ -24,7 +24,7 @@ from libcommon.exceptions import (
     StreamingRowsError,
 )
 from libcommon.operations import update_dataset
-from libcommon.orchestrator import has_pending_ancestor_jobs, promote_preview_jobs
+from libcommon.orchestrator import has_pending_ancestor_jobs, promote_config_jobs, promote_preview_jobs
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
     CacheEntry,
@@ -163,26 +163,38 @@ _promoted_datasets: set[str] = set()
 _num_promotions = 0
 
 
-def promote_preview_jobs_on_demand(dataset: str) -> None:
-    """Promote the preview jobs of a dataset to the HIGH priority, within the rate limit of the process."""
+def promote_preview_jobs_on_demand(
+    dataset: str, config: Optional[str] = None, processing_step_name: Optional[str] = None
+) -> None:
+    """Promote the jobs someone waits for, within the rate limit of the process.
+
+    The preview jobs of the dataset are set to the HIGH priority. If a config is asked for, its jobs that lead to the
+    processing step are set to the NORMAL priority too: only the first config of a dataset gets the dataset priority.
+    """
     global _promotion_window_start, _num_promotions
     now = time.monotonic()
     if now - _promotion_window_start >= 60:
         _promotion_window_start = now
         _promoted_datasets.clear()
         _num_promotions = 0
+    key = dataset if config is None else f"{dataset}/{config}"
     if (
-        dataset in _promoted_datasets
+        key in _promoted_datasets
         or _num_promotions >= MAX_PREVIEW_PROMOTIONS_PER_MINUTE
         or len(_promoted_datasets) >= MAX_PREVIEW_PROMOTION_TRIES_PER_MINUTE
     ):
         return
-    _promoted_datasets.add(dataset)
+    _promoted_datasets.add(key)
     try:
-        if promote_preview_jobs(dataset=dataset):
+        num_promoted = promote_preview_jobs(dataset=dataset)
+        if config is not None and processing_step_name is not None:
+            num_promoted += promote_config_jobs(
+                dataset=dataset, config=config, processing_step_name=processing_step_name
+            )
+        if num_promoted:
             _num_promotions += 1
     except Exception:
-        logging.exception(f"Failed to promote the preview jobs of {dataset}")
+        logging.exception(f"Failed to promote the jobs of {dataset} {config=}")
 
 
 def try_backfill_dataset_then_raise(
@@ -193,13 +205,14 @@ def try_backfill_dataset_then_raise(
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
     storage_clients: Optional[list[StorageClient]] = None,
+    config: Optional[str] = None,
 ) -> NoReturn:
     """
     Tries to backfill the dataset, and then raises an error.
     """
     if has_pending_ancestor_jobs(dataset=dataset, processing_step_name=processing_step_name):
         logging.debug("Cache entry not found but some jobs are still in progress, so it could exist in the future")
-        promote_preview_jobs_on_demand(dataset=dataset)
+        promote_preview_jobs_on_demand(dataset=dataset, config=config, processing_step_name=processing_step_name)
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
@@ -273,6 +286,7 @@ def get_cache_entry_from_step(
             hf_timeout_seconds=hf_timeout_seconds,
             hf_token=hf_token,
             storage_clients=storage_clients,
+            config=config,
         )
     if (
         processing_step_name == "dataset-split-names"
