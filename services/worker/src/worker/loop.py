@@ -61,6 +61,10 @@ JOB_CHILD_MAX_JOBS = 200
 # When another worker started the job first, the loop asks for another job without sleeping, up to this many times in a
 # row: a persistent error must not make every worker call start_job in a loop.
 MAX_START_JOB_RETRIES_WITHOUT_SLEEP = 3
+# A job left started after it saved its result gets that result replaced by an error when the executor kills it as a
+# zombie: the loop retries the finish of the job for longer than a primary election (about 10 seconds).
+FINISH_JOB_RETRY_SECONDS = 5
+FINISH_JOB_MAX_RETRIES = 6
 
 
 def get_next_preview_job_types(job_type: str, shortcut_job_types: Iterable[str]) -> list[str]:
@@ -441,7 +445,7 @@ class Loop:
         with StepProfiler("loop", "finish_job"):
             if job_results is not None:
                 self.set_job_results_saved(job_manager.job_info)
-                job_manager.finish()
+                self.finish_job(job_manager)
                 self.set_next_preview_jobs(job_info, shortcut_jobs=job_manager.shortcut_jobs_by_key.values())
             self.set_worker_state(current_job_info=None)
 
@@ -452,6 +456,17 @@ class Loop:
             with StepProfiler("loop", "free_memory"):
                 free_memory()
         return True
+
+    def finish_job(self, job_manager: JobManager) -> None:
+        for retry in range(FINISH_JOB_MAX_RETRIES + 1):
+            try:
+                job_manager.finish()
+                return
+            except Exception as err:
+                if retry == FINISH_JOB_MAX_RETRIES or not is_transient_mongo_error(err):
+                    raise
+                logging.warning(f"the database is not available to finish the job, trying again: {err}")
+                time.sleep(FINISH_JOB_RETRY_SECONDS)
 
     def start_job(self) -> JobInfo:
         """Start the next preview step of the previous job if it's waiting, else the next job of the queue.
