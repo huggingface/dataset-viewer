@@ -215,7 +215,11 @@ async def test_a_page_bigger_than_the_limit_answers_the_rows_that_fit(tmp_path: 
         response = await endpoint(tmp_path)(request(length=100))
 
     assert response.status_code == HTTPStatus.OK
-    assert [row_item["row"]["a"] for row_item in json.loads(response.body)["rows"]] == [0, 1, 2]
+    content = json.loads(response.body)
+    assert [row_item["row"]["a"] for row_item in content["rows"]] == [0, 1, 2]
+    # the page was cut short, and the split has more rows after it: the client has to ask for the rest of the page
+    assert content["next_offset"] == 3
+    assert content["slice_truncated"] is True
 
 
 def no_parquet_metadata(**_: Any) -> FakeRowsIndex:

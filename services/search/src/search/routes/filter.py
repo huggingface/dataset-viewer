@@ -238,6 +238,7 @@ def create_filter_endpoint(
                         hf_token=hf_token,
                         pa_table=pa_table,
                         offset=offset,
+                        length=length,
                         features=features or Features.from_arrow_schema(pa_table.schema),
                         num_rows_total=num_rows_total,
                         partial=partial,

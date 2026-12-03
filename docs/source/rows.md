@@ -147,7 +147,34 @@ For example, here are the `features` and the slice of `rows` of the `ibm/duorc`/
   ],
   "num_rows_total":60721,
   "num_rows_per_page":100,
-  "partial":false
+  "partial":false,
+  "next_offset":152,
+  "slice_truncated":false
+}
+```
+
+The response also says how the requested slice is paginated:
+
+- `num_rows_total`: the total number of rows of the split.
+- `num_rows_per_page`: the maximum number of rows a slice can contain.
+- `next_offset`: the offset of the first row that was not returned. Pass it as `offset` to get the next rows.
+- `slice_truncated`: `true` if the response has fewer rows than the requested `length`, while there are more rows after them.
+
+A slice is `slice_truncated` when the rows are so long (e.g. full-resolution page images) that the server cannot
+read the whole page of them at once: it answers the first rows that fit. The rest of the requested slice is at
+`next_offset`: ask for it, and repeat until `slice_truncated` is `false`.
+
+```json
+// https://datasets-server.huggingface.co/rows?dataset=long-rows-dataset&config=default&split=train&offset=0&length=100
+// only three of the 100 asked rows fit at once: ask the rest of the slice at offset=3
+{
+  "features": [...],
+  "rows": [...],
+  "num_rows_total": 12345,
+  "num_rows_per_page": 100,
+  "partial": false,
+  "next_offset": 3,
+  "slice_truncated": true
 }
 ```
 
@@ -189,7 +216,9 @@ Here is an example of image, from the first row of the uoft-cs/cifar100 dataset:
   ],
   "num_rows_total":50000,
   "num_rows_per_page":100,
-  "partial":false
+  "partial":false,
+  "next_offset":1,
+  "slice_truncated":false
 }
 ```
 

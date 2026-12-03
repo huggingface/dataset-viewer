@@ -154,14 +154,17 @@ def create_rows_endpoint(
                     with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
                         # the rows of some datasets are so long (e.g. full-resolution page images) that a whole page
                         # of them is over the scan size limit, even with small row groups and a page index: answer
-                        # the first rows of the page that fit, rather than failing with 422 (see fit_scan)
-                        length, scan_size = await rows_index.fit_scan(offset=offset, length=length)
+                        # the first rows of the page that fit, rather than failing with 422 (see fit_scan), and let
+                        # the client ask for the rest of the page at the next offset (see slice_pagination)
+                        rows_length, scan_size = await rows_index.fit_scan(offset=offset, length=length)
                     query_bytes = max(scan_size, query_slot_bytes)
                     async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
-                        with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
+                        with track_request(
+                            f"{dataset=} {config=} {split=} {offset=} {length=} {rows_length=}"
+                        ) as tracked:
                             with StepProfiler(method="rows_endpoint", step="query the rows"):
                                 # Some datasets have very long binary data that we truncate
-                                pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
+                                pa_table, truncated_columns = await rows_index.query(offset=offset, length=rows_length)
                             record_arrow_bytes(tracked, pa_table.nbytes)
                             hold_at_least(pa_table.nbytes)
                             with StepProfiler(method="rows_endpoint", step="transform to a list"):
@@ -175,6 +178,7 @@ def create_rows_endpoint(
                                     hf_token=hf_token,
                                     pa_table=pa_table,
                                     offset=offset,
+                                    length=length,
                                     features=rows_index.features,
                                     partial=rows_index.partial,
                                     num_rows_total=rows_index.num_rows_total,
