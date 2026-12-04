@@ -1,5 +1,6 @@
 import asyncio
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -172,6 +173,74 @@ async def test_shared_index_cache(tmp_path: Path) -> None:
     assert built == ["b"]
     assert (shared / "b" / "index.duckdb").read_bytes() == b"index of b"
     assert not list(shared.rglob("*.tmp"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "builder,idle_seconds,built",
+    [
+        ("other-pod", 0, False),
+        # the pod that was building died
+        ("other-pod", duckdb.SHARED_INDEX_BUILDING_STALE_SECONDS + 1, True),
+        # a uvicorn worker of this pod that died while building
+        (socket.gethostname(), 0, True),
+    ],
+)
+async def test_index_built_by_another_pod_is_waited_for(
+    tmp_path: Path, builder: str, idle_seconds: int, built: bool
+) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    index.with_suffix(".duckdb.requested").touch()
+    building = Path(str(shared) + duckdb.SHARED_INDEX_BUILDING_SUFFIX)
+    building.parent.mkdir(parents=True)
+    building.write_text(builder)
+    os.utime(building, (time.time() - idle_seconds,) * 2)
+    marked_while_building: list[str] = []
+
+    def build_index_file(_: str) -> bool:
+        marked_while_building.append(building.read_text())
+        index.write_bytes(b"index built here")
+        return True
+
+    async def share_after_a_while() -> None:
+        await asyncio.sleep(0.1)
+        shared.write_bytes(b"index built by the other pod")
+
+    with (
+        patch.object(duckdb, "build_index_file", build_index_file),
+        patch.object(duckdb, "SHARED_INDEX_WAIT_SECONDS", 0.01),
+    ):
+        await asyncio.gather(
+            duckdb._build_index_file_once(str(index), str(shared), "ds"),
+            *([] if built else [share_after_a_while()]),
+        )
+        await asyncio.gather(*duckdb._all_tasks)
+
+    if built:
+        assert index.read_bytes() == b"index built here"
+        assert marked_while_building == [socket.gethostname()]
+        assert shared.read_bytes() == b"index built here"
+        # the other pods do not wait anymore once the index is shared
+        assert not building.exists()
+    else:
+        assert index.read_bytes() == b"index built by the other pod"
+        assert not marked_while_building
+
+
+@pytest.mark.anyio
+async def test_index_built_by_another_pod_is_not_waited_for_once_not_requested(tmp_path: Path) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    building = Path(str(shared) + duckdb.SHARED_INDEX_BUILDING_SUFFIX)
+    building.parent.mkdir(parents=True)
+    building.write_text("other-pod")
+
+    with patch.object(duckdb, "build_index_file") as build_index_file:
+        await duckdb._build_index_file_once(str(index), str(shared), "ds")
+
+    build_index_file.assert_not_called()
+    assert not index.exists()
 
 
 @pytest.mark.anyio
@@ -463,3 +532,4 @@ def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
 
     assert last_used_at_build is not None
     assert last_used_at_build > time.time() - 60
+
