@@ -11,12 +11,13 @@ import orjson
 import pytest
 from huggingface_hub import HfFileSystem
 from libcommon.dtos import JobInfo, Priority, Status
+from libcommon.orchestrator import finish_job
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
 from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import get_response, upsert_response
 from mongoengine.errors import OperationError
-from pymongo.errors import AutoReconnect, NotPrimaryError, OperationFailure, WriteConcernError
+from pymongo.errors import AutoReconnect, OperationFailure, WriteConcernError
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from worker import job_manager as job_manager_module
@@ -259,7 +260,7 @@ def mongoengine_update_error() -> OperationError:
     "error,expected",
     [
         (AutoReconnect("connection closed"), True),
-        (NotPrimaryError("not primary"), True),
+        (OperationFailure("not primary", 10107), True),
         (WriteConcernError("operation was interrupted", 11602, {"code": 11602}), True),
         (mongoengine_update_error(), True),
         (OperationFailure("unknown operator", 2), False),
@@ -301,7 +302,6 @@ def test_the_loop_retries_the_finish_of_a_job_when_the_database_changes_its_prim
 ) -> None:
     loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
     monkeypatch.setattr(loop_module, "FINISH_JOB_RETRY_SECONDS", 0)
-    finish_job = job_manager_module.finish_job
     calls = 0
 
     def finish_job_after_a_primary_change(**kwargs: Any) -> Any:
