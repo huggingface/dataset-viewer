@@ -12,6 +12,7 @@ import time
 import traceback
 from collections.abc import Coroutine
 from contextlib import suppress
+from functools import partial
 from hashlib import sha1
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -352,8 +353,13 @@ def _mark_shared_index_building(shared_index_file_location: str) -> None:
 
 
 def _unmark_shared_index_building(shared_index_file_location: str) -> None:
+    building_file = Path(shared_index_file_location + SHARED_INDEX_BUILDING_SUFFIX)
     try:
-        Path(shared_index_file_location + SHARED_INDEX_BUILDING_SUFFIX).unlink(missing_ok=True)
+        # another pod may have taken the build over, if this pod looked dead
+        if building_file.read_text() == socket.gethostname():
+            building_file.unlink()
+    except FileNotFoundError:
+        pass
     except OSError as err:
         logging.warning(f"failed to unmark {shared_index_file_location} as building in the shared index cache: {err}")
 
@@ -398,22 +404,26 @@ async def _build_index_file_once(
         if await anyio.Path(index_file_location).is_file():
             return
         if shared_index_file_location:
-            while True:
-                copied = await anyio.to_thread.run_sync(
-                    _copy_from_shared_cache,
-                    shared_index_file_location,
-                    index_file_location,
-                    limiter=_shared_cache_limiter,
-                )
-                if copied:
-                    return
-                if not await anyio.to_thread.run_sync(
-                    _is_built_by_another_pod, shared_index_file_location, limiter=_shared_index_marker_limiter
-                ):
-                    break
+            copy_from_shared_cache = partial(
+                anyio.to_thread.run_sync,
+                _copy_from_shared_cache,
+                shared_index_file_location,
+                index_file_location,
+                limiter=_shared_cache_limiter,
+            )
+            if await copy_from_shared_cache():
+                return
+            waited = False
+            # the other pod removes its file once the index is shared: poll the small file, not the index
+            while await anyio.to_thread.run_sync(
+                _is_built_by_another_pod, shared_index_file_location, limiter=_shared_index_marker_limiter
+            ):
                 if not _is_requested(index_file_location):
                     return
+                waited = True
                 await anyio.sleep(SHARED_INDEX_WAIT_SECONDS)
+            if waited and await copy_from_shared_cache():
+                return
             await anyio.to_thread.run_sync(
                 _mark_shared_index_building, shared_index_file_location, limiter=_shared_index_marker_limiter
             )
