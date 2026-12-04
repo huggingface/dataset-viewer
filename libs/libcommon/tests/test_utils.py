@@ -25,7 +25,7 @@ from libcommon.utils import (
     thread_map,
 )
 
-from .constants import DASH_MANIFEST, HLS_PLAYLIST, TEN_CHARS_TEXT
+from .constants import DASH_MANIFEST, DASH_MANIFEST_3GPP, HLS_PLAYLIST, TEN_CHARS_TEXT
 
 
 @pytest.mark.parametrize(
@@ -167,6 +167,7 @@ def test_thread_map() -> None:
     [
         (DASH_MANIFEST, True),
         (DASH_MANIFEST.lower(), True),
+        (DASH_MANIFEST_3GPP, True),
         (HLS_PLAYLIST, True),
         (HLS_PLAYLIST.lower(), True),
         (b"\x00" * (1 << 20) + HLS_PLAYLIST, False),
@@ -178,6 +179,7 @@ def test_thread_map() -> None:
     ids=[
         "dash",
         "dash-lowercase",
+        "dash-3gpp-profile",
         "hls",
         "hls-lowercase",
         "hls-after-probe-size",

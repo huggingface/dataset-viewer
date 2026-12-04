@@ -25,7 +25,7 @@ from libcommon.utils import (
     get_timezone,
     identify_datetime_format,
     is_datetime,
-    is_streaming_manifest,
+    raise_if_streaming_manifest,
     thread_map,
 )
 
@@ -694,8 +694,7 @@ class MediaColumn(Column):
     def open(self, example: Optional[Union[bytes, dict[str, Any]]]) -> Union[io.BytesIO, nullcontext[None]]:
         if isinstance(example, dict):
             if example["bytes"] is not None:
-                if is_streaming_manifest(example["bytes"]):
-                    raise ValueError("Streaming manifests (DASH, HLS) are not supported")
+                raise_if_streaming_manifest(example["bytes"])
                 return io.BytesIO(example["bytes"])
             else:
                 path = example["path"]
@@ -705,14 +704,15 @@ class MediaColumn(Column):
                 if not path.startswith(self.repo_dir_with_commit_hash + "/"):
                     raise ValueError(f"Data files don't belong to {self.repo_dir}")
                 file = HfFileSystem(token=self.hf_token).open(example["path"], "rb")
-                if is_streaming_manifest(file.read(STREAMING_MANIFEST_PROBE_SIZE)):
+                try:
+                    raise_if_streaming_manifest(file.read(STREAMING_MANIFEST_PROBE_SIZE))
+                except ValueError:
                     file.close()
-                    raise ValueError("Streaming manifests (DASH, HLS) are not supported")
+                    raise
                 file.seek(0)
                 return file  # type: ignore
         elif isinstance(example, bytes):
-            if is_streaming_manifest(example):
-                raise ValueError("Streaming manifests (DASH, HLS) are not supported")
+            raise_if_streaming_manifest(example)
             return io.BytesIO(example)
         else:
             return nullcontext()

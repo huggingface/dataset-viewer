@@ -315,10 +315,16 @@ def thread_map(fn: Callable[..., T], *iterables: Iterable[Any], max_workers: Opt
 
 
 # Streaming manifests are not media files: FFmpeg's DASH and HLS demuxers would open the segment URLs they list. The
-# markers are those that FFmpeg's dash_probe and hls_probe look for, in the largest buffer FFmpeg probes.
-STREAMING_MANIFEST_PROBE_SIZE = 1 << 20
+# markers are those that FFmpeg's dash_probe and hls_probe look for; both demuxers only probe the start of the stream.
+STREAMING_MANIFEST_PROBE_SIZE = 8192
 
 
 def is_streaming_manifest(data: bytes) -> bool:
     head = data[:STREAMING_MANIFEST_PROBE_SIZE].lower()
-    return (b"<mpd" in head and b"dash:profile" in head) or b"#extm3u" in head
+    is_dash = b"<mpd" in head and (b"dash:profile" in head or b"3gpp:pss:profile:dash1" in head)
+    return is_dash or b"#extm3u" in head
+
+
+def raise_if_streaming_manifest(data: bytes) -> None:
+    if is_streaming_manifest(data):
+        raise ValueError("Streaming manifests (DASH, HLS) are not supported")

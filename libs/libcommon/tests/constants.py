@@ -100,3 +100,7 @@ DASH_MANIFEST = b"""<?xml version="1.0" encoding="UTF-8"?>
 </MPD>
 """
 HLS_PLAYLIST = b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+# FFmpeg also selects this profile URN as DASH, and it does not contain the "dash:profile" substring
+DASH_MANIFEST_3GPP = DASH_MANIFEST.replace(
+    b"urn:mpeg:dash:profile:isoff-on-demand:2011", b"urn:3GPP:PSS:profile:DASH1"
+)
