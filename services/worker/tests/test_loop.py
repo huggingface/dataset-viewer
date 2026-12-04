@@ -5,18 +5,22 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime
 from http import HTTPStatus
-from typing import Optional
+from typing import Any, Optional
 
 import orjson
 import pytest
 from huggingface_hub import HfFileSystem
 from libcommon.dtos import JobInfo, Priority, Status
+from libcommon.orchestrator import finish_job
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
 from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import get_response, upsert_response
+from mongoengine.errors import OperationError
+from pymongo.errors import AutoReconnect, OperationFailure, WriteConcernError
 from pytest import LogCaptureFixture, MonkeyPatch
 
+from worker import job_manager as job_manager_module
 from worker import loop as loop_module
 from worker.config import WORKER_MAX_JOB_DURATION_SECONDS, AppConfig
 from worker.dtos import CompleteJobResult
@@ -24,6 +28,7 @@ from worker.job_runner import JobRunner
 from worker.job_runner_factory import BaseJobRunnerFactory
 from worker.loop import Loop, get_next_preview_job_types
 from worker.resources import LibrariesResource
+from worker.shared import is_transient_mongo_error
 
 JOB_TYPE = "dataset-config-names"
 
@@ -239,6 +244,80 @@ def make_loop(
         app_config=config,
         state_file_path=worker_state_file_path,
     )
+
+
+def mongoengine_update_error() -> OperationError:
+    try:
+        try:
+            raise WriteConcernError("operation was interrupted", 11602, {"code": 11602})
+        except OperationFailure as err:
+            raise OperationError(f"Update failed ({err})")
+    except OperationError as err:
+        return err
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (AutoReconnect("connection closed"), True),
+        (OperationFailure("not primary", 10107), True),
+        (WriteConcernError("operation was interrupted", 11602, {"code": 11602}), True),
+        (mongoengine_update_error(), True),
+        (OperationFailure("unknown operator", 2), False),
+        (ValueError("not a database error"), False),
+    ],
+)
+def test_is_transient_mongo_error(error: Exception, expected: bool) -> None:
+    assert is_transient_mongo_error(error) == expected
+
+
+def test_run_keeps_going_when_the_database_changes_its_primary(
+    app_config: AppConfig, queue_mongo_resource: QueueMongoResource, worker_state_file_path: str
+) -> None:
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    calls = 0
+
+    def start_job(**kwargs: Optional[int]) -> JobInfo:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise mongoengine_update_error()
+        with open(os.path.join(os.path.dirname(worker_state_file_path), "sigterm"), "w"):
+            pass
+        raise EmptyQueueError()
+
+    loop.queue.start_job = start_job  # type: ignore[method-assign,assignment]
+    loop.run()  # returns at the sigterm, after the error
+
+    assert calls == 2
+
+
+def test_the_loop_retries_the_finish_of_a_job_when_the_database_changes_its_primary(
+    app_config: AppConfig,
+    libraries_resource: LibrariesResource,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    worker_state_file_path: str,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    monkeypatch.setattr(loop_module, "FINISH_JOB_RETRY_SECONDS", 0)
+    calls = 0
+
+    def finish_job_after_a_primary_change(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise mongoengine_update_error()
+        return finish_job(**kwargs)
+
+    monkeypatch.setattr(job_manager_module, "finish_job", finish_job_after_a_primary_change)
+    loop.queue.add_job(job_type=JOB_TYPE, dataset="dataset", revision="revision", difficulty=50)
+
+    assert loop.try_process_next_job()
+
+    assert calls == 2
+    assert not loop.queue.is_job_in_process(job_type=JOB_TYPE, dataset="dataset", revision="revision")
 
 
 def test_pod_memory_block_frees_hf_file_system_cache_then_waits(

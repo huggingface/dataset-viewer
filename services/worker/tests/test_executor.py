@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import subprocess  # nosec
@@ -24,10 +25,11 @@ from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
 from libcommon.utils import get_datetime
 from mirakuru import ProcessExitedWithError, TimeoutExpired
+from pymongo.errors import AutoReconnect
 from pytest import fixture
 
 from worker.config import AppConfig
-from worker.executor import WorkerExecutor
+from worker.executor import WorkerExecutor, every
 from worker.job_runner_factory import JobRunnerFactory
 from worker.loop import Loop
 from worker.resources import LibrariesResource
@@ -618,3 +620,23 @@ if __name__ == "__main__":
         start_worker_loop_with_long_job()
     else:
         start_worker_loop()
+
+
+def test_every_keeps_running_after_a_transient_database_error() -> None:
+    results: Iterator[Optional[Exception]] = iter([AutoReconnect("primary stepped down"), None])
+
+    def func() -> bool:
+        result = next(results)
+        if result is not None:
+            raise result
+        return False
+
+    asyncio.run(every(func, seconds=0, stop_on=False))  # returns at False, after the error
+
+
+def test_every_raises_the_other_errors() -> None:
+    def func() -> None:
+        raise ValueError("not a database error")
+
+    with pytest.raises(ValueError):
+        asyncio.run(every(func, seconds=0))
