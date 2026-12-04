@@ -55,6 +55,28 @@ def test_create_index_limits_duckdb_resources(tmp_path_factory: pytest.TempPathF
     assert len(set(spill_directories)) == len(tokenize) + 1
 
 
+def test_create_index_keeps_its_temporary_files_next_to_the_database(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    folder = tmp_path_factory.mktemp("index")
+    database = str(folder / "index.duckdb")
+    duckdb.execute("INSTALL 'fts';")
+    with duckdb_connect(database=database) as con:
+        con.sql("CREATE TABLE data AS SELECT range AS __hf_index_id, 'hello world ' || range AS text FROM range(100);")
+        con.sql("CHECKPOINT;")
+    spill_directories: list[str] = []
+
+    def recording_connect(*args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        spill_directories.append(kwargs.get("config", {}).get("temp_directory", ""))
+        return duckdb_connect(*args, **kwargs)
+
+    with patch("libcommon.duckdb_utils.duckdb_connect", recording_connect):
+        create_index(database, "data", ["text"], "porter", "__hf_index_id", "fts_main_data")
+
+    assert spill_directories and all(path.startswith(f"{database}.fts-") for path in spill_directories)
+    assert sorted(path.name for path in folder.iterdir()) == ["index.duckdb"]
+
+
 def test_create_index_runs_out_of_memory_tokenize_jobs_again(tmp_path_factory: pytest.TempPathFactory) -> None:
     database = str(tmp_path_factory.mktemp("index") / "index.duckdb")
     duckdb.execute("INSTALL 'fts';")
