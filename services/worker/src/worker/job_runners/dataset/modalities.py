@@ -2,6 +2,7 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+from collections import Counter
 from collections.abc import Iterator
 from http import HTTPStatus
 
@@ -306,7 +307,6 @@ def detect_modalities_from_filetypes(dataset: str) -> set[DatasetModality]:
         raise PreviousStepFormatError("Previous step did not return the expected content: 'filetypes'.")
 
     try:
-        modalities: set[DatasetModality] = set()
         total_count = sum(
             filetype["count"] for filetype in content["filetypes"] if filetype["extension"] in ALL_EXTENSIONS
         )
@@ -317,26 +317,29 @@ def detect_modalities_from_filetypes(dataset: str) -> set[DatasetModality]:
         min_count_for_image = (
             10 if has_multi_rows_files else 1
         )  # images are often used as figures in README, so we also add this threshold
+        modalities: set[DatasetModality] = set()
+        # count the files of each modality together, so that a modality split across several extensions
+        # (e.g. .usd, .usda and .usdc) is not dropped because each extension alone is below the threshold.
+        # Images are the exception: icons and figures are often spread over .png, .svg, .jpg, etc., so each
+        # image extension must reach the threshold on its own.
+        count_by_modality: Counter[DatasetModality] = Counter()
         for filetype in content["filetypes"]:
-            # we condition by a number of files (filetype["count"] > threshold) to avoid false positives
-            if filetype["count"] < min_count:
-                continue
-            elif filetype["extension"] in IMAGE_EXTENSIONS and filetype["count"] < min_count_for_image:
-                continue
             if filetype["extension"] in IMAGE_EXTENSIONS:
-                modalities.add("image")
+                if filetype["count"] >= max(min_count, min_count_for_image):
+                    modalities.add("image")
             elif filetype["extension"] in AUDIO_EXTENSIONS | AUDIO_BUT_COULD_ALSO_BE_VIDEO_EXTENSIONS:
-                modalities.add("audio")
+                count_by_modality["audio"] += filetype["count"]
             elif filetype["extension"] in VIDEO_EXTENSIONS | VIDEO_BUT_COULD_ALSO_BE_AUDIO_EXTENSIONS:
-                modalities.add("video")
+                count_by_modality["video"] += filetype["count"]
             elif filetype["extension"] in GEOSPATIAL_EXTENSIONS:
-                modalities.add("geospatial")
+                count_by_modality["geospatial"] += filetype["count"]
             elif filetype["extension"] in _3D_EXTENSIONS:
-                modalities.add("3d")
+                count_by_modality["3d"] += filetype["count"]
             elif filetype["extension"] in TEXT_EXTENSIONS:
-                modalities.add("text")
+                count_by_modality["text"] += filetype["count"]
             elif filetype["extension"] in DOCUMENT_EXTENSIONS:
-                modalities.add("document")
+                count_by_modality["document"] += filetype["count"]
+        modalities.update(modality for modality, count in count_by_modality.items() if count >= min_count)
     except Exception as e:
         raise PreviousStepFormatError("Previous step did not return the expected content.", e) from e
 
