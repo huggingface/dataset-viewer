@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 The HuggingFace Authors.
 import datetime
+import io
 from collections.abc import Mapping
 from typing import Any, Optional, Union
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -470,6 +472,23 @@ def test_video_statistics(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
     assert computed == expected
+
+
+DASH_MANIFEST = b'<?xml version="1.0"?>\n<MPD profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"></MPD>\n'
+HLS_PLAYLIST = b"#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n"
+
+
+@pytest.mark.parametrize("column_class", [AudioColumn, VideoColumn])
+@pytest.mark.parametrize("manifest", [DASH_MANIFEST, HLS_PLAYLIST])
+def test_media_statistics_refuse_streaming_manifests(column_class: type[AudioColumn], manifest: bytes) -> None:
+    column = column_class(feature_name="media", hf_token=None, repo_id="dummy/repo", hash="hash")
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        column.get_duration(manifest)
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        column.get_duration({"bytes": manifest, "path": None})
+    with patch("libcommon.statistics_utils.HfFileSystem.open", return_value=io.BytesIO(manifest)):
+        with pytest.raises(ValueError, match="Streaming manifests"):
+            column.get_duration({"bytes": None, "path": "hf://datasets/dummy/repo@hash/media.m4a"})
 
 
 @pytest.mark.parametrize(

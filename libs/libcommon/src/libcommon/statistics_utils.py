@@ -19,7 +19,15 @@ from huggingface_hub import HfFileSystem
 from libcommon.exceptions import (
     StatisticsComputationError,
 )
-from libcommon.utils import datetime_to_string, get_timezone, identify_datetime_format, is_datetime, thread_map
+from libcommon.utils import (
+    STREAMING_MANIFEST_PROBE_SIZE,
+    datetime_to_string,
+    get_timezone,
+    identify_datetime_format,
+    is_datetime,
+    raise_if_streaming_manifest,
+    thread_map,
+)
 
 DECIMALS = 5
 NUM_BINS = 10
@@ -686,6 +694,7 @@ class MediaColumn(Column):
     def open(self, example: Optional[Union[bytes, dict[str, Any]]]) -> Union[io.BytesIO, nullcontext[None]]:
         if isinstance(example, dict):
             if example["bytes"] is not None:
+                raise_if_streaming_manifest(example["bytes"])
                 return io.BytesIO(example["bytes"])
             else:
                 path = example["path"]
@@ -694,8 +703,16 @@ class MediaColumn(Column):
                 path = "hf://" + posixpath.relpath(path, start="hf://")
                 if not path.startswith(self.repo_dir_with_commit_hash + "/"):
                     raise ValueError(f"Data files don't belong to {self.repo_dir}")
-                return HfFileSystem(token=self.hf_token).open(example["path"], "rb")  # type: ignore
+                file = HfFileSystem(token=self.hf_token).open(example["path"], "rb")
+                try:
+                    raise_if_streaming_manifest(file.read(STREAMING_MANIFEST_PROBE_SIZE))
+                except ValueError:
+                    file.close()
+                    raise
+                file.seek(0)
+                return file  # type: ignore
         elif isinstance(example, bytes):
+            raise_if_streaming_manifest(example)
             return io.BytesIO(example)
         else:
             return nullcontext()
