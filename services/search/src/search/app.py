@@ -117,8 +117,6 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 storage_clients=storage_clients,
                 extensions_directory=app_config.duckdb_index.extensions_directory,
                 shared_index_directory=app_config.duckdb_index.shared_cache_directory,
-                clean_cache_proba=app_config.duckdb_index.clean_cache_proba,
-                expiredTimeIntervalSeconds=app_config.duckdb_index.expired_time_interval_seconds,
             ),
         ),
         Route(
@@ -140,8 +138,6 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 storage_clients=storage_clients,
                 extensions_directory=app_config.duckdb_index.extensions_directory,
                 shared_index_directory=app_config.duckdb_index.shared_cache_directory,
-                clean_cache_proba=app_config.duckdb_index.clean_cache_proba,
-                expiredTimeIntervalSeconds=app_config.duckdb_index.expired_time_interval_seconds,
             ),
         ),
     ]
@@ -149,16 +145,18 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     @asynccontextmanager
     async def lifespan(_app: Starlette):  # type: ignore[no-untyped-def]
         # Starlette 1.0 removed on_shutdown in favor of the ASGI lifespan protocol.
-        cleaning = None
-        if app_config.duckdb_index.cache_max_bytes:
-            cleaning = asyncio.create_task(
-                clean_index_cache_regularly(duckdb_index_cache_directory, app_config.duckdb_index.cache_max_bytes)
+        cleaning = asyncio.create_task(
+            clean_index_cache_regularly(
+                duckdb_index_cache_directory,
+                # 0 for no limit
+                app_config.duckdb_index.cache_max_bytes or None,
+                app_config.duckdb_index.expired_time_interval_seconds,
             )
+        )
         try:
             yield
         finally:
-            if cleaning:
-                cleaning.cancel()
+            cleaning.cancel()
             for resource in resources:
                 resource.release()
 

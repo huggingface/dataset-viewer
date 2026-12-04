@@ -4,9 +4,11 @@
 import os
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from filelock import FileLock
 
+from search import index_cache
 from search.index_cache import MIN_IDLE_SECONDS, clean_index_cache
 
 # a multiple of the block size: the cleaning counts the space the files take on the disk
@@ -52,3 +54,20 @@ def test_clean_index_cache_removes_the_least_recently_used_files(tmp_path: Path)
     # the build is over: its files go too, but not the ones used in the last MIN_IDLE_SECONDS
     assert not idle.exists() and not building_tmp.exists() and not building_spill.exists()
     assert recent.exists()
+
+
+def test_clean_index_cache_removes_the_expired_files_and_keeps_its_lock(tmp_path: Path) -> None:
+    expired = write(tmp_path / "downloads/old-1/default/train/index.duckdb", SIZE, idle_seconds=2 * 3_600)
+    kept = write(tmp_path / "downloads/new-2/default/train/index.duckdb", SIZE, idle_seconds=60)
+    lock = write(tmp_path / "clean.lock", 0, idle_seconds=2 * 3_600)
+    lock_held_after_the_expired_files_cleaning = []
+
+    def clean_by_size(*_: object) -> None:
+        lock_held_after_the_expired_files_cleaning.append(lock.exists())
+
+    with patch.object(index_cache, "_clean_index_cache", clean_by_size):
+        clean_index_cache(tmp_path, max_bytes=10 * SIZE, expired_time_interval_seconds=3_600)
+
+    assert not expired.exists() and kept.exists()
+    # another uvicorn worker would take a new lock file, and clean at the same time
+    assert lock_held_after_the_expired_files_cleaning == [True]
