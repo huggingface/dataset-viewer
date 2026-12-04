@@ -1,4 +1,5 @@
 import logging
+import os
 import tempfile
 from pathlib import Path
 from textwrap import dedent
@@ -276,7 +277,11 @@ def create_index(
         out = con.sql(query)
         return out
 
-    with tempfile.TemporaryDirectory(suffix=".duckdb") as tmp_dir:
+    # next to the database: a build killed with its process leaves this directory, and the cleaning of the index cache
+    # only removes what is in the cache
+    with tempfile.TemporaryDirectory(
+        prefix=f"{os.path.basename(database)}.fts-", dir=os.path.dirname(os.path.abspath(database))
+    ) as tmp_dir:
         build_config = {**DUCKDB_BUILD_CONFIG, "temp_directory": f"{tmp_dir}/spill"}
         with duckdb_connect(database=database, extensions_directory=extensions_directory, config=build_config) as con:
             # check input_table and get number of rows
