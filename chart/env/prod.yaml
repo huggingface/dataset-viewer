@@ -431,9 +431,9 @@ search:
       effect: "NoSchedule"
   replicas: 5
   # The pod has the node disk to itself (3.8 TB on r6id.16xlarge, evicted below 380 GB free) and filled it with indexes
-  # in about 2 hours. The 900 GB left are for the files written between two cleanings (up to 125 GB a minute) and the
-  # query temporary files in /tmp (35 GB).
-  indexCacheMaxBytes: "2_500_000_000_000"
+  # in about 2 hours. The cleaning keeps the files used in the last 10 minutes and the indexes being built (up to 1.1 TB
+  # at peak): the 1.4 TB left are for them and the query temporary files in /tmp (35 GB).
+  indexCacheMaxBytes: "2_000_000_000_000"
   sharedIndexCache:
     bucket: "huggingface/dataset-viewer-duckdb-index-cache"
     secretName: "search-shared-index-cache"
