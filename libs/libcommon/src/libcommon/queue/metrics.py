@@ -122,8 +122,10 @@ class WorkerSizeJobsCountDocument(Document):
     objects = QuerySetManager["WorkerSizeJobsCountDocument"]()
 
 
+# update_one, not update: when two workers create the same metric, MongoDB retries the upsert that hits the unique
+# index only if it updates one document
 def _update_metrics(job_type: str, status: str, increase_by: int, dataset_status: str = DATASET_STATUS_NORMAL) -> None:
-    JobTotalMetricDocument.objects(job_type=job_type, status=status, dataset_status=dataset_status).update(
+    JobTotalMetricDocument.objects(job_type=job_type, status=status, dataset_status=dataset_status).update_one(
         upsert=True,
         write_concern={"w": "majority", "fsync": True},
         read_concern={"level": "majority"},
@@ -133,7 +135,7 @@ def _update_metrics(job_type: str, status: str, increase_by: int, dataset_status
 
 def _update_worker_size_metrics(increase_by: int, difficulty: int) -> None:
     worker_size = WorkerSizeJobsCountDocument.get_worker_size(difficulty=difficulty)
-    WorkerSizeJobsCountDocument.objects(worker_size=worker_size).update(
+    WorkerSizeJobsCountDocument.objects(worker_size=worker_size).update_one(
         upsert=True,
         write_concern={"w": "majority", "fsync": True},
         read_concern={"level": "majority"},
