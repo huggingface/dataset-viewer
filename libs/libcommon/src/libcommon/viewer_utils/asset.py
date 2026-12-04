@@ -18,6 +18,8 @@ import fitz
 import numpy as np
 from datasets import Audio
 
+from libcommon.utils import is_streaming_manifest
+
 if TYPE_CHECKING:
     import trimesh
     from pdfplumber.pdf import PDF
@@ -156,6 +158,8 @@ def create_audio_file(
         if audio_file_extension == suffix:
             storage_client.write_file(path, audio_file_bytes)
         else:  # we need to convert
+            if is_streaming_manifest(audio_file_bytes):
+                raise ValueError("Streaming manifests (DASH, HLS) are not supported for conversion to WAV.")
             # might spawn a process to convert the audio file using ffmpeg
             from torchcodec.decoders import AudioDecoder  # type: ignore[attr-defined]
             from torchcodec.encoders import AudioEncoder  # type: ignore[attr-defined]

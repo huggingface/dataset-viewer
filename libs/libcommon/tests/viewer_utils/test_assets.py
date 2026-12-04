@@ -40,11 +40,13 @@ from libcommon.viewer_utils.asset import (
 from ..constants import (
     ASSETS_BASE_URL,
     CI_HUB_ENDPOINT,
+    DASH_MANIFEST,
     DEFAULT_COLUMN_NAME,
     DEFAULT_CONFIG,
     DEFAULT_REVISION,
     DEFAULT_ROW_IDX,
     DEFAULT_SPLIT,
+    HLS_PLAYLIST,
 )
 from ..mesh_rendering import ensure_mesh_rendering
 from ..types import DatasetFixture
@@ -110,6 +112,30 @@ def test_create_audio_file(
         },
     ]
     assert storage_client_with_url_preparator.exists(audio_key)
+
+
+@pytest.mark.parametrize(
+    "audio_file_bytes,audio_file_extension",
+    [(DASH_MANIFEST, ".m4a"), (DASH_MANIFEST, ".mpd"), (HLS_PLAYLIST, ".m3u8"), (HLS_PLAYLIST, ".ogg")],
+    ids=["dash-m4a", "dash-mpd", "hls-m3u8", "hls-ogg"],
+)
+def test_create_audio_file_refuses_streaming_manifests(
+    audio_file_bytes: bytes, audio_file_extension: str, storage_client_with_url_preparator: StorageClient
+) -> None:
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        create_audio_file(
+            dataset="dataset",
+            revision="revision",
+            config="config",
+            split="split",
+            row_idx=7,
+            audio_file_extension=audio_file_extension,
+            audio_file_bytes=audio_file_bytes,
+            column="col",
+            filename="manifest.wav",
+            storage_client=storage_client_with_url_preparator,
+        )
+    assert not storage_client_with_url_preparator.exists("dataset/--/revision/--/config/split/7/col/manifest.wav")
 
 
 @pytest.mark.parametrize(

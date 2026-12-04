@@ -312,3 +312,13 @@ def thread_map(fn: Callable[..., T], *iterables: Iterable[Any], max_workers: Opt
     """Like `list(map(fn, *iterables))` in a thread pool, without the global lock of tqdm's `thread_map`."""
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         return list(executor.map(fn, *iterables))
+
+
+# Streaming manifests are not media files: FFmpeg's DASH and HLS demuxers would open the segment URLs they list. The
+# markers are those that FFmpeg's dash_probe and hls_probe look for, in the largest buffer FFmpeg probes.
+STREAMING_MANIFEST_PROBE_SIZE = 1 << 20
+
+
+def is_streaming_manifest(data: bytes) -> bool:
+    head = data[:STREAMING_MANIFEST_PROBE_SIZE].lower()
+    return (b"<mpd" in head and b"dash:profile" in head) or b"#extm3u" in head

@@ -18,13 +18,14 @@ from libcommon.utils import (
     get_expires,
     inputs_to_string,
     is_image_url,
+    is_streaming_manifest,
     orjson_dumps,
     raise_if_blocked,
     serialize_and_truncate,
     thread_map,
 )
 
-from .constants import TEN_CHARS_TEXT
+from .constants import DASH_MANIFEST, HLS_PLAYLIST, TEN_CHARS_TEXT
 
 
 @pytest.mark.parametrize(
@@ -159,3 +160,31 @@ def test_get_duration() -> None:
 def test_thread_map() -> None:
     assert thread_map(lambda x, y: x + y, [1, 2, 3], [10, 20, 30]) == [11, 22, 33]
     assert thread_map(str, []) == []
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [
+        (DASH_MANIFEST, True),
+        (DASH_MANIFEST.lower(), True),
+        (HLS_PLAYLIST, True),
+        (HLS_PLAYLIST.lower(), True),
+        (b"\x00" * (1 << 20) + HLS_PLAYLIST, False),
+        # FFmpeg only probes an MPD as DASH if it has a DASH profile
+        (DASH_MANIFEST.replace(b"dash:profile", b"other"), False),
+        (b"", False),
+        (b"RIFF\x24\x00\x00\x00WAVEfmt ", False),
+    ],
+    ids=[
+        "dash",
+        "dash-lowercase",
+        "hls",
+        "hls-lowercase",
+        "hls-after-probe-size",
+        "mpd-without-profile",
+        "empty",
+        "wav",
+    ],
+)
+def test_is_streaming_manifest(data: bytes, expected: bool) -> None:
+    assert is_streaming_manifest(data) is expected
