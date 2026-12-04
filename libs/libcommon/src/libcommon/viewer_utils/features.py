@@ -850,6 +850,8 @@ def get_cell_value(
                 json_path=json_path + [key] if json_path else [key],
             )
             for (key, subCell) in cell.items()
+            # the parquet files can have more struct fields than the features: they have no type to render them with
+            if key in fieldType
         }
     elif isinstance(
         fieldType,

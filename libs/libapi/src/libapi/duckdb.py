@@ -53,7 +53,12 @@ from libcommon.storage import StrPath, init_dir
 from libcommon.storage_client import StorageClient
 from libcommon.utils import download_file_from_hub
 
-from libapi.exceptions import DownloadIndexError, ResponseNotReadyError
+from libapi.exceptions import (
+    DownloadIndexError,
+    ParquetSchemaMismatchError,
+    ResponseNotReadyError,
+    UnreadableParquetFileError,
+)
 from libapi.utils import get_cache_entry_from_step
 
 REPO_TYPE = "dataset"
@@ -93,7 +98,12 @@ INDEX_BUILD_STALE_SECONDS = 120
 # same error for this long instead of starting another build. Other errors (Hub downloads...) can be transient and are
 # retried right away.
 FAILED_INDEX_BUILD_RETRY_SECONDS = 600
-_NOT_RETRIED_BUILD_ERRORS = (duckdb.Error, ParquetBrotliCompressionNotSupportedError)
+_NOT_RETRIED_BUILD_ERRORS = (
+    duckdb.Error,
+    ParquetBrotliCompressionNotSupportedError,
+    ParquetSchemaMismatchError,
+    UnreadableParquetFileError,
+)
 _failed_index_builds: dict[str, tuple[float, Exception]] = {}
 
 
@@ -230,7 +240,14 @@ def build_index_file(
                 )
 
             logging.info(create_command_sql)
-            con.sql(create_command_sql)
+            try:
+                con.sql(create_command_sql)
+            except duckdb.BinderException as err:
+                # a column of the features is missing from the parquet files
+                raise ParquetSchemaMismatchError("The parquet files do not match the features of the split.", err)
+            except (duckdb.ConversionException, duckdb.InvalidInputException) as err:
+                # malformed JSON, a value that does not fit its column type...
+                raise UnreadableParquetFileError("The parquet files cannot be read.", err)
             con.sql(CREATE_INDEX_ID_COLUMN_COMMANDS)
             logging.debug(con.sql("SELECT * FROM data LIMIT 5;"))
             logging.debug(con.sql("SELECT count(*) FROM data;"))

@@ -19,7 +19,7 @@ from pytest import TempPathFactory
 
 from libapi import duckdb
 from libapi.duckdb import check_available_disk_space
-from libapi.exceptions import ResponseNotReadyError
+from libapi.exceptions import ParquetSchemaMismatchError, ResponseNotReadyError, UnreadableParquetFileError
 
 # TODO(QL): test duckdb indexing
 
@@ -266,6 +266,7 @@ async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
     "error,builds",
     [
         (OutOfMemoryException("Out of Memory Error"), 1),
+        (UnreadableParquetFileError("Malformed JSON"), 1),
         (ParquetBrotliCompressionNotSupportedError("Brotli"), 1),
         (RuntimeError("Hub"), 2),
     ],
@@ -533,3 +534,31 @@ def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
     assert last_used_at_build is not None
     assert last_used_at_build > time.time() - 60
 
+
+@pytest.mark.parametrize(
+    "table,features,error",
+    [
+        (
+            pa.table({"a": [1]}),
+            {"b": {"dtype": "int64", "_type": "Value"}},
+            ParquetSchemaMismatchError,
+        ),
+        (
+            pa.table({"j": pa.array(['{"a": 1}', "{malformed"], type=pa.json_())}),
+            {"j": {"dtype": "string", "_type": "Value"}},
+            UnreadableParquetFileError,
+        ),
+    ],
+)
+def test_index_build_of_unreadable_parquet_files_is_not_an_unexpected_error(
+    tmp_path: Path, table: pa.Table, features: dict[str, Any], error: type[Exception]
+) -> None:
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file)
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        pytest.raises(error),
+    ):
+        _build_index_file(tmp_path, table, features)
+    assert not list((tmp_path / "index").rglob("*.duckdb*"))
