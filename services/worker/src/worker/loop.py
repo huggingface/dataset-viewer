@@ -14,9 +14,8 @@ import time
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
 from multiprocessing.connection import Connection, Pipe
-from typing import NotRequired, Optional, TypedDict
+from typing import Optional
 
 import orjson
 import pyarrow as pa
@@ -41,6 +40,7 @@ from worker.config import AppConfig
 from worker.job_manager import JobManager
 from worker.job_runner_factory import BaseJobRunnerFactory
 from worker.job_runners._job_runner_with_cache import JobRunnerWithCache
+from worker.shared import WorkerState, get_max_job_duration_seconds
 
 # glibc keeps freed memory in its arenas until asked to return it to the OS; malloc_trim is glibc-only.
 _MALLOC_TRIM = getattr(ctypes.CDLL(ctypes.util.find_library("c")), "malloc_trim", None)
@@ -61,12 +61,6 @@ JOB_CHILD_MAX_JOBS = 200
 # When another worker started the job first, the loop asks for another job without sleeping, up to this many times in a
 # row: a persistent error must not make every worker call start_job in a loop.
 MAX_START_JOB_RETRIES_WITHOUT_SLEEP = 3
-# the jobs of these datasets get this many times the maximum duration
-MAX_JOB_DURATION_COEFFICIENTS = {"cerebras/SlimPajama-627B": 10}
-
-
-def get_max_job_duration_seconds(job_info: JobInfo, max_job_duration_seconds: float) -> float:
-    return MAX_JOB_DURATION_COEFFICIENTS.get(job_info["params"]["dataset"], 1) * max_job_duration_seconds
 
 
 def get_next_preview_job_types(job_type: str, shortcut_job_types: Iterable[str]) -> list[str]:
@@ -128,13 +122,6 @@ class JobChild:
     pid: int
     connection: Connection
     jobs: int = 0
-
-
-class WorkerState(TypedDict):
-    current_job_info: Optional[JobInfo]
-    last_updated: datetime
-    # the job saved its results in the cache: it only has to be finished
-    results_saved: NotRequired[bool]
 
 
 class SigtermNotified(Exception):
@@ -513,7 +500,7 @@ class Loop:
         child = self.job_child or self.start_job_child()
         self.job_child = None
         # the child runs the job in the cache directory of the loop's job runner: the loop removes it if the child dies
-        job_runner = job_manager.job_runner
+        job_runner = job_manager.runner
         job_info = job_manager.job_info
         job = (
             job_info,
@@ -566,7 +553,7 @@ class Loop:
         # the child didn't release the locks of the job (the parquet branch), nor run the post_compute hook, which
         # removes the cache directory of the job
         release_locks(owner=job_info["job_id"])
-        job_manager.job_runner.post_compute()
+        job_manager.runner.post_compute()
         if exceeded_maximum_duration:
             job_manager.set_exceeded_maximum_duration()
         elif exit_code == -signal.SIGKILL:

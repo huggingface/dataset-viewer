@@ -1,5 +1,6 @@
 import logging
 import os
+import subprocess  # nosec
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -28,8 +29,9 @@ from pytest import fixture
 from worker.config import AppConfig
 from worker.executor import WorkerExecutor
 from worker.job_runner_factory import JobRunnerFactory
-from worker.loop import Loop, WorkerState
+from worker.loop import Loop
 from worker.resources import LibrariesResource
+from worker.shared import WorkerState
 
 _TIME = int(os.environ.get("WORKER_TEST_TIME", int(time.time() * 10e3)))
 
@@ -266,14 +268,23 @@ def job_runner_factory(
 @fixture
 def executor(
     app_config: AppConfig,
-    job_runner_factory: JobRunnerFactory,
     worker_state_file_path: str,
     cache_mongo_resource: CacheMongoResource,
     queue_mongo_resource: QueueMongoResource,
 ) -> Iterator[WorkerExecutor]:
-    worker_executor = WorkerExecutor(app_config, job_runner_factory, state_file_path=worker_state_file_path)
+    worker_executor = WorkerExecutor(app_config, state_file_path=worker_state_file_path)
     yield worker_executor
     worker_executor.stop()
+
+
+def test_the_executor_does_not_import_the_job_runners() -> None:
+    # they would double the memory of the executor process, which only supervises the loop
+    code = (
+        "import sys, worker.main;"
+        " print(sorted(m for m in sys.modules if m.startswith(('worker.job_runners', 'worker.job_runner_factory'))))"
+    )
+    output = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert output.splitlines()[-1] == "[]"  # fitz prints a deprecation warning before
 
 
 def test_executor_get_state(
@@ -417,6 +428,7 @@ def test_executor_sigterm_stop_records_termination(
 def test_executor_sigterm_stop_creates_sigterm_file(
     app_config: AppConfig,
     executor: WorkerExecutor,
+    job_runner_factory: JobRunnerFactory,
     set_just_started_job_in_queue: JobDocument,
     set_worker_state: WorkerState,
     worker_state_file_path: str,
@@ -440,9 +452,7 @@ def test_executor_sigterm_stop_creates_sigterm_file(
 
     # Make sure the loop stops gracefully
     caplog.set_level(logging.WARNING)
-    Loop(
-        job_runner_factory=executor.job_runner_factory, app_config=app_config, state_file_path=worker_state_file_path
-    ).run()
+    Loop(job_runner_factory=job_runner_factory, app_config=app_config, state_file_path=worker_state_file_path).run()
     assert "gracefully" in caplog.text
 
     # Cleanup
