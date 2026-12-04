@@ -168,8 +168,12 @@ def test_thread_map() -> None:
         (DASH_MANIFEST, True),
         (DASH_MANIFEST.lower(), True),
         (DASH_MANIFEST_3GPP, True),
+        # FFmpeg probes an MPD as DASH anywhere in its 1 MiB probe buffer, not just the first 8 KiB
+        (b"<!--" + b" " * 9000 + b"-->" + DASH_MANIFEST, True),
         (HLS_PLAYLIST, True),
         (HLS_PLAYLIST.lower(), True),
+        # FFmpeg's hls_probe only matches "#EXTM3U" at the very start of the stream
+        (b"\x00" + HLS_PLAYLIST, False),
         (b"\x00" * (1 << 20) + HLS_PLAYLIST, False),
         # FFmpeg only probes an MPD as DASH if it has a DASH profile
         (DASH_MANIFEST.replace(b"dash:profile", b"other"), False),
@@ -180,8 +184,10 @@ def test_thread_map() -> None:
         "dash",
         "dash-lowercase",
         "dash-3gpp-profile",
+        "dash-past-8k-window",
         "hls",
         "hls-lowercase",
+        "hls-not-at-start",
         "hls-after-probe-size",
         "mpd-without-profile",
         "empty",
