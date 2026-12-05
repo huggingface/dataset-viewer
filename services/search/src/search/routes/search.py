@@ -2,7 +2,6 @@
 # Copyright 2023 The HuggingFace Authors.
 
 import logging
-import random
 from http import HTTPStatus
 from typing import Optional
 
@@ -38,7 +37,7 @@ from libcommon.duckdb_utils import duckdb_connect, get_indexable_columns, key_sq
 from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
-from libcommon.storage import StrPath, clean_dir
+from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
 from libcommon.viewer_utils.features import to_features_list
 from starlette.requests import Request
@@ -135,8 +134,6 @@ def create_search_endpoint(
     storage_clients: Optional[list[StorageClient]] = None,
     extensions_directory: Optional[str] = None,
     shared_index_directory: Optional[str] = None,
-    clean_cache_proba: float = 0.0,
-    expiredTimeIntervalSeconds: int = 60,
     max_split_size_bytes: int = 5_000_000_000,
 ) -> Endpoint:
     async def search_endpoint(request: Request) -> Response:
@@ -245,14 +242,6 @@ def create_search_endpoint(
                         raise UnprocessableIndexError(
                             f"The dataset index is corrupted and being rebuilt: {err}"
                         ) from err
-                    # no need to do it every time
-                    # TODO: Will be moved to another process in parallel
-                    if random.random() < clean_cache_proba:  # nosec
-                        with StepProfiler(method="search_endpoint", step="clean old indexes"):
-                            clean_dir(
-                                duckdb_index_file_directory,
-                                expiredTimeIntervalSeconds,
-                            )
                 with StepProfiler(method="search_endpoint", step="create response"):
                     response = await create_response(
                         pa_table=pa_table,

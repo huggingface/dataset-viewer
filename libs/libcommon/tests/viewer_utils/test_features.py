@@ -18,7 +18,7 @@ import pytest
 import trimesh
 from aiobotocore.response import StreamingBody
 from datasets import Image as ImageFeature
-from datasets import Mesh
+from datasets import Mesh, Value
 from datasets.table import embed_table_storage
 from moto import mock_aws
 from PIL import Image
@@ -205,6 +205,25 @@ def test_infer_audio_file_extension(
     audio_file_bytes = (shared_datadir / audio_file_name).read_bytes()
     audio_file_extension = infer_audio_file_extension(audio_file_bytes)
     assert audio_file_extension == expected_audio_file_extension
+
+
+def test_get_cell_value_skips_the_struct_fields_missing_from_the_features(
+    storage_client_with_url_preparator: StorageClient,
+) -> None:
+    value = get_cell_value(
+        dataset="struct-with-more-fields",
+        revision=DEFAULT_REVISION,
+        config=DEFAULT_CONFIG,
+        split=DEFAULT_SPLIT,
+        row_idx=DEFAULT_ROW_IDX,
+        cell={"label": "cat", "ground_truth_path": "a/b.png"},
+        featureName=DEFAULT_COLUMN_NAME,
+        fieldType={"label": Value("string")},
+        storage_client=storage_client_with_url_preparator,
+        hf_endpoint=CI_HUB_ENDPOINT,
+        hf_token=None,
+    )
+    assert value == {"label": "cat"}
 
 
 def test_get_image_cell_value_with_int32_image(storage_client_with_url_preparator: StorageClient) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from pytest import TempPathFactory
 
 from libapi import duckdb
 from libapi.duckdb import check_available_disk_space
-from libapi.exceptions import ResponseNotReadyError
+from libapi.exceptions import ParquetSchemaMismatchError, ResponseNotReadyError, UnreadableParquetFileError
 
 # TODO(QL): test duckdb indexing
 
@@ -174,6 +175,81 @@ async def test_shared_index_cache(tmp_path: Path) -> None:
     assert not list(shared.rglob("*.tmp"))
 
 
+def _mark_as_building(shared: Path, builder: str, idle_seconds: float = 0) -> Path:
+    building = Path(str(shared) + duckdb.SHARED_INDEX_BUILDING_SUFFIX)
+    building.parent.mkdir(parents=True, exist_ok=True)
+    building.write_text(builder)
+    os.utime(building, (time.time() - idle_seconds,) * 2)
+    return building
+
+
+@pytest.mark.anyio
+async def test_index_built_by_another_pod_is_waited_for(tmp_path: Path) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    index.with_suffix(".duckdb.requested").touch()
+    building = _mark_as_building(shared, "other-pod")
+
+    async def share_after_a_while() -> None:
+        await asyncio.sleep(0.1)
+        shared.write_bytes(b"index built by the other pod")
+        building.unlink()
+
+    with (
+        patch.object(duckdb, "build_index_file") as build_index_file,
+        patch.object(duckdb, "SHARED_INDEX_WAIT_SECONDS", 0.01),
+    ):
+        await asyncio.gather(duckdb._build_index_file_once(str(index), str(shared), "ds"), share_after_a_while())
+
+    build_index_file.assert_not_called()
+    assert index.read_bytes() == b"index built by the other pod"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "builder,idle_seconds",
+    [
+        # the pod that was building died
+        ("other-pod", duckdb.SHARED_INDEX_BUILDING_STALE_SECONDS + 1),
+        # a uvicorn worker of this pod that died while building
+        (socket.gethostname(), 0),
+    ],
+)
+async def test_index_left_by_a_dead_builder_is_built(tmp_path: Path, builder: str, idle_seconds: int) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    index.with_suffix(".duckdb.requested").touch()
+    building = _mark_as_building(shared, builder, idle_seconds)
+    marked_while_building: list[str] = []
+
+    def build_index_file(_: str) -> bool:
+        marked_while_building.append(building.read_text())
+        index.write_bytes(b"index built here")
+        return True
+
+    with patch.object(duckdb, "build_index_file", build_index_file):
+        await duckdb._build_index_file_once(str(index), str(shared), "ds")
+        await asyncio.gather(*duckdb._all_tasks)
+
+    assert marked_while_building == [socket.gethostname()]
+    assert shared.read_bytes() == b"index built here"
+    # the other pods do not wait anymore once the index is shared
+    assert not building.exists()
+
+
+@pytest.mark.anyio
+async def test_index_built_by_another_pod_is_not_waited_for_once_not_requested(tmp_path: Path) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    _mark_as_building(shared, "other-pod")
+
+    with patch.object(duckdb, "build_index_file") as build_index_file:
+        await duckdb._build_index_file_once(str(index), str(shared), "ds")
+
+    build_index_file.assert_not_called()
+    assert not index.exists()
+
+
 @pytest.mark.anyio
 async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
     index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
@@ -197,6 +273,7 @@ async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
     "error,builds",
     [
         (OutOfMemoryException("Out of Memory Error"), 1),
+        (UnreadableParquetFileError("Malformed JSON"), 1),
         (ParquetBrotliCompressionNotSupportedError("Brotli"), 1),
         (RuntimeError("Hub"), 2),
     ],
@@ -463,3 +540,32 @@ def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
 
     assert last_used_at_build is not None
     assert last_used_at_build > time.time() - 60
+
+
+@pytest.mark.parametrize(
+    "table,features,error",
+    [
+        (
+            pa.table({"a": [1]}),
+            {"b": {"dtype": "int64", "_type": "Value"}},
+            ParquetSchemaMismatchError,
+        ),
+        (
+            pa.table({"j": pa.array(['{"a": 1}', "{malformed"], type=pa.json_())}),
+            {"j": {"dtype": "string", "_type": "Value"}},
+            UnreadableParquetFileError,
+        ),
+    ],
+)
+def test_index_build_of_unreadable_parquet_files_is_not_an_unexpected_error(
+    tmp_path: Path, table: pa.Table, features: dict[str, Any], error: type[Exception]
+) -> None:
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file)
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        pytest.raises(error),
+    ):
+        _build_index_file(tmp_path, table, features)
+    assert not list((tmp_path / "index").rglob("*.duckdb*"))
