@@ -143,12 +143,15 @@ def clean_dir(root_folder: StrPath, expired_time_interval_seconds: int) -> None:
         try:
             for name in files:
                 path = os.path.join(root, name)
-                if os.path.islink(path) and not os.path.exists(path):
-                    # a link of the hub cache whose blob was removed: getatime would fail on it
+                try:
+                    last_access_time_value = os.path.getatime(path)
+                except FileNotFoundError:
+                    if not os.path.islink(path):
+                        raise
+                    # a link of the hub cache whose blob was removed
                     os.remove(path)
                     total_files += 1
                     continue
-                last_access_time_value = os.path.getatime(path)
                 last_access_datetime = datetime.fromtimestamp(last_access_time_value).replace(tzinfo=None)
                 if last_access_datetime + timedelta(seconds=expired_time_interval_seconds) <= now:
                     logging.info(f"deleting file {path=} {last_access_datetime=}")
