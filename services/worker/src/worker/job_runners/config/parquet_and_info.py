@@ -551,7 +551,7 @@ def fill_builder_info(
 
         if len(urls) > 1:
             try:
-                if len(urls) > 100:
+                if len(urls) > 20:
                     logging.info(f"Counting rows of lots of Parquet files: {len(urls)}")
                 num_examples_sizes_and_num_bytes: list[tuple[int, int]] = thread_map(
                     functools.partial(
@@ -578,9 +578,7 @@ def fill_builder_info(
         else:
             builder.info.splits.add(SplitInfo(split, num_bytes=0, num_examples=0))
 
-        logging.info(
-            f"{sum(len(split_files) for split_files in data_files.values())} parquet files are ready for copy."
-        )
+        logging.info(f"Counted rows of {sum(len(split_files) for split_files in data_files.values())} parquet files.")
 
 
 class limit_parquet_writes:
@@ -1403,6 +1401,9 @@ def compute_config_parquet_and_info_response(
             logging.info(f"{len(parquet_operations)} parquet files to copy for {dataset=} {config=}.")
             with hf_file_system_reads_with_timeout():
                 fill_builder_info(builder, hf_endpoint=hf_endpoint, hf_token=hf_token)
+                logging.info(
+                    f"{len(parquet_operations)} parquet files are ready to be free-copied for {dataset=} {config=}."
+                )
         else:
             # stream_convert_to_parquet disallows embedding local files for safety
             logging.info(f"{dataset=} {config=} is not in parquet, converting it using streaming")
