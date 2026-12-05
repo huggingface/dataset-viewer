@@ -31,7 +31,7 @@ psutil = "^7.1.0"
 pyarrow = "^26.0.1"
 pydantic = "^2.12.5"
 pyjwt = "^2.15.1"
-pylance = "^9.0.1"
+pylance = "^15.0.0"
 pymongoarrow = "^1.10.0"
 pymupdf = "^1.28.2"
 pymongo = { extras = ["srv", "aws"], version = "^4.15.1" }
