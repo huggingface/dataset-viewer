@@ -170,4 +170,4 @@ TIME_TO_FIRST_PREVIEW_PROMETHEUS_HISTOGRAM_BUCKETS = (
     float("inf"),
 )
 
-YAML_FIELDS_TO_CHECK = ["dataset_info", "configs", "viewer", "language"]
+YAML_FIELDS_TO_CHECK = ["dataset_info", "configs", "viewer", "language", "tags", "library_name"]
