@@ -206,6 +206,7 @@ async def test_create_response(ds: Dataset, app_config: AppConfig, storage_clien
         hf_token=None,
         pa_table=pa_table,
         offset=0,
+        length=100,
         features=ds.features,
         num_rows_total=4,
         partial=False,
@@ -226,4 +227,7 @@ async def test_create_response(ds: Dataset, app_config: AppConfig, storage_clien
         "num_rows_total": 4,
         "num_rows_per_page": 100,
         "partial": False,
+        # the four rows of the filter result were asked for: there is nothing left in the slice
+        "next_offset": 4,
+        "slice_truncated": False,
     }
