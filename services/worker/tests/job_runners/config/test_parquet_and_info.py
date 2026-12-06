@@ -17,6 +17,7 @@ import datasets.exceptions
 import datasets.info
 import fsspec
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import requests
@@ -29,7 +30,13 @@ from huggingface_hub import hf_file_system
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
 from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
-from libcommon.exceptions import DatasetGenerationError, ParquetBrotliCompressionNotSupportedError
+from libcommon.exceptions import (
+    DatasetGenerationError,
+    FileSystemError,
+    HfHubError,
+    ParquetBrotliCompressionNotSupportedError,
+    UnreadableParquetFileError,
+)
 from libcommon.queue.jobs import Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
@@ -161,37 +168,81 @@ def test_compute(
     assert_content_is_equal(content, hub_responses_public["parquet_and_info_response"])
 
 
+def generation_error_from(cause: Exception) -> datasets.exceptions.DatasetGenerationError:
+    try:
+        raise datasets.exceptions.DatasetGenerationError("An error occurred while generating the dataset") from cause
+    except datasets.exceptions.DatasetGenerationError as err:
+        return err
+
+
 @pytest.mark.parametrize(
-    "cause,expected_error",
+    "error,expected_error",
     [
-        (OSError(errno.ENOSPC, "No space left on device"), OSError),
-        (MemoryError(), MemoryError),
-        (ValueError("bad row"), DatasetGenerationError),
+        # the worker errors are not cached as a DatasetGenerationError (501, a dataset problem)
+        (generation_error_from(OSError(errno.ENOSPC, "No space left on device")), OSError),
+        (generation_error_from(MemoryError()), MemoryError),
+        (generation_error_from(ValueError("bad row")), DatasetGenerationError),
+        (generation_error_from(requests.exceptions.ReadTimeout("Read timed out")), HfHubError),
+        # the builders of the data files formats raise plain errors before the generation of the examples
+        (ValueError("The TAR archives of the dataset should be in WebDataset format"), DatasetGenerationError),
+        # the job manager caches the other network errors as HfHubError
+        (
+            requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"),
+            requests.exceptions.ConnectionError,
+        ),
     ],
 )
-def test_compute_keeps_the_worker_errors_out_of_the_dataset_generation_error(
+def test_compute_classifies_the_conversion_errors(
     app_config: AppConfig,
     get_job_runner: GetJobRunner,
     hub_responses_public: HubDatasetTest,
-    cause: Exception,
+    error: Exception,
     expected_error: type[Exception],
 ) -> None:
-    # the worker errors are not cached as a DatasetGenerationError (501, a dataset problem)
     dataset = hub_responses_public["name"]
     config = hub_responses_public["config_names_response"]["config_names"][0]["config"]
     job_runner = get_job_runner(dataset, config, app_config)
 
-    def raise_a_generation_error(*args: Any, **kwargs: Any) -> Any:
-        raise datasets.exceptions.DatasetGenerationError("An error occurred while generating the dataset") from cause
-
     job_runner.pre_compute()
     with (
-        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", raise_a_generation_error),
-        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", raise_a_generation_error),
+        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", side_effect=error),
+        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", side_effect=error),
         pytest.raises(expected_error),
     ):
         list(job_runner.compute())
     job_runner.post_compute()
+
+
+@pytest.mark.parametrize(
+    "error,expected_error",
+    [
+        (pa.ArrowInvalid("Parquet magic bytes not found in footer"), UnreadableParquetFileError),
+        (ValueError("Feature type 'Foo' not found."), UnreadableParquetFileError),
+        (MemoryError(), FileSystemError),
+        (PermissionError("Permission denied"), FileSystemError),
+    ],
+)
+def test_fill_builder_info_classifies_the_read_errors(
+    app_config: AppConfig,
+    two_parquet_files_paths: list[str],
+    error: Exception,
+    expected_error: type[Exception],
+    tmp_path: Path,
+) -> None:
+    builder = load_dataset_builder(
+        "parquet",
+        data_files={"train": two_parquet_files_paths},
+        cache_dir=str(tmp_path / "test_fill_builder_info_errors"),
+    )
+
+    with (
+        patch(
+            "worker.job_runners.config.parquet_and_info.retry_get_features_num_examples_size_and_num_bytes",
+            side_effect=error,
+        ),
+        pytest.raises(expected_error),
+    ):
+        fill_builder_info(builder, hf_endpoint=app_config.common.hf_endpoint, hf_token=None)
 
 
 @pytest.mark.parametrize(

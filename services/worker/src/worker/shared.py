@@ -7,6 +7,12 @@
 from datetime import datetime
 from typing import NotRequired, Optional, TypedDict
 
+import aiohttp
+import httpx
+import httpx2
+import requests
+import urllib3
+from huggingface_hub.errors import HfHubHTTPError
 from libcommon.dtos import JobInfo
 from pymongo.errors import AutoReconnect, OperationFailure
 
@@ -30,6 +36,36 @@ def is_transient_mongo_error(err: BaseException) -> bool:
         ):
             return True
         current = current.__cause__ or current.__context__
+    return False
+
+
+NETWORK_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    urllib3.exceptions.ProtocolError,
+    urllib3.exceptions.TimeoutError,
+    httpx.TransportError,
+    httpx2.TransportError,
+    aiohttp.ClientConnectionError,
+    aiohttp.ClientPayloadError,
+)
+
+
+def is_transient_network_error(err: BaseException) -> bool:
+    """Whether the error, or one of its causes, is a network failure or a 5xx of the Hub: retrying can succeed."""
+    # only the causes: the context can be a network error that the code caught and recovered from
+    current: Optional[BaseException] = err
+    for _ in range(20):
+        if current is None:
+            return False
+        if isinstance(current, NETWORK_ERRORS) or (
+            isinstance(current, HfHubHTTPError) and current.response.status_code >= 500
+        ):
+            return True
+        current = current.__cause__
     return False
 
 
