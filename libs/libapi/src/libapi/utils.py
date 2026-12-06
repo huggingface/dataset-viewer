@@ -42,6 +42,7 @@ from libapi.exceptions import (
     ApiError,
     ResponseNotFoundError,
     ResponseNotReadyError,
+    UnexpectedApiError,
 )
 from libapi.rows_utils import transform_rows
 
@@ -125,6 +126,9 @@ def get_json_error_response(
 
 
 def get_json_api_error_response(error: CustomError, max_age: int = 0, revision: Optional[str] = None) -> Response:
+    # UnexpectedApiError logs its cause when it is created
+    if error.status_code == HTTPStatus.INTERNAL_SERVER_ERROR and not isinstance(error, UnexpectedApiError):
+        logging.error(f"{error.code}: {error.message}", exc_info=error)
     return get_json_response(
         content=error.as_response(),
         status_code=error.status_code,

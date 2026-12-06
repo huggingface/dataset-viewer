@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import logging
 import time
 from http import HTTPStatus
 from typing import Any, Optional
@@ -21,7 +22,7 @@ from libcommon.simple_cache import upsert_response
 from pytest import raises
 
 from libapi import utils
-from libapi.exceptions import ResponseNotFoundError, ResponseNotReadyError
+from libapi.exceptions import DownloadIndexError, ResponseNotFoundError, ResponseNotReadyError
 from libapi.utils import (
     get_cache_entry_from_step,
     get_json_api_error_response,
@@ -317,6 +318,22 @@ def test_not_ready_response_is_a_503_with_retry_after() -> None:
     assert response.headers["Retry-After"] == "10"
     assert response.headers["X-Error-Code"] == "ResponseNotReady"
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_the_cause_of_a_500_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    try:
+        try:
+            raise OSError("the disk is full")
+        except OSError as err:
+            raise DownloadIndexError("Cannot download the index.", err) from err
+    except DownloadIndexError as error:
+        with caplog.at_level(logging.ERROR):
+            response = get_json_api_error_response(error)
+            get_json_api_error_response(ResponseNotReadyError("the dataset index is loading"))
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+    [record] = caplog.records
+    assert record.getMessage() == "DownloadIndexError: Cannot download the index."
+    assert "OSError: the disk is full" in caplog.text
 
 
 @pytest.mark.parametrize(
