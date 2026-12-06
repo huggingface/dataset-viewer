@@ -36,6 +36,7 @@ TIME_SERIES_DATASET = "time-series-dataset"
 IMAGE_URLS_DATASET = "image-urls-dataset"
 PDF_DATASET = "pdf-dataset"
 USD_DATASET = "usd-dataset"
+SPLIT_USD_DATASET = "split-usd-dataset"
 ERROR_DATASET = "error-dataset"
 
 text_features = Features({"conversations": [{"from": Value("string"), "value": Value("string")}]})
@@ -204,6 +205,26 @@ UPSTREAM_RESPONSE_USD_DATASET: UpstreamResponse = UpstreamResponse(
             {"extension": ".usda", "count": 10},
             {"extension": ".usd", "count": 5},
             {"extension": ".mdl", "count": 5},
+        ],
+        "partial": False,
+    },
+    progress=1.0,
+)
+
+# no 3D extension reaches 10% of the files on its own, but together they do (like projectsim/simready-assets)
+UPSTREAM_RESPONSE_SPLIT_USD_DATASET: UpstreamResponse = UpstreamResponse(
+    kind="dataset-filetypes",
+    dataset=SPLIT_USD_DATASET,
+    dataset_git_revision=REVISION_NAME,
+    http_status=HTTPStatus.OK,
+    content={
+        "filetypes": [
+            {"extension": ".json", "count": 4443},
+            {"extension": ".png", "count": 3232},
+            {"extension": ".usda", "count": 900},
+            {"extension": ".usd", "count": 651},
+            {"extension": ".mdl", "count": 300},
+            {"extension": ".usdc", "count": 250},
         ],
         "partial": False,
     },
@@ -408,6 +429,11 @@ def get_job_runner(
         (
             USD_DATASET,
             [UPSTREAM_RESPONSE_USD_DATASET],
+            EXPECTED_3D_IMAGE,
+        ),
+        (
+            SPLIT_USD_DATASET,
+            [UPSTREAM_RESPONSE_SPLIT_USD_DATASET],
             EXPECTED_3D_IMAGE,
         ),
     ],
