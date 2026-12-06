@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import groupby
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Optional, TypeVar, Union
+from typing import Any, NoReturn, Optional, TypeVar, Union
 from unittest.mock import patch
 from urllib.parse import unquote
 
@@ -66,6 +66,7 @@ from libcommon.constants import (
 from libcommon.dtos import JobInfo, SplitHubFile
 from libcommon.exceptions import (
     CreateCommitError,
+    CustomError,
     DatasetGenerationCastError,
     DatasetGenerationError,
     DatasetNotFoundError,
@@ -76,6 +77,7 @@ from libcommon.exceptions import (
     LockedDatasetTimeoutError,
     ParquetBrotliCompressionNotSupportedError,
     PreviousStepFormatError,
+    UnreadableParquetFileError,
 )
 from libcommon.parquet_compression import raise_if_brotli_compressed
 from libcommon.parquet_utils import PART_SUFFIX, PARTIAL_PREFIX, features_from_arrow_schema
@@ -87,6 +89,7 @@ from tqdm.contrib.concurrent import thread_map
 from worker.config import AppConfig, ParquetAndInfoConfig
 from worker.dtos import CompleteJobResult, ConfigParquetAndInfoResponse
 from worker.job_runners.config.config_job_runner import ConfigJobRunnerWithDatasetsCache
+from worker.shared import is_transient_network_error
 from worker.utils import (
     LOCK_GIT_BRANCH_RETRY_SLEEPS,
     batched,
@@ -502,6 +505,15 @@ def retry_get_features_num_examples_size_and_num_bytes(
             raise err
 
 
+def raise_parquet_read_error(err: Exception) -> NoReturn:
+    if is_transient_network_error(err):
+        raise HfHubError(f"Could not read the parquet files: {err}") from err
+    if isinstance(err, (pa.ArrowException, NotAParquetFileError, ValueError)):
+        # a corrupt file, or a type that the datasets library does not support
+        raise UnreadableParquetFileError(f"Could not read the parquet files: {err}", cause=err) from err
+    raise FileSystemError(f"Could not read the parquet files: {err}") from err
+
+
 def fill_builder_info(
     builder: DatasetBuilder,
     hf_endpoint: str,
@@ -547,7 +559,7 @@ def fill_builder_info(
         except ParquetBrotliCompressionNotSupportedError:
             raise
         except Exception as e:
-            raise FileSystemError(f"Could not read the parquet files: {e}") from e
+            raise_parquet_read_error(e)
 
         if len(urls) > 1:
             try:
@@ -570,7 +582,7 @@ def fill_builder_info(
             except ParquetBrotliCompressionNotSupportedError:
                 raise
             except Exception as e:
-                raise FileSystemError(f"Could not read the parquet files: {e}") from e
+                raise_parquet_read_error(e)
 
         if num_examples > 0:
             builder.info.splits.add(SplitInfo(split, num_bytes=num_bytes, num_examples=num_examples))
@@ -1392,6 +1404,10 @@ def compute_config_parquet_and_info_response(
         raise DatasetNotFoundError("The dataset, or the revision, does not exist on the Hub.") from err
     except HfHubHTTPError as err:
         raise HfHubError(f"Couldn't load dataset builder for {dataset=} {config=}.") from err
+    except Exception as err:
+        if is_transient_network_error(err):
+            raise HfHubError(f"Couldn't load dataset builder for {dataset=} {config=}.") from err
+        raise
 
     partial = False
     estimated_dataset_info: Optional[dict[str, Any]] = None
@@ -1418,9 +1434,20 @@ def compute_config_parquet_and_info_response(
             isinstance(err.__cause__, OSError) and err.__cause__.errno == errno.ENOSPC
         ):
             raise err.__cause__ from err
+        if is_transient_network_error(err):
+            raise HfHubError("The dataset generation failed to reach a server.") from err
         if err.__cause__:
             raise DatasetGenerationError("The dataset generation failed", cause=err.__cause__) from err
         raise DatasetGenerationError("The dataset generation failed") from err
+    except (CustomError, MemoryError):
+        raise
+    except Exception as err:
+        if isinstance(err, OSError) and err.errno == errno.ENOSPC:
+            raise
+        if is_transient_network_error(err):
+            raise HfHubError("The dataset generation failed to reach a server.") from err
+        # the builder of the data files format cannot list or read them (a TAR archive that is not a WebDataset...)
+        raise DatasetGenerationError("The dataset generation failed", cause=err) from err
 
     raise_if_long_column_name(builder.info.features)
 

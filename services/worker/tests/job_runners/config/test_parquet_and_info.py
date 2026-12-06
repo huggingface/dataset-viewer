@@ -17,6 +17,7 @@ import datasets.exceptions
 import datasets.info
 import fsspec
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import requests
@@ -28,8 +29,16 @@ from datasets.utils.py_utils import asdict
 from huggingface_hub import hf_file_system
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
 from huggingface_hub.hf_api import HfApi
+from libcommon.constants import MAX_FAILED_RUNS_PER_ERROR_CODE
 from libcommon.dtos import JobInfo, JobParams, Priority
-from libcommon.exceptions import DatasetGenerationError, ParquetBrotliCompressionNotSupportedError
+from libcommon.exceptions import (
+    CustomError,
+    DatasetGenerationError,
+    FileSystemError,
+    HfHubError,
+    ParquetBrotliCompressionNotSupportedError,
+    UnreadableParquetFileError,
+)
 from libcommon.queue.jobs import Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
@@ -167,6 +176,7 @@ def test_compute(
         (OSError(errno.ENOSPC, "No space left on device"), OSError),
         (MemoryError(), MemoryError),
         (ValueError("bad row"), DatasetGenerationError),
+        (requests.exceptions.ReadTimeout("Read timed out"), HfHubError),
     ],
 )
 def test_compute_keeps_the_worker_errors_out_of_the_dataset_generation_error(
@@ -192,6 +202,85 @@ def test_compute_keeps_the_worker_errors_out_of_the_dataset_generation_error(
     ):
         list(job_runner.compute())
     job_runner.post_compute()
+
+
+@pytest.mark.parametrize(
+    "error,expected_error,expected_status",
+    [
+        (
+            ValueError("The TAR archives of the dataset should be in WebDataset format"),
+            DatasetGenerationError,
+            HTTPStatus.NOT_IMPLEMENTED,
+        ),
+        (requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"), HfHubError, None),
+    ],
+)
+def test_compute_classifies_the_errors_of_the_data_files(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_responses_public: HubDatasetTest,
+    error: Exception,
+    expected_error: type[Exception],
+    expected_status: Optional[HTTPStatus],
+) -> None:
+    # the builders of the data files formats raise plain errors, before the generation of the examples
+    dataset = hub_responses_public["name"]
+    config = hub_responses_public["config_names_response"]["config_names"][0]["config"]
+    job_runner = get_job_runner(dataset, config, app_config)
+
+    def raise_error(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    job_runner.pre_compute()
+    with (
+        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", raise_error),
+        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", raise_error),
+        pytest.raises(expected_error) as error_info,
+    ):
+        list(job_runner.compute())
+    job_runner.post_compute()
+    cached_error = error_info.value
+    assert isinstance(cached_error, CustomError)
+    if expected_status is None:
+        # retried by the worker
+        assert cached_error.code in MAX_FAILED_RUNS_PER_ERROR_CODE
+    else:
+        assert cached_error.status_code == expected_status
+
+
+@pytest.mark.parametrize(
+    "error,expected_error",
+    [
+        (pa.ArrowInvalid("Parquet magic bytes not found in footer"), UnreadableParquetFileError),
+        (ValueError("Feature type 'Foo' not found."), UnreadableParquetFileError),
+        (requests.exceptions.ReadTimeout("Read timed out"), HfHubError),
+        (PermissionError("Permission denied"), FileSystemError),
+    ],
+)
+def test_fill_builder_info_classifies_the_read_errors(
+    app_config: AppConfig,
+    two_parquet_files_paths: list[str],
+    error: Exception,
+    expected_error: type[Exception],
+    tmp_path: Path,
+) -> None:
+    builder = load_dataset_builder(
+        "parquet",
+        data_files={"train": two_parquet_files_paths},
+        cache_dir=str(tmp_path / "test_fill_builder_info_errors"),
+    )
+
+    def raise_error(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    with (
+        patch(
+            "worker.job_runners.config.parquet_and_info.retry_get_features_num_examples_size_and_num_bytes",
+            raise_error,
+        ),
+        pytest.raises(expected_error),
+    ):
+        fill_builder_info(builder, hf_endpoint=app_config.common.hf_endpoint, hf_token=None)
 
 
 @pytest.mark.parametrize(

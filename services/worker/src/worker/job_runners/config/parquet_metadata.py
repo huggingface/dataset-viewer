@@ -9,6 +9,7 @@ from libcommon.constants import DATASET_SEPARATOR, PARQUET_REVISION
 from libcommon.dtos import JobInfo, SplitHubFile
 from libcommon.exceptions import (
     FileSystemError,
+    HfHubError,
     ParquetResponseEmptyError,
     PreviousStepFormatError,
     UnreadableParquetFileError,
@@ -26,6 +27,7 @@ from worker.dtos import (
     ParquetFileMetadataItem,
 )
 from worker.job_runners.config.config_job_runner import ConfigJobRunner
+from worker.shared import is_transient_network_error
 from worker.utils import hffs_parquet_url, retry_on_arrow_invalid_open_file
 
 try:
@@ -50,6 +52,8 @@ def create_parquet_metadata_file_from_remote_parquet(
         )
         parquet_file_metadata = ParquetFile(f).metadata
     except Exception as e:
+        if is_transient_network_error(e):
+            raise HfHubError(f"Could not read the parquet files: {e}") from e
         raise FileSystemError(f"Could not read the parquet files: {e}") from e
     split = parquet_file_item["url"].split("/")[-2]
     # ^ https://github.com/huggingface/dataset-viewer/issues/2768
@@ -187,6 +191,11 @@ def compute_parquet_metadata_response(
         raise UnreadableParquetFileError(
             "A parquet file of the config is corrupt, or uses a feature that the viewer does not support.", cause=err
         ) from err
+    except lv.DatasetError as err:
+        # the Rust errors of the Hub requests only exist as messages: "(temporary)" after the retries of opendal
+        if "(temporary)" in str(err):
+            raise HfHubError("Could not read the parquet files from the Hub.", cause=err) from err
+        raise
 
     # construct the expected response format with num_rows from the result
     parquet_files_metadata: list[ParquetFileMetadataItem] = [

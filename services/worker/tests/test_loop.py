@@ -7,9 +7,12 @@ from datetime import datetime
 from http import HTTPStatus
 from typing import Any, Optional
 
+import httpx2
 import orjson
 import pytest
+import requests
 from huggingface_hub import HfFileSystem
+from huggingface_hub.errors import HfHubHTTPError
 from libcommon.dtos import JobInfo, Priority, Status
 from libcommon.orchestrator import finish_job
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
@@ -28,7 +31,7 @@ from worker.job_runner import JobRunner
 from worker.job_runner_factory import BaseJobRunnerFactory
 from worker.loop import Loop, get_next_preview_job_types
 from worker.resources import LibrariesResource
-from worker.shared import is_transient_mongo_error
+from worker.shared import is_transient_mongo_error, is_transient_network_error
 
 JOB_TYPE = "dataset-config-names"
 
@@ -269,6 +272,33 @@ def mongoengine_update_error() -> OperationError:
 )
 def test_is_transient_mongo_error(error: Exception, expected: bool) -> None:
     assert is_transient_mongo_error(error) == expected
+
+
+def raised_from(error: Exception, cause: Exception) -> Exception:
+    try:
+        raise error from cause
+    except Exception as err:
+        return err
+
+
+def hub_http_error(status_code: int) -> HfHubHTTPError:
+    request = httpx2.Request("GET", "https://huggingface.co/api/datasets/dataset")
+    return HfHubHTTPError("error", response=httpx2.Response(status_code, request=request))
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"), True),
+        (requests.exceptions.ReadTimeout("Read timed out"), True),
+        (raised_from(ValueError("The dataset generation failed"), TimeoutError("timed out")), True),
+        (hub_http_error(504), True),
+        (hub_http_error(404), False),
+        (ValueError("The TAR archives of the dataset should be in WebDataset format"), False),
+    ],
+)
+def test_is_transient_network_error(error: Exception, expected: bool) -> None:
+    assert is_transient_network_error(error) == expected
 
 
 def test_run_keeps_going_when_the_database_changes_its_primary(
