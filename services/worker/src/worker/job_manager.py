@@ -9,10 +9,12 @@ from uuid import uuid4
 
 from bson.errors import InvalidDocument
 from libcommon.config import CommonConfig
+from libcommon.constants import MAX_FAILED_RUNS_PER_ERROR_CODE
 from libcommon.dtos import CachedJob, JobInfo, JobParams, JobResult, Priority
 from libcommon.exceptions import (
     CustomError,
     DatasetNotFoundError,
+    HfHubError,
     JobManagerCrashedError,
     JobManagerExceededMaximumDurationError,
     JobManagerExceededMaximumMemoryError,
@@ -35,6 +37,7 @@ from mongoengine.errors import OperationError
 from worker.config import AppConfig, WorkerConfig
 from worker.dtos import ShortcutJobResult
 from worker.job_runner import JobRunner
+from worker.shared import is_transient_network_error
 
 # the server refuses a document over 16 MiB that the driver lets through: the command limit is 16 MiB + 16 KiB
 DOCUMENT_TOO_LARGE_ERROR_CODES = (10334, 17419, 17420)
@@ -278,6 +281,13 @@ class JobManager:
             }
         except Exception as err:
             e = err if isinstance(err, CustomError) else UnexpectedError(str(err), err)
+            if (
+                e.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+                and e.code not in MAX_FAILED_RUNS_PER_ERROR_CODE
+                and is_transient_network_error(err)
+            ):
+                # the job runners wrap the errors of their steps: a network error would be cached for good
+                e = HfHubError(str(err), err)
             self.debug(f"response for job_info={self.job_info} had an error")
             yield {
                 "job_info": self.job_info,

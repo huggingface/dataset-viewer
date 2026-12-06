@@ -66,7 +66,6 @@ from libcommon.constants import (
 from libcommon.dtos import JobInfo, SplitHubFile
 from libcommon.exceptions import (
     CreateCommitError,
-    CustomError,
     DatasetGenerationCastError,
     DatasetGenerationError,
     DatasetNotFoundError,
@@ -506,12 +505,11 @@ def retry_get_features_num_examples_size_and_num_bytes(
 
 
 def raise_parquet_read_error(err: Exception) -> NoReturn:
-    if is_transient_network_error(err):
-        raise HfHubError(f"Could not read the parquet files: {err}") from err
-    if isinstance(err, (pa.ArrowException, NotAParquetFileError, ValueError)):
+    message = f"Could not read the parquet files: {err}"
+    if isinstance(err, (pa.ArrowException, NotAParquetFileError, ValueError)) and not isinstance(err, MemoryError):
         # a corrupt file, or a type that the datasets library does not support
-        raise UnreadableParquetFileError(f"Could not read the parquet files: {err}", cause=err) from err
-    raise FileSystemError(f"Could not read the parquet files: {err}") from err
+        raise UnreadableParquetFileError(message, cause=err) from err
+    raise FileSystemError(message) from err
 
 
 def fill_builder_info(
@@ -1404,10 +1402,6 @@ def compute_config_parquet_and_info_response(
         raise DatasetNotFoundError("The dataset, or the revision, does not exist on the Hub.") from err
     except HfHubHTTPError as err:
         raise HfHubError(f"Couldn't load dataset builder for {dataset=} {config=}.") from err
-    except Exception as err:
-        if is_transient_network_error(err):
-            raise HfHubError(f"Couldn't load dataset builder for {dataset=} {config=}.") from err
-        raise
 
     partial = False
     estimated_dataset_info: Optional[dict[str, Any]] = None
@@ -1439,13 +1433,7 @@ def compute_config_parquet_and_info_response(
         if err.__cause__:
             raise DatasetGenerationError("The dataset generation failed", cause=err.__cause__) from err
         raise DatasetGenerationError("The dataset generation failed") from err
-    except (CustomError, MemoryError):
-        raise
-    except Exception as err:
-        if isinstance(err, OSError) and err.errno == errno.ENOSPC:
-            raise
-        if is_transient_network_error(err):
-            raise HfHubError("The dataset generation failed to reach a server.") from err
+    except (ValueError, datasets.exceptions.DataFilesNotFoundError) as err:
         # the builder of the data files format cannot list or read them (a TAR archive that is not a WebDataset...)
         raise DatasetGenerationError("The dataset generation failed", cause=err) from err
 

@@ -42,10 +42,18 @@ def test_cache_retry_network_errors_of_parquet_conversion(mongo_host: str) -> No
                     error="Could not read the parquet files: timed out",
                 ),
                 entry(
-                    "stat",
+                    "503",
                     "config-parquet-metadata",
-                    "UnexpectedError",
-                    {"cause_exception": "PyDatasetError", "cause_message": "Unexpected (temporary) at stat"},
+                    "FileSystemError",
+                    {},
+                    error="Could not read the parquet files: Server error '503 Service Unavailable' for url",
+                ),
+                entry(
+                    "404",
+                    "config-parquet-metadata",
+                    "FileSystemError",
+                    {},
+                    error="Could not read the parquet files: 404 Client Error: Not Found for url",
                 ),
                 entry(
                     "webdataset",
@@ -74,7 +82,8 @@ def test_cache_retry_network_errors_of_parquet_conversion(mongo_host: str) -> No
         assert error_codes == {
             "dns": "HfHubError",
             "timeout": "HfHubError",
-            "stat": "HfHubError",
+            "503": "HfHubError",
+            "404": "FileSystemError",
             "webdataset": "UnexpectedError",
             "copied": "UnexpectedError",
             "other-kind": "UnexpectedError",

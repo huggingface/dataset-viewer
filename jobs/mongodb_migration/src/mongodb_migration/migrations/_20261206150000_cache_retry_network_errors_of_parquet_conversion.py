@@ -23,10 +23,7 @@ NETWORK_EXCEPTIONS = [
     "ServerDisconnectedError",
     "ClientPayloadError",
 ]
-NETWORK_MESSAGE_PATTERN = (
-    r"timed out|Max retries exceeded|Connection aborted"
-    r"|Server Error: (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-out)|\(temporary\)"
-)
+NETWORK_MESSAGE_PATTERN = r"timed out|Max retries exceeded|Connection aborted|5\d\d Server Error|Server error '5\d\d"
 FILTER = {
     "kind": {"$in": KINDS},
     "http_status": 500,
@@ -43,7 +40,7 @@ FILTER = {
 # connection already occurred in the main.py (caveat: we use globals)
 class MigrationCacheRetryNetworkErrorsOfParquetConversion(Migration):
     def up(self) -> None:
-        # The workers cached these network errors as permanent ones: as HfHubError, the backfill-retryable-errors cron
+        # the workers cached these network errors as permanent ones: as HfHubError, the backfill-retryable-errors cron
         # computes them again
         logging.info("Set the network errors of the parquet conversion as HfHubError, to be retried")
         result = get_db(CACHE_MONGOENGINE_ALIAS)[CACHE_COLLECTION_RESPONSES].update_many(

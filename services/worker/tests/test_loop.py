@@ -281,6 +281,16 @@ def raised_from(error: Exception, cause: Exception) -> Exception:
         return err
 
 
+def raised_from_context(error: Exception, context: Exception) -> Exception:
+    try:
+        try:
+            raise context
+        except Exception:
+            raise error
+    except Exception as err:
+        return err
+
+
 def hub_http_error(status_code: int) -> HfHubHTTPError:
     request = httpx2.Request("GET", "https://huggingface.co/api/datasets/dataset")
     return HfHubHTTPError("error", response=httpx2.Response(status_code, request=request))
@@ -292,6 +302,7 @@ def hub_http_error(status_code: int) -> HfHubHTTPError:
         (requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"), True),
         (requests.exceptions.ReadTimeout("Read timed out"), True),
         (raised_from(ValueError("The dataset generation failed"), TimeoutError("timed out")), True),
+        (raised_from_context(ValueError("bad row"), TimeoutError("timed out")), False),
         (hub_http_error(504), True),
         (hub_http_error(404), False),
         (ValueError("The TAR archives of the dataset should be in WebDataset format"), False),

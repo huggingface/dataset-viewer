@@ -3,7 +3,9 @@ from http import HTTPStatus
 from typing import Any
 
 import pytest
+import requests
 from libcommon.dtos import JobInfo, Priority, Status
+from libcommon.exceptions import SplitNamesFromStreamingError, StreamingRowsError
 from libcommon.processing_graph import processing_graph
 from libcommon.queue.jobs import JobDocument, Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
@@ -355,3 +357,54 @@ def test_save_job_result_not_storable(app_config: AppConfig, content: dict[str, 
     assert response.error_code == "ResponseNotStorableError"
     assert response.content == {"error": "The response could not be stored in the cache."}
     assert response.failed_runs == 1
+
+
+class FailingJobRunner(DatasetJobRunner):
+    error: Exception
+
+    @staticmethod
+    def get_job_type() -> str:
+        return JOB_TYPE
+
+    def compute(self) -> Iterator[CompleteJobResult]:
+        raise self.error
+
+
+def raised_from(error: Exception, cause: Exception) -> Exception:
+    try:
+        raise error from cause
+    except Exception as err:
+        return err
+
+
+@pytest.mark.parametrize(
+    "error,expected_error_code",
+    [
+        (requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"), "HfHubError"),
+        # a job runner wrapped the network error in an error of its step
+        (raised_from(SplitNamesFromStreamingError("Cannot get the split names"), TimeoutError()), "HfHubError"),
+        (ValueError("The TAR archives of the dataset should be in WebDataset format"), "UnexpectedError"),
+        # already retried
+        (raised_from(StreamingRowsError("Cannot load the dataset split"), TimeoutError()), "StreamingRowsError"),
+    ],
+)
+def test_run_job_retries_the_network_errors(app_config: AppConfig, error: Exception, expected_error_code: str) -> None:
+    queue = Queue()
+    queue.add_job(
+        job_type=JOB_TYPE,
+        dataset="dataset",
+        revision="revision",
+        config=None,
+        split=None,
+        priority=Priority.NORMAL,
+        difficulty=50,
+    )
+    job_info = queue.start_job()
+    job_runner = FailingJobRunner(job_info=job_info, app_config=app_config)
+    job_runner.error = error
+    job_manager = JobManager(job_info=job_info, app_config=app_config, job_runner=job_runner)
+
+    job_result = list(job_manager.run_job())[0]
+    assert not job_result["is_success"]
+    assert job_result["output"] is not None
+    assert job_result["output"]["error_code"] == expected_error_code
