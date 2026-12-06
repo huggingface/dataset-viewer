@@ -3,7 +3,9 @@
 
 import logging
 import re
+import tempfile
 from http import HTTPStatus
+from pathlib import Path
 from typing import Literal, Optional
 
 import anyio
@@ -34,7 +36,7 @@ from libapi.utils import (
     get_json_ok_response,
 )
 from libcommon.constants import ROW_IDX_COLUMN
-from libcommon.duckdb_utils import duckdb_connect, key_sql
+from libcommon.duckdb_utils import DUCKDB_QUERY_CONFIG, duckdb_connect, key_sql
 from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
@@ -251,9 +253,16 @@ def execute_filter_query(
     offset: int,
     extensions_directory: Optional[str] = None,
 ) -> tuple[int, pa.Table]:
-    with duckdb_connect(
-        database=index_file_location, extensions_directory=extensions_directory, read_only=True
-    ) as con:
+    # DuckDB spills to .tmp in the working directory by default, which is read-only in the container
+    with (
+        tempfile.TemporaryDirectory(prefix=".spill-", dir=Path(index_file_location).parent) as spill_directory,
+        duckdb_connect(
+            database=index_file_location,
+            extensions_directory=extensions_directory,
+            read_only=True,
+            config={**DUCKDB_QUERY_CONFIG, "temp_directory": spill_directory},
+        ) as con,
+    ):
         filter_query = FILTER_QUERY.format(
             columns=",".join([key_sql(column) for column in columns]),
             where=f"WHERE {where}" if where else "",

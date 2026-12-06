@@ -2,7 +2,9 @@
 # Copyright 2023 The HuggingFace Authors.
 
 import logging
+import tempfile
 from http import HTTPStatus
+from pathlib import Path
 from typing import Optional
 
 import anyio
@@ -33,7 +35,7 @@ from libapi.utils import (
 )
 from libcommon.constants import HF_FTS_SCORE, MAX_NUM_ROWS_PER_PAGE, ROW_IDX_COLUMN
 from libcommon.dtos import PaginatedResponse
-from libcommon.duckdb_utils import duckdb_connect, get_indexable_columns, key_sql
+from libcommon.duckdb_utils import DUCKDB_QUERY_CONFIG, duckdb_connect, get_indexable_columns, key_sql
 from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
@@ -59,9 +61,16 @@ def full_text_search(
     length: int,
     extensions_directory: Optional[str] = None,
 ) -> tuple[int, pa.Table]:
-    with duckdb_connect(
-        extensions_directory=extensions_directory, database=index_file_location, read_only=True
-    ) as con:
+    # DuckDB spills to .tmp in the working directory by default, which is read-only in the container
+    with (
+        tempfile.TemporaryDirectory(prefix=".spill-", dir=Path(index_file_location).parent) as spill_directory,
+        duckdb_connect(
+            database=index_file_location,
+            extensions_directory=extensions_directory,
+            read_only=True,
+            config={**DUCKDB_QUERY_CONFIG, "temp_directory": spill_directory},
+        ) as con,
+    ):
         fts_stage_table = con.sql(FTS_STAGE_TABLE_COMMAND, params=[query]).to_arrow_table()
         num_rows_total = fts_stage_table.num_rows
         logging.info(f"got {num_rows_total=} results for {query=} using {offset=} {length=}")
