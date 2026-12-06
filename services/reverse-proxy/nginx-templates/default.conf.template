@@ -27,6 +27,10 @@ server {
   set $assets_storage_root ${ASSETS_STORAGE_ROOT};
   set $cached_assets_storage_root ${CACHED_ASSETS_STORAGE_ROOT};
 
+  location = / {
+    return 302 https://huggingface.co/docs/dataset-viewer;
+  }
+
   location /openapi.json {
     return 307 https://raw.githubusercontent.com/huggingface/dataset-viewer/main/${OPENAPI_FILE};
   }
