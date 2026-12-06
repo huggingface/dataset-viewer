@@ -51,13 +51,14 @@ SET_ALLOWED_PATHS_COMMAND = "SET allowed_paths={allowed_paths};"
 LOCK_CONFIG_COMMAND = "SET lock_configuration=true;"
 # By default each DuckDB connection takes one thread per CPU and 80% of the memory, and the search service opens many at
 # once: cap them, and let DuckDB spill to disk past the memory cap (the tokenize jobs already run in parallel)
-DUCKDB_BUILD_CONFIG = {"threads": 8, "memory_limit": "16GB"}
-DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "memory_limit": "2GB"}
+# async_threads (the I/O threads) is 4 per CPU by default, whatever the threads setting: 256 per connection on a search pod
+DUCKDB_BUILD_CONFIG = {"threads": 8, "async_threads": 8, "memory_limit": "16GB"}
+DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "async_threads": 1, "memory_limit": "2GB"}
 DUCKDB_TOKENIZE_JOBS = 8  # tokenize jobs run at once: 8 x 2GB keeps a build within its 16GB, like the other phases
 # the queries run in the threads of the request limiter, 40 per worker: with 64 threads each, 8 of them took 1,000 threads
 # and were slower than with 4. The memory cap only stops the outliers: a search that returns big rows cannot spill, and
 # needs about 6 GB on some datasets
-DUCKDB_QUERY_CONFIG = {"threads": 4, "memory_limit": "16GB"}
+DUCKDB_QUERY_CONFIG = {"threads": 4, "async_threads": 4, "memory_limit": "16GB"}
 SET_EXTENSIONS_DIRECTORY_COMMAND = "SET extension_directory={directory};"
 
 CREATE_INDEX_COMMAND = (

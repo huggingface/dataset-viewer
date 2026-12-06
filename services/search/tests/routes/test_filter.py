@@ -182,7 +182,8 @@ def test_execute_filter_query_limits_duckdb_resources(index_file_location: str) 
         con = duckdb_connect(*args, **kwargs)
         settings.append(
             con.sql(
-                "SELECT current_setting('threads'), current_setting('memory_limit'), current_setting('temp_directory')"
+                "SELECT current_setting('threads'), current_setting('async_threads'), current_setting('memory_limit'),"
+                " current_setting('temp_directory')"
             ).fetchall()[0]
         )
         spill_directories.append(kwargs["config"]["temp_directory"])
@@ -198,8 +199,9 @@ def test_execute_filter_query_limits_duckdb_resources(index_file_location: str) 
             offset=0,
         )
 
-    [(threads, memory_limit, temp_directory)] = settings
+    [(threads, async_threads, memory_limit, temp_directory)] = settings
     assert threads == DUCKDB_QUERY_CONFIG["threads"]
+    assert async_threads == DUCKDB_QUERY_CONFIG["async_threads"]
     with duckdb.connect(config={"memory_limit": str(DUCKDB_QUERY_CONFIG["memory_limit"])}) as expected:
         assert memory_limit == expected.sql("SELECT current_setting('memory_limit')").fetchall()[0][0]
     assert temp_directory == spill_directories[0]
