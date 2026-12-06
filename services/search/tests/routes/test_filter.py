@@ -4,7 +4,8 @@
 import os
 from collections.abc import Generator
 from pathlib import Path
-from typing import Literal, Union
+from typing import Any, Literal, Union
+from unittest.mock import patch
 
 import duckdb
 import pyarrow as pa
@@ -14,6 +15,7 @@ from datasets import Dataset
 from libapi.exceptions import InvalidParameterError
 from libapi.response import create_response
 from libcommon.constants import ROW_IDX_COLUMN
+from libcommon.duckdb_utils import DUCKDB_QUERY_CONFIG, duckdb_connect
 from libcommon.storage_client import StorageClient
 
 from search.config import AppConfig
@@ -170,6 +172,38 @@ def test_execute_filter_query(columns: list[str], where: str, orderby: str, inde
         expected_pa_table = expected_pa_table.sort_by(sorting)
     expected_pa_table = expected_pa_table.slice(offset, limit).select(columns)
     assert pa_table == expected_pa_table
+
+
+def test_execute_filter_query_limits_duckdb_resources(index_file_location: str) -> None:
+    settings: list[tuple[Any, ...]] = []
+    spill_directories: list[str] = []
+
+    def recording_connect(*args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        con = duckdb_connect(*args, **kwargs)
+        settings.append(
+            con.sql(
+                "SELECT current_setting('threads'), current_setting('memory_limit'), current_setting('temp_directory')"
+            ).fetchone()  # type: ignore[arg-type]
+        )
+        spill_directories.append(kwargs["config"]["temp_directory"])
+        return con
+
+    with patch("search.routes.filter.duckdb_connect", recording_connect):
+        execute_filter_query(
+            index_file_location=index_file_location,
+            columns=["name", ROW_IDX_COLUMN],
+            where="",
+            orderby='"age"',
+            limit=10,
+            offset=0,
+        )
+
+    [(threads, memory_limit, temp_directory)] = settings
+    assert threads == DUCKDB_QUERY_CONFIG["threads"]
+    with duckdb.connect(config={"memory_limit": str(DUCKDB_QUERY_CONFIG["memory_limit"])}) as expected:
+        assert memory_limit == expected.sql("SELECT current_setting('memory_limit')").fetchone()[0]  # type: ignore[index]
+    assert temp_directory == spill_directories[0]
+    assert not os.path.exists(temp_directory)
 
 
 @pytest.mark.parametrize("where", ['"non-existing-column"=30', '"name"=30', '"name">30'])

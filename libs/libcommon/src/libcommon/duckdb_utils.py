@@ -54,6 +54,9 @@ LOCK_CONFIG_COMMAND = "SET lock_configuration=true;"
 DUCKDB_BUILD_CONFIG = {"threads": 8, "memory_limit": "16GB"}
 DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "memory_limit": "2GB"}
 DUCKDB_TOKENIZE_JOBS = 8  # tokenize jobs run at once: 8 x 2GB keeps a build within its 16GB, like the other phases
+# the queries run in the threads of the request limiter, 40 per worker: with 64 threads and no memory cap each, 8 of them
+# took 38 GB and 1,000 threads, and were slower than with 4 threads and 1 GB that spill to disk past it
+DUCKDB_QUERY_CONFIG = {"threads": 4, "memory_limit": "1GB"}
 SET_EXTENSIONS_DIRECTORY_COMMAND = "SET extension_directory={directory};"
 
 CREATE_INDEX_COMMAND = (
