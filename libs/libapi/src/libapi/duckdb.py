@@ -2,6 +2,7 @@
 # Copyright 2023 The HuggingFace Authors.
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -456,10 +457,15 @@ async def get_index_file_location_and_build_if_missing(
         split_directory = extract_split_directory_from_parquet_url(split_parquet_files[0]["url"])
         partial_parquet_export = parquet_export_is_partial(split_parquet_files[0]["url"])
 
-        num_parquet_files_to_index, num_bytes, num_rows = get_num_parquet_files_to_process(
-            parquet_files=split_parquet_files,
-            parquet_metadata_directory=parquet_metadata_directory,
-            max_size_bytes=max_split_size_bytes,
+        # it reads one parquet footer per file on the NFS volume, up to the size cap: a split with hundreds of files
+        # would block the event loop of the worker for seconds
+        num_parquet_files_to_index, num_bytes, num_rows = await anyio.to_thread.run_sync(
+            functools.partial(
+                get_num_parquet_files_to_process,
+                parquet_files=split_parquet_files,
+                parquet_metadata_directory=parquet_metadata_directory,
+                max_size_bytes=max_split_size_bytes,
+            )
         )
 
         index_filename = (

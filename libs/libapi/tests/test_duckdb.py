@@ -33,6 +33,63 @@ def test_check_available_disk_space(tmp_path_factory: TempPathFactory, subpath: 
 
 
 @pytest.mark.anyio
+async def test_reading_the_parquet_footers_does_not_block_the_event_loop(tmp_path: Path) -> None:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    pq.write_table(pa.table({"a": [1, 2, 3]}), parquet_metadata_directory / "ds/default/train/0000.parquet")
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 3,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    read_metadata = pq.read_metadata
+
+    def slow_read_metadata(*args: Any, **kwargs: Any) -> Any:
+        # a cold read on the NFS volume
+        time.sleep(0.5)
+        return read_metadata(*args, **kwargs)
+
+    ticks = 0
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.05)
+
+    async def build_index_file_once(index_file_location: str, *args: Any) -> None:
+        Path(index_file_location).touch()
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    with (
+        patch("libcommon.parquet_utils.pq.read_metadata", side_effect=slow_read_metadata),
+        patch.object(duckdb, "_build_index_file_once", build_index_file_once),
+    ):
+        await duckdb.get_index_file_location_and_build_if_missing(
+            duckdb_index_file_directory=tmp_path / "duckdb-index",
+            dataset="ds",
+            revision="revision",
+            config="default",
+            split="train",
+            hf_token=None,
+            max_split_size_bytes=10**9,
+            extensions_directory=None,
+            parquet_metadata_directory=parquet_metadata_directory,
+            split_parquet_files=split_parquet_files,
+            features={"a": {"dtype": "int64", "_type": "Value"}},
+        )
+    heartbeat_task.cancel()
+    assert ticks >= 5
+
+
+@pytest.mark.anyio
 async def test_index_is_built_once_and_never_read_before_complete(tmp_path: Path) -> None:
     parquet_metadata_directory = tmp_path / "parquet-metadata"
     (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
