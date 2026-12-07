@@ -29,6 +29,7 @@ from libcommon.orchestrator import (
 )
 from libcommon.processing_graph import Artifact, ProcessingGraph
 from libcommon.queue.jobs import JobDocument, Queue
+from libcommon.queue.lock import lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import (
     CachedResponseDocument,
@@ -719,6 +720,20 @@ def test_delete_ref_branch_transport_error(
     task = task_class(dataset=DATASET_NAME, committer_hf_token="token")
     with patch("libcommon.orchestrator.HfApi.delete_branch", side_effect=error):
         assert task.run().num_deleted_ref_branches == 0
+
+
+def test_delete_ref_branch_waits_for_the_job_that_writes_to_it() -> None:
+    task = DeleteDatasetParquetRefBranchTask(dataset=DATASET_NAME, committer_hf_token="token")
+    with (
+        lock.git_branch(dataset=DATASET_NAME, branch="refs/convert/parquet", owner="job_id"),
+        patch("libcommon.orchestrator.DELETE_REF_BRANCH_LOCK_SLEEPS", [0]),
+        patch("libcommon.orchestrator.HfApi.delete_branch") as delete_branch,
+    ):
+        assert task.run().num_deleted_ref_branches == 0
+    delete_branch.assert_not_called()
+    with patch("libcommon.orchestrator.HfApi.delete_branch") as delete_branch:
+        assert task.run().num_deleted_ref_branches == 1
+    delete_branch.assert_called_once()
 
 
 @pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])

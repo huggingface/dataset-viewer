@@ -146,8 +146,10 @@ def process_payload(
             except Exception as err:
                 logging.error(f"smart_update_dataset failed with {type(err).__name__}: {err}")
         if not only_convert_refs:
-            delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
-            # ^ delete the old contents (cache + jobs + assets) to avoid mixed content
+            # delete the old contents (cache + jobs + assets) to avoid mixed content. Keep the refs/convert/* branches
+            # (they move with a moved dataset): the parquet conversion replaces their files, and deleting them breaks
+            # the commit of a job that still runs.
+            delete_dataset(dataset=dataset, storage_clients=storage_clients)
         update_dataset(
             dataset=new_dataset,
             priority=Priority.NORMAL,
