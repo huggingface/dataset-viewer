@@ -58,6 +58,7 @@ from libapi.exceptions import (
     DownloadIndexError,
     ParquetSchemaMismatchError,
     ResponseNotReadyError,
+    TooManyIndexBuildsError,
     UnreadableParquetFileError,
 )
 from libapi.utils import get_cache_entry_from_step
@@ -71,6 +72,13 @@ T = TypeVar("T")
 _all_tasks: list[asyncio.Task[Any]] = []  # kinda like threading.all_threads()
 _index_builds: dict[str, asyncio.Task[None]] = {}
 INDEX_BUILD_WAIT_SECONDS = 20
+# A caller that requests many splits nobody uses starts a build for each of them: once it waits for this many builds,
+# its requests for other missing indexes get a 429, and the builds slots stay available to the other callers.
+MAX_INDEX_BUILDS_PER_CLIENT = 2
+# whoever the callers are, a longer queue of builds only makes the requests wait in vain (they give up after
+# INDEX_BUILD_WAIT_SECONDS)
+MAX_QUEUED_INDEX_BUILDS = 24
+_index_builds_by_client: dict[str, int] = {}
 # builds get their own threads, so they never take the default ones the queries and the Hub auth check need
 MAX_CONCURRENT_INDEX_BUILDS = 6
 _index_build_limiter = anyio.CapacityLimiter(MAX_CONCURRENT_INDEX_BUILDS)
@@ -430,8 +438,12 @@ async def _build_index_file_once(
                 create_task(_share_index_file(index_file_location, shared_index_file_location, built, marking))
 
 
-def _end_index_build(index_file_location: str, build: asyncio.Task[None]) -> None:
+def _end_index_build(index_file_location: str, client: Optional[str], build: asyncio.Task[None]) -> None:
     _index_builds.pop(index_file_location, None)
+    if client is not None:
+        _index_builds_by_client[client] -= 1
+        if not _index_builds_by_client[client]:
+            del _index_builds_by_client[client]
     error = None if build.cancelled() else build.exception()
     if isinstance(error, _NOT_RETRIED_BUILD_ERRORS):
         _failed_index_builds[index_file_location] = (time.time(), error)
@@ -450,6 +462,7 @@ async def get_index_file_location_and_build_if_missing(
     split_parquet_files: list[ParquetFileMetadataItem],
     features: dict[str, Any],
     shared_index_directory: Optional[StrPath] = None,
+    client: Optional[str] = None,
 ) -> tuple[str, bool]:
     with StepProfiler(method="get_index_file_location_and_build_if_missing", step="all"):
         # For directories like "partial-train" for the file at "en/partial-train/0000.parquet" in the C4 dataset.
@@ -505,6 +518,12 @@ async def get_index_file_location_and_build_if_missing(
                     raise error.with_traceback(None)
                 del _failed_index_builds[index_file_location]
             if build is None:
+                if len(_index_builds) >= MAX_QUEUED_INDEX_BUILDS:
+                    raise TooManyIndexBuildsError("too many dataset indexes are loading, retry later")
+                if client is not None and _index_builds_by_client.get(client, 0) >= MAX_INDEX_BUILDS_PER_CLIENT:
+                    raise TooManyIndexBuildsError(
+                        "too many dataset indexes are loading for your requests, retry later"
+                    )
                 cache_folder = Path(duckdb_index_file_directory) / HUB_DOWNLOAD_CACHE_FOLDER
                 cache_folder.mkdir(exist_ok=True, parents=True)
                 build = create_task(
@@ -527,7 +546,9 @@ async def get_index_file_location_and_build_if_missing(
                     )
                 )
                 _index_builds[index_file_location] = build
-                build.add_done_callback(lambda task: _end_index_build(index_file_location, task))
+                if client is not None:
+                    _index_builds_by_client[client] = _index_builds_by_client.get(client, 0) + 1
+                build.add_done_callback(lambda task: _end_index_build(index_file_location, client, task))
             with StepProfiler(method="get_index_file_location_and_build_if_missing", step="build duckdb index"):
                 try:
                     await asyncio.wait_for(asyncio.shield(build), timeout=INDEX_BUILD_WAIT_SECONDS)
