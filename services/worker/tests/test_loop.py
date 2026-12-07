@@ -8,6 +8,7 @@ from http import HTTPStatus
 from typing import Any, Optional
 
 import httpx2
+import libviewer as lv
 import orjson
 import pytest
 import requests
@@ -15,6 +16,7 @@ from huggingface_hub import HfFileSystem
 from huggingface_hub.errors import HfHubHTTPError
 from libcommon.dtos import JobInfo, Priority, Status
 from libcommon.orchestrator import finish_job
+from libcommon.parquet_utils import UnreadableParquetError
 from libcommon.queue.jobs import AlreadyStartedJobError, EmptyQueueError, JobDocument, NoWaitingJobError
 from libcommon.queue.lock import Lock, lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
@@ -296,6 +298,11 @@ def hub_http_error(status_code: int) -> HfHubHTTPError:
     return HfHubHTTPError("error", response=httpx2.Response(status_code, request=request))
 
 
+def libviewer_error(message: str) -> Exception:
+    error: Exception = lv.DatasetError(f"External: Generic Unexpected error: {message}")
+    return error
+
+
 @pytest.mark.parametrize(
     "error,expected",
     [
@@ -304,7 +311,12 @@ def hub_http_error(status_code: int) -> HfHubHTTPError:
         (raised_from(ValueError("The dataset generation failed"), TimeoutError("timed out")), True),
         (raised_from_context(ValueError("bad row"), TimeoutError("timed out")), False),
         (hub_http_error(504), True),
+        (hub_http_error(429), True),
         (hub_http_error(404), False),
+        (libviewer_error("Unexpected (permanent) at stat, context: { response: Parts { status: 429, version"), True),
+        (libviewer_error("Generic IoError error: Unexpected (temporary) at read, context: { url: x }"), True),
+        (libviewer_error("Unexpected (permanent) at stat, context: { response: Parts { status: 307, version"), False),
+        (UnreadableParquetError("Unexpected (temporary) at read"), False),
         (ValueError("The TAR archives of the dataset should be in WebDataset format"), False),
     ],
 )

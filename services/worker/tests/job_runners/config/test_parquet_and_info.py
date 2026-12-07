@@ -16,6 +16,7 @@ import datasets.config
 import datasets.exceptions
 import datasets.info
 import fsspec
+import httpx2
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -28,13 +29,16 @@ from datasets.packaged_modules.generator.generator import (
 from datasets.utils.py_utils import asdict
 from huggingface_hub import hf_file_system
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
+from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
 from libcommon.exceptions import (
+    CreateCommitError,
     DatasetGenerationError,
     FileSystemError,
     HfHubError,
     ParquetBrotliCompressionNotSupportedError,
+    StorageQuotaExceededError,
     UnreadableParquetFileError,
 )
 from libcommon.queue.jobs import Queue
@@ -521,6 +525,28 @@ def test_create_commits(
     filenames = hf_api.list_repo_files(repo_id=repo_id, repo_type="dataset")
     for i in range(NUM_FILES):
         assert f"{directory}/file{i}.txt" in filenames
+
+
+@pytest.mark.parametrize(
+    "status_code,expected_error",
+    [(HTTPStatus.FORBIDDEN, StorageQuotaExceededError), (HTTPStatus.INTERNAL_SERVER_ERROR, CreateCommitError)],
+)
+def test_create_commits_raises_on_the_storage_quota(status_code: int, expected_error: type[Exception]) -> None:
+    request = httpx2.Request("POST", "https://huggingface.co/datasets/dataset.git/info/lfs/objects/batch")
+    error = HfHubHTTPError(
+        "You have exceeded your public storage space.", response=httpx2.Response(status_code, request=request)
+    )
+    with (
+        patch("worker.job_runners.config.parquet_and_info.HF_HUB_HTTP_ERROR_RETRY_SLEEPS", [0]),
+        patch.object(HfApi, "create_commit", side_effect=error),
+        pytest.raises(expected_error),
+    ):
+        create_commits(
+            hf_api=HfApi(endpoint=CI_HUB_ENDPOINT, token=CI_USER_TOKEN),
+            repo_id="dataset",
+            operations=[CommitOperationAdd(path_in_repo="file.txt", path_or_fileobj=b"content")],
+            commit_message="test",
+        )
 
 
 GetDatasetConfigNamesJobRunner = Callable[[str, AppConfig], DatasetConfigNamesJobRunner]
