@@ -263,7 +263,7 @@ def test_update_disabled_dataset_raises_way_2(
     )
     with patch(
         "libcommon.operations.get_dataset_info",
-        raise_exception=HfHubHTTPError("some message", response=response),
+        side_effect=HfHubHTTPError("some message", response=response),
     ):
         # ^ we have no programmatical way to disable a dataset, so we mock the response of the API
         with pytest.raises(NotSupportedDisabledRepositoryError):
