@@ -13,7 +13,7 @@ from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
 from prometheus_client import REGISTRY
 
-from libcommon.constants import DATASET_CONFIG_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND
+from libcommon.constants import DATASET_CONFIG_NAMES_KIND, PARQUET_REVISION, SPLIT_HAS_PREVIEW_KIND
 from libcommon.dtos import JobInfo, JobOutput, JobResult, Priority, Status
 from libcommon.orchestrator import (
     AfterJobPlan,
@@ -722,11 +722,10 @@ def test_delete_ref_branch_transport_error(
         assert task.run().num_deleted_ref_branches == 0
 
 
-def test_delete_ref_branch_waits_for_the_job_that_writes_to_it() -> None:
+def test_delete_ref_branch_skips_the_branch_a_job_writes_to() -> None:
     task = DeleteDatasetParquetRefBranchTask(dataset=DATASET_NAME, committer_hf_token="token")
     with (
-        lock.git_branch(dataset=DATASET_NAME, branch="refs/convert/parquet", owner="job_id"),
-        patch("libcommon.orchestrator.DELETE_REF_BRANCH_LOCK_SLEEPS", [0]),
+        lock.git_branch(dataset=DATASET_NAME, branch=PARQUET_REVISION, owner="job_id"),
         patch("libcommon.orchestrator.HfApi.delete_branch") as delete_branch,
     ):
         assert task.run().num_deleted_ref_branches == 0

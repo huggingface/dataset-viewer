@@ -203,12 +203,9 @@ def test_process_payload(
 @pytest.mark.parametrize("event", ["update", "move"])
 def test_process_payload_keeps_the_ref_branches(event: str) -> None:
     payload: MoonWebhookV2Payload = {
+        **_update_payload([]),
         "event": event,  # type: ignore[typeddict-item]
         "movedTo": "org/new-name" if event == "move" else None,
-        "scope": "repo.content",
-        "repo": {"type": "dataset", "name": "org/dataset", "private": False, "headSha": "new-head"},
-        "updatedRefs": None,
-        "updatedConfig": None,
     }
     with (
         patch("webhook.routes.webhook.get_current_revision", return_value="old-head"),

@@ -256,27 +256,15 @@ class DeleteDatasetCacheEntriesTask(Task):
             return TasksStatistics(num_deleted_cache_entries=delete_dataset_responses(dataset=self.dataset))
 
 
-# a parquet conversion holds the lock of the branch while it commits and squashes: wait for it, up to about 2 minutes
-DELETE_REF_BRANCH_LOCK_SLEEPS = [1, 1, 1, 5, 5, 10, 10, 30, 30, 30]
-
-
 def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> TasksStatistics:
     try:
-        # deleting the branch while a job commits to it makes the commit fail, and leaves a lock on the ref in the Hub
-        with lock.git_branch(
-            dataset=dataset,
-            branch=branch,
-            owner=f"delete-ref-branch-{ObjectId()}",
-            sleeps=DELETE_REF_BRANCH_LOCK_SLEEPS,
-        ):
+        # a job that commits to the branch holds its lock: deleting the branch would break the commit. The webhook
+        # runs this in its event loop, so don't wait for the lock.
+        with lock.git_branch(dataset=dataset, branch=branch, owner=f"delete-ref-branch-{ObjectId()}", sleeps=[0]):
             HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
     except (RevisionNotFoundError, RepositoryNotFoundError):
         return TasksStatistics(num_deleted_ref_branches=0)
-    except TimeoutError:
-        # a leftover branch does not prevent the recomputation (see below)
-        logging.warning(f"Could not delete the {branch} branch of {dataset}: a job still writes to it")
-        return TasksStatistics(num_deleted_ref_branches=0)
-    except (HfHubHTTPError, httpx2.TransportError) as err:
+    except (HfHubHTTPError, httpx2.TransportError, TimeoutError) as err:
         if isinstance(err, HfHubHTTPError) and err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
             raise
         # a leftover branch does not prevent the recomputation (the parquet conversion deletes the stale files, and
