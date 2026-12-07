@@ -13,7 +13,7 @@ from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
 from prometheus_client import REGISTRY
 
-from libcommon.constants import DATASET_CONFIG_NAMES_KIND, SPLIT_HAS_PREVIEW_KIND
+from libcommon.constants import DATASET_CONFIG_NAMES_KIND, PARQUET_REVISION, SPLIT_HAS_PREVIEW_KIND
 from libcommon.dtos import JobInfo, JobOutput, JobResult, Priority, Status
 from libcommon.orchestrator import (
     AfterJobPlan,
@@ -29,6 +29,7 @@ from libcommon.orchestrator import (
 )
 from libcommon.processing_graph import Artifact, ProcessingGraph
 from libcommon.queue.jobs import JobDocument, Queue
+from libcommon.queue.lock import lock
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import (
     CachedResponseDocument,
@@ -719,6 +720,19 @@ def test_delete_ref_branch_transport_error(
     task = task_class(dataset=DATASET_NAME, committer_hf_token="token")
     with patch("libcommon.orchestrator.HfApi.delete_branch", side_effect=error):
         assert task.run().num_deleted_ref_branches == 0
+
+
+def test_delete_ref_branch_skips_the_branch_a_job_writes_to() -> None:
+    task = DeleteDatasetParquetRefBranchTask(dataset=DATASET_NAME, committer_hf_token="token")
+    with (
+        lock.git_branch(dataset=DATASET_NAME, branch=PARQUET_REVISION, owner="job_id"),
+        patch("libcommon.orchestrator.HfApi.delete_branch") as delete_branch,
+    ):
+        assert task.run().num_deleted_ref_branches == 0
+    delete_branch.assert_not_called()
+    with patch("libcommon.orchestrator.HfApi.delete_branch") as delete_branch:
+        assert task.run().num_deleted_ref_branches == 1
+    delete_branch.assert_called_once()
 
 
 @pytest.mark.parametrize("task_class", [DeleteDatasetParquetRefBranchTask, DeleteDatasetDuckdbRefBranchTask])

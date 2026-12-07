@@ -41,6 +41,7 @@ from libcommon.processing_graph import (
 )
 from libcommon.prometheus import TIME_TO_FIRST_PREVIEW, StepProfiler
 from libcommon.queue.jobs import Queue
+from libcommon.queue.lock import lock
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
@@ -257,10 +258,13 @@ class DeleteDatasetCacheEntriesTask(Task):
 
 def _delete_ref_branch(dataset: str, branch: str, committer_hf_token: str) -> TasksStatistics:
     try:
-        HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
+        # a job that commits to the branch holds its lock: deleting the branch would break the commit. The webhook
+        # runs this in its event loop, so don't wait for the lock.
+        with lock.git_branch(dataset=dataset, branch=branch, owner=f"delete-ref-branch-{ObjectId()}", sleeps=[0]):
+            HfApi(token=committer_hf_token).delete_branch(repo_id=dataset, branch=branch, repo_type="dataset")
     except (RevisionNotFoundError, RepositoryNotFoundError):
         return TasksStatistics(num_deleted_ref_branches=0)
-    except (HfHubHTTPError, httpx2.TransportError) as err:
+    except (HfHubHTTPError, httpx2.TransportError, TimeoutError) as err:
         if isinstance(err, HfHubHTTPError) and err.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
             raise
         # a leftover branch does not prevent the recomputation (the parquet conversion deletes the stale files, and

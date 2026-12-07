@@ -200,6 +200,23 @@ def test_process_payload(
             assert mock_update_dataset.call_count == int(does_update)
 
 
+@pytest.mark.parametrize("event", ["update", "move"])
+def test_process_payload_keeps_the_ref_branches(event: str) -> None:
+    payload: MoonWebhookV2Payload = {
+        **_update_payload([]),
+        "event": event,  # type: ignore[typeddict-item]
+        "movedTo": "org/new-name" if event == "move" else None,
+    }
+    with (
+        patch("webhook.routes.webhook.get_current_revision", return_value="old-head"),
+        patch("webhook.routes.webhook.delete_dataset") as mock_delete_dataset,
+        patch("webhook.routes.webhook.update_dataset") as mock_update_dataset,
+    ):
+        process_payload(payload, blocked_datasets=[], hf_endpoint="https://huggingface.co", committer_hf_token="token")
+    mock_delete_dataset.assert_called_once_with(dataset="org/dataset", storage_clients=None)
+    assert mock_update_dataset.call_args.kwargs["committer_hf_token"] == "token"
+
+
 def _update_payload(updated_refs: list[UpdatedRefDict]) -> MoonWebhookV2Payload:
     return {
         "event": "update",
