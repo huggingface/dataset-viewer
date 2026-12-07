@@ -4,7 +4,9 @@
 # The executor process imports this module: keep the job runners and their libraries out of it, they would double the
 # memory of the executor.
 
+import re
 from datetime import datetime
+from http import HTTPStatus
 from typing import NotRequired, Optional, TypedDict
 
 import aiohttp
@@ -54,15 +56,34 @@ NETWORK_ERRORS = (
 )
 
 
+# libviewer (opendal) marks the 429 answers as permanent errors. Its module is not imported here (see above).
+LIBVIEWER_TRANSIENT_ERROR_PATTERN = re.compile(r"Unexpected \(temporary\)|status: 429\b")
+
+
+def is_libviewer_transient_error(err: BaseException) -> bool:
+    return (
+        type(err).__module__ == "libviewer"
+        and type(err).__name__ == "PyDatasetError"
+        and LIBVIEWER_TRANSIENT_ERROR_PATTERN.search(str(err)) is not None
+    )
+
+
 def is_transient_network_error(err: BaseException) -> bool:
-    """Whether the error, or one of its causes, is a network failure or a 5xx of the Hub: retrying can succeed."""
+    """Whether the error, or one of its causes, is a network failure, a 429 or a 5xx of the Hub: retrying can succeed."""
     # only the causes: the context can be a network error that the code caught and recovered from
     current: Optional[BaseException] = err
     for _ in range(20):
         if current is None:
             return False
-        if isinstance(current, NETWORK_ERRORS) or (
-            isinstance(current, HfHubHTTPError) and current.response.status_code >= 500
+        if (
+            isinstance(current, NETWORK_ERRORS)
+            or (
+                isinstance(current, HfHubHTTPError)
+                and (
+                    current.response.status_code == HTTPStatus.TOO_MANY_REQUESTS or current.response.status_code >= 500
+                )
+            )
+            or is_libviewer_transient_error(current)
         ):
             return True
         current = current.__cause__

@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
+from http import HTTPStatus
 from itertools import groupby
 from pathlib import Path
 from types import TracebackType
@@ -76,6 +77,7 @@ from libcommon.exceptions import (
     LockedDatasetTimeoutError,
     ParquetBrotliCompressionNotSupportedError,
     PreviousStepFormatError,
+    StorageQuotaExceededError,
     UnreadableParquetFileError,
 )
 from libcommon.parquet_compression import raise_if_brotli_compressed
@@ -1150,6 +1152,7 @@ def create_commits(
             )
         except RuntimeError as e:
             if e.__cause__ and isinstance(e.__cause__, HfHubHTTPError):
+                raise_if_storage_quota_exceeded(e.__cause__)
                 raise CreateCommitError(
                     message=(
                         f"Commit {commit_idx}/{len(offsets)} could not be created on the Hub (after"
@@ -1160,6 +1163,15 @@ def create_commits(
             raise e
         commit_infos.append(commit_info)
     return commit_infos
+
+
+def raise_if_storage_quota_exceeded(err: HfHubHTTPError) -> None:
+    # the Hub answers 403 on the LFS batch when the owner has no storage left: retrying gives the same answer
+    if err.response.status_code == HTTPStatus.FORBIDDEN:
+        raise StorageQuotaExceededError(
+            "The parquet files could not be uploaded: the owner of the dataset has no storage left on the Hub.",
+            cause=err,
+        ) from err
 
 
 def get_delete_operations(
@@ -1261,6 +1273,7 @@ def commit_parquet_conversion(
             )
         except RuntimeError as e:
             if e.__cause__ and isinstance(e.__cause__, HfHubHTTPError):
+                raise_if_storage_quota_exceeded(e.__cause__)
                 raise CreateCommitError(
                     message=(
                         f"Could not squash the history of the commits (after {len(HF_HUB_HTTP_ERROR_RETRY_SLEEPS)}"

@@ -20,6 +20,7 @@ from libcommon.exceptions import (
     DatasetInBlockListError,
     NotSupportedDisabledRepositoryError,
     NotSupportedPrivateRepositoryError,
+    NotSupportedRenamedRepositoryError,
     NotSupportedRepositoryNotFoundError,
     NotSupportedTagNFAAError,
 )
@@ -215,6 +216,38 @@ def test_update_disabled_dataset_raises_way_1(
         # see following test
         with pytest.raises(NotSupportedDisabledRepositoryError):
             update_dataset(dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN)
+
+
+def test_update_renamed_dataset_deletes_the_old_name_but_not_its_ref_branches(
+    queue_mongo_resource: QueueMongoResource,
+    cache_mongo_resource: CacheMongoResource,
+) -> None:
+    dataset = "user/old-name"
+    upsert_response(
+        kind="kind_1",
+        dataset=dataset,
+        dataset_git_revision=REVISION_NAME,
+        content={"error": "Unexpected (permanent) at stat"},
+        http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+    )
+    with (
+        patch(
+            "libcommon.operations.get_dataset_info",
+            # the Hub redirects the old name to the new one
+            return_value=DatasetInfo(
+                id="user/new-name", sha="not-important", private=False, downloads=0, likes=0, tags=[]
+            ),
+        ),
+        patch("libcommon.orchestrator._delete_ref_branch") as delete_ref_branch,
+    ):
+        with pytest.raises(NotSupportedRenamedRepositoryError):
+            update_dataset(
+                dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN, committer_hf_token="token"
+            )
+        assert not has_some_cache(dataset=dataset)
+        statistics = backfill_dataset(dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN)
+    assert statistics.num_deleted_datasets == 1
+    delete_ref_branch.assert_not_called()
 
 
 def test_update_disabled_dataset_raises_way_2(

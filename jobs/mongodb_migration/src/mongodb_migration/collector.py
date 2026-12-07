@@ -111,6 +111,9 @@ from mongodb_migration.migrations._20261130120000_queue_add_next_waiting_preview
 from mongodb_migration.migrations._20261206150000_cache_retry_network_errors_of_parquet_conversion import (
     MigrationCacheRetryNetworkErrorsOfParquetConversion,
 )
+from mongodb_migration.migrations._20261207090000_cache_reclassify_quota_and_transient_errors import (
+    MigrationCacheReclassifyQuotaAndTransientErrors,
+)
 from mongodb_migration.renaming_migrations import (
     CacheRenamingMigration,
     QueueRenamingMigration,
@@ -447,5 +450,9 @@ class MigrationsCollector:
             ),
             MigrationCacheRetryNetworkErrorsOfParquetConversion(
                 version="20261206150000", description="retry the network errors of the parquet conversion"
+            ),
+            MigrationCacheReclassifyQuotaAndTransientErrors(
+                version="20261207090000",
+                description="set the storage quota errors as not retried, and retry the transient errors",
             ),
         ]

@@ -109,6 +109,7 @@ CacheableErrorCode = Literal[
     "NotSupportedDisabledRepositoryError",
     "NotSupportedDisabledViewerError",
     "NotSupportedPrivateRepositoryError",
+    "NotSupportedRenamedRepositoryError",
     "NotSupportedRepositoryNotFoundError",
     "NotSupportedTagNFAAError",
     "NormalRowsError",
@@ -128,6 +129,7 @@ CacheableErrorCode = Literal[
     "SplitNotFoundError",
     "SplitParquetSchemaMismatchError",
     "SplitWithTooBigParquetError",
+    "StorageQuotaExceededError",
     "StreamingRowsError",
     "TooBigContentError",
     "TooLongColumnNameError",
@@ -516,6 +518,13 @@ class StatisticsComputationError(CacheableError):
         super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "ComputationError", cause, True)
 
 
+class StorageQuotaExceededError(CacheableError):
+    """The Hub refused the parquet files: the owner of the dataset has no storage left."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "StorageQuotaExceededError", cause, True)
+
+
 class StreamingRowsError(CacheableError):
     """The rows could not be fetched in streaming mode."""
 
@@ -612,6 +621,13 @@ class NotSupportedRepositoryNotFoundError(NotSupportedError):
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "NotSupportedRepositoryNotFoundError", cause, False)
+
+
+class NotSupportedRenamedRepositoryError(NotSupportedError):
+    """The repository has been renamed: its old name redirects to the new one, which has its own cache entries."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "NotSupportedRenamedRepositoryError", cause, False)
 
 
 class NotSupportedDisabledViewerError(NotSupportedError):
