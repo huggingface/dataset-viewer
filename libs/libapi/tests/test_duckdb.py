@@ -97,8 +97,7 @@ async def test_reading_the_parquet_footers_does_not_block_the_event_loop(tmp_pat
 @pytest.mark.anyio
 async def test_a_client_waits_for_a_limited_number_of_index_builds(tmp_path: Path) -> None:
     parquet_metadata_directory = tmp_path / "parquet-metadata"
-    splits = ["a", "b", "c"]
-    for split in splits:
+    for split in ["a", "b", "c", "d"]:
         (parquet_metadata_directory / f"ds/default/{split}").mkdir(parents=True)
         pq.write_table(pa.table({"a": [1]}), parquet_metadata_directory / f"ds/default/{split}/0000.parquet")
     release = asyncio.Event()
@@ -142,20 +141,22 @@ async def test_a_client_waits_for_a_limited_number_of_index_builds(tmp_path: Pat
 
     with (
         patch.object(duckdb, "_build_index_file_once", build_index_file_once),
-        patch.object(duckdb, "MAX_INDEX_BUILDS_PER_CLIENT", 2),
+        patch.object(duckdb, "_index_build_limiter", anyio.CapacityLimiter(1)),
         patch.object(duckdb, "INDEX_BUILD_WAIT_SECONDS", 0.1),
     ):
-        assert await request("a", client="greedy") == "not ready"
-        assert await request("b", client="greedy") == "not ready"
-        # its third build waits for a slot: it's refused, but the same split for another caller is built
-        assert await request("c", client="greedy") == "too many"
-        # the builds it started are shared: it waits for them, as any other caller
-        assert await request("a", client="other") == "not ready"
-        assert await request("c", client="other") == "not ready"
+        # while a build slot is free, the caller is not limited
+        for split in ["a", "b", "c"]:
+            assert await request(split, client="greedy") == "not ready"
+        async with duckdb._index_build_limiter:
+            # every build slot is taken: its next build is refused, but the same split for another caller is built,
+            # and it still waits for the builds it started, as any other caller
+            assert await request("d", client="greedy") == "too many"
+            assert await request("d", client="other") == "not ready"
+            assert await request("a", client="greedy") == "not ready"
         release.set()
         assert await request("a", client="greedy") == "ok"
-        assert await request("b", client="greedy") == "ok"
-        assert duckdb._index_builds_by_client == {}
+        assert await request("d", client="greedy") == "ok"
+        assert duckdb._index_build_clients == {}
 
 
 @pytest.mark.anyio

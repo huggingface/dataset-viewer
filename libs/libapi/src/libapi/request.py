@@ -80,13 +80,10 @@ def get_request_client(request: Request) -> Optional[str]:
 
     Returns: `str` or `None` - the address, as a string, or None if it's unknown.
     """
-    forwarded = [address.strip() for address in request.headers.get("x-forwarded-for", "").split(",")]
-    forwarded = [address for address in forwarded if address]
-    if len(forwarded) >= 2:
-        return forwarded[-2]
-    if forwarded:
-        return forwarded[-1]
-    return get_request_ip(request)
+    forwarded = [
+        address.strip() for address in request.headers.get("x-forwarded-for", "").split(",") if address.strip()
+    ]
+    return forwarded[-2:][0] if forwarded else get_request_ip(request)
 
 
 # how a request reached the service, used by get_caller_debug_info: which URL it was sent to, and what the proxies

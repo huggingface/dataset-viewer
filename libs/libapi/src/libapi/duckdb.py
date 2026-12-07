@@ -72,13 +72,14 @@ T = TypeVar("T")
 _all_tasks: list[asyncio.Task[Any]] = []  # kinda like threading.all_threads()
 _index_builds: dict[str, asyncio.Task[None]] = {}
 INDEX_BUILD_WAIT_SECONDS = 20
-# A caller that requests many splits nobody uses starts a build for each of them: once it waits for this many builds,
-# its requests for other missing indexes get a 429, and the builds slots stay available to the other callers.
+# A caller that requests many splits nobody uses starts a build for each of them: when every build slot is taken and
+# it already waits for this many builds, its requests for other missing indexes get a 429. The limit is per uvicorn
+# worker.
 MAX_INDEX_BUILDS_PER_CLIENT = 2
 # whoever the callers are, a longer queue of builds only makes the requests wait in vain (they give up after
 # INDEX_BUILD_WAIT_SECONDS)
 MAX_QUEUED_INDEX_BUILDS = 24
-_index_builds_by_client: dict[str, int] = {}
+_index_build_clients: dict[str, Optional[str]] = {}
 # builds get their own threads, so they never take the default ones the queries and the Hub auth check need
 MAX_CONCURRENT_INDEX_BUILDS = 6
 _index_build_limiter = anyio.CapacityLimiter(MAX_CONCURRENT_INDEX_BUILDS)
@@ -438,12 +439,9 @@ async def _build_index_file_once(
                 create_task(_share_index_file(index_file_location, shared_index_file_location, built, marking))
 
 
-def _end_index_build(index_file_location: str, client: Optional[str], build: asyncio.Task[None]) -> None:
+def _end_index_build(index_file_location: str, build: asyncio.Task[None]) -> None:
     _index_builds.pop(index_file_location, None)
-    if client is not None:
-        _index_builds_by_client[client] -= 1
-        if not _index_builds_by_client[client]:
-            del _index_builds_by_client[client]
+    _index_build_clients.pop(index_file_location, None)
     error = None if build.cancelled() else build.exception()
     if isinstance(error, _NOT_RETRIED_BUILD_ERRORS):
         _failed_index_builds[index_file_location] = (time.time(), error)
@@ -507,7 +505,6 @@ async def get_index_file_location_and_build_if_missing(
             )
         Path(index_file_location).parent.mkdir(exist_ok=True, parents=True)
         if not await index_path.is_file():
-            await anyio.Path(index_file_location + ".requested").touch()
             # One build per index: the requests that come while it runs wait for the same task instead of starting
             # another build. The task is shielded, so it goes on after a request gives up waiting.
             build = _index_builds.get(index_file_location)
@@ -520,10 +517,16 @@ async def get_index_file_location_and_build_if_missing(
             if build is None:
                 if len(_index_builds) >= MAX_QUEUED_INDEX_BUILDS:
                     raise TooManyIndexBuildsError("too many dataset indexes are loading, retry later")
-                if client is not None and _index_builds_by_client.get(client, 0) >= MAX_INDEX_BUILDS_PER_CLIENT:
+                if (
+                    client is not None
+                    and not _index_build_limiter.available_tokens
+                    and list(_index_build_clients.values()).count(client) >= MAX_INDEX_BUILDS_PER_CLIENT
+                ):
                     raise TooManyIndexBuildsError(
                         "too many dataset indexes are loading for your requests, retry later"
                     )
+            await anyio.Path(index_file_location + ".requested").touch()
+            if build is None:
                 cache_folder = Path(duckdb_index_file_directory) / HUB_DOWNLOAD_CACHE_FOLDER
                 cache_folder.mkdir(exist_ok=True, parents=True)
                 build = create_task(
@@ -546,9 +549,8 @@ async def get_index_file_location_and_build_if_missing(
                     )
                 )
                 _index_builds[index_file_location] = build
-                if client is not None:
-                    _index_builds_by_client[client] = _index_builds_by_client.get(client, 0) + 1
-                build.add_done_callback(lambda task: _end_index_build(index_file_location, client, task))
+                _index_build_clients[index_file_location] = client
+                build.add_done_callback(lambda task: _end_index_build(index_file_location, task))
             with StepProfiler(method="get_index_file_location_and_build_if_missing", step="build duckdb index"):
                 try:
                     await asyncio.wait_for(asyncio.shield(build), timeout=INDEX_BUILD_WAIT_SECONDS)
