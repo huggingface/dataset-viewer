@@ -245,12 +245,18 @@ class Loop:
         Reads the pod's memory limit and usage directly from cgroup, which is accurate
         for containers regardless of how many other pods share the node.
         If the pod has no memory limit (cgroup returns None), falls back to system check.
+
+        The usage counts only the memory the kernel can't reclaim: a job that reads or writes big files fills the page
+        cache, which the kernel frees before it kills the pod, and which free_memory() can't free.
         """
         if self.app_config.worker.max_memory_pct <= 0:
             return True
 
-        percent = self.pod_memory_ratio()
+        percent = self.pod_unreclaimable_memory_ratio()
         source = "cgroup"
+        if percent is None:
+            # cgroup v1 doesn't report the anonymous memory
+            percent = self.pod_memory_ratio()
         if percent is None:
             # Fallback to system memory if cgroup is not available
             total = swap_memory().total + virtual_memory().total
