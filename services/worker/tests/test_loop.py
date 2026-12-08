@@ -385,6 +385,31 @@ def test_pod_memory_block_frees_hf_file_system_cache_then_waits(
     assert not loop.should_exit_for_pod_memory()
 
 
+@pytest.mark.parametrize(
+    "unreclaimable_ratio,usage_ratio,expected",
+    [
+        # the page cache of the files a job read or wrote fills the cgroup: the kernel frees it before it kills the pod
+        (0.2, 0.75, True),
+        (0.75, 0.75, False),
+        # cgroup v1 doesn't report the anonymous memory
+        (None, 0.75, False),
+        (None, 0.2, True),
+    ],
+)
+def test_has_pod_memory_ignores_the_page_cache(
+    app_config: AppConfig,
+    worker_state_file_path: str,
+    unreclaimable_ratio: Optional[float],
+    usage_ratio: float,
+    expected: bool,
+) -> None:
+    app_config = replace(app_config, worker=replace(app_config.worker, max_memory_pct=70))
+    loop = make_loop(app_config, worker_state_file_path, max_seconds_blocked_by_pod_memory=60)
+    loop.pod_unreclaimable_memory_ratio = lambda: unreclaimable_ratio  # type: ignore[method-assign]
+    loop.pod_memory_ratio = lambda: usage_ratio  # type: ignore[method-assign]
+    assert loop.has_pod_memory() is expected
+
+
 def test_run_exits_when_pod_memory_stays_too_high(
     app_config: AppConfig, queue_mongo_resource: QueueMongoResource, worker_state_file_path: str
 ) -> None:
