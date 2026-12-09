@@ -13,7 +13,12 @@ from bson import ObjectId
 from huggingface_hub.errors import HfHubHTTPError
 from prometheus_client import REGISTRY
 
-from libcommon.constants import DATASET_CONFIG_NAMES_KIND, PARQUET_REVISION, SPLIT_HAS_PREVIEW_KIND
+from libcommon.constants import (
+    DATASET_CONFIG_NAMES_KIND,
+    MIN_MAIN_SIZE_FOR_LOW_FAN_OUT,
+    PARQUET_REVISION,
+    SPLIT_HAS_PREVIEW_KIND,
+)
 from libcommon.dtos import JobInfo, JobOutput, JobResult, Priority, Status
 from libcommon.orchestrator import (
     AfterJobPlan,
@@ -393,6 +398,36 @@ def test_finish_job_only_the_first_config_rushes_the_preview(priority: Priority)
         (CONFIG_NAME_1, SPLIT_NAME_2, Priority.LOW),
     ]
     assert get_waiting_priorities("dataset-split-names") == [(None, None, priority)]
+
+
+@pytest.mark.parametrize(
+    "main_size,other_priority",
+    [
+        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT - 1, Priority.NORMAL),
+        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT, Priority.LOW),
+        # the response of an older job runner has no main size
+        (None, Priority.LOW),
+    ],
+)
+def test_finish_job_small_dataset_keeps_the_priority_of_all_its_configs(
+    main_size: Optional[int], other_priority: Priority
+) -> None:
+    # the Hub lists all the configs in its config selector, and the jobs of a small dataset are short
+    add_config_names_job(Priority.NORMAL)
+    content: dict[str, Any] = dict(CONFIG_NAMES_CONTENT)
+    if main_size is not None:
+        content["main_size"] = main_size
+    finish_with_content(Queue().start_job(), content)
+
+    assert get_waiting_priorities("config-split-names") == [
+        (CONFIG_NAME_1, None, Priority.NORMAL),
+        (CONFIG_NAME_2, None, other_priority),
+    ]
+    finish_with_content(start_config_split_names_job(Priority.NORMAL), SPLIT_NAMES_CONTENT)
+    assert get_waiting_priorities("split-first-rows") == [
+        (CONFIG_NAME_1, SPLIT_NAME_1, Priority.NORMAL),
+        (CONFIG_NAME_1, SPLIT_NAME_2, other_priority),
+    ]
 
 
 def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() -> None:
