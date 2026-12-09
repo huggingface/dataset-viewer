@@ -161,6 +161,7 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
 # cannot push all their jobs to the front of the queue. A try that promotes no job does not count, but the tries are
 # capped too, since each one queries the queue and the cache.
 MAX_PROMOTIONS_PER_MINUTE = 20
+MAX_PENDING_CONFIGS_TO_PROMOTE = 5
 MAX_PROMOTION_TRIES_PER_MINUTE = 5 * MAX_PROMOTIONS_PER_MINUTE
 _promotion_window_start = 0.0
 _promotion_tries: set[str] = set()
@@ -168,10 +169,14 @@ _num_promotions = 0
 
 
 def promote_jobs_on_demand(
-    dataset: str, processing_step_name: str, config: Optional[str] = None, split: Optional[str] = None
+    dataset: str,
+    processing_step_name: str,
+    config: Optional[str] = None,
+    split: Optional[str] = None,
+    promote_preview: bool = True,
 ) -> None:
-    """Promote the preview jobs of a dataset, and the jobs of the asked config if any, within the rate limit of the
-    process."""
+    """Promote the preview jobs of a dataset (unless `promote_preview` is False), and the jobs of the asked config if
+    any, within the rate limit of the process."""
     global _promotion_window_start, _num_promotions
     now = time.monotonic()
     if now - _promotion_window_start >= 60:
@@ -179,7 +184,7 @@ def promote_jobs_on_demand(
         _promotion_tries.clear()
         _num_promotions = 0
     config_key = f"{dataset}/{config}/{split}/{processing_step_name}"
-    try_dataset = dataset not in _promotion_tries
+    try_dataset = promote_preview and dataset not in _promotion_tries
     try_config = config is not None and config_key not in _promotion_tries
     if (
         not (try_dataset or try_config)
@@ -299,14 +304,23 @@ def get_cache_entry_from_step(
     if (
         processing_step_name == "dataset-split-names"
         and cache_entry["http_status"] == HTTPStatus.OK
-        and not cache_entry["content"].get("splits")
         and cache_entry["content"].get("pending")
-        and cache_entry["content"].get("failed")
     ):
-        # The Hub shows the first config with split names, else the first pending one. The config that got the
-        # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
-        # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
-        promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name)
+        if cache_entry["content"].get("splits"):
+            # The Hub lists the pending configs in its config selector, but never asks for them: their LOW jobs would
+            # wait behind the whole queue while someone looks at them.
+            for pending in cache_entry["content"]["pending"][:MAX_PENDING_CONFIGS_TO_PROMOTE]:
+                promote_jobs_on_demand(
+                    dataset=dataset,
+                    processing_step_name="split-first-rows",
+                    config=pending["config"],
+                    promote_preview=False,
+                )
+        elif cache_entry["content"].get("failed"):
+            # The Hub shows the first config with split names, else the first pending one. The config that got the
+            # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
+            # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
+            promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name)
     return cache_entry
 
 
