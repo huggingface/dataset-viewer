@@ -681,13 +681,17 @@ class AfterJobPlan(Plan):
             self.queue_place_kept_for.add(job_type)
         if fan_out:
             self.num_fan_out_children[job_type] += 1
-        if fan_out and self.num_fan_out_children[job_type] > self.num_fan_out_children_with_priority:
+        child_rank = self.num_fan_out_children[job_type] if fan_out else 1
+        # the size is only read when it changes the result
+        if child_rank > NUM_FAN_OUT_CHILDREN_WITH_PRIORITY or (
+            child_rank > 1 and child_rank > self.num_fan_out_children_with_priority
+        ):
             # the configs and splits of a dataset with many of them don't hold the workers
             priority = Priority.LOW
         elif (
             self.priority == Priority.HIGH
             and self.job_info["type"] in PREVIEW_JOB_TYPES
-            and (not on_preview_path or self.num_fan_out_children[job_type] > 1)
+            and (not on_preview_path or child_rank > 1)
         ):
             # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path, for the
             # first config and the first split: the Hub needs one of each to show a preview

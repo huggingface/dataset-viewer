@@ -375,9 +375,10 @@ def one_fan_out_child_with_priority(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("libcommon.orchestrator.NUM_FAN_OUT_CHILDREN_WITH_PRIORITY", 1)
 
 
+@pytest.mark.usefixtures("one_fan_out_child_with_priority")
 @pytest.mark.parametrize("priority", [Priority.NORMAL, Priority.HIGH])
 def test_finish_job_only_the_first_config_rushes_the_preview(
-    priority: Priority, one_fan_out_child_with_priority: None
+    priority: Priority,
 ) -> None:
     # on the real graph: the Hub needs one config (the default one, listed first) and one split to show a preview
     add_config_names_job(priority)
@@ -409,9 +410,8 @@ def test_finish_job_only_the_first_config_rushes_the_preview(
     assert get_waiting_priorities("dataset-split-names") == [(None, None, priority)]
 
 
-def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names(
-    one_fan_out_child_with_priority: None,
-) -> None:
+@pytest.mark.usefixtures("one_fan_out_child_with_priority")
+def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() -> None:
     # dataset-split-names reads the split names of all the configs: a LOW config does not replace the waiting job of
     # the first config, which the Hub needs to show the preview
     add_config_names_job(Priority.NORMAL)
@@ -451,7 +451,8 @@ def test_order_split_names(split_names: list[str], expected: list[str]) -> None:
     assert order_split_names(split_names) == expected
 
 
-def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview(one_fan_out_child_with_priority: None) -> None:
+@pytest.mark.usefixtures("one_fan_out_child_with_priority")
+def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview() -> None:
     # the README lists test before train: the Hub shows train, so train gets the priority
     add_config_names_job(Priority.NORMAL)
     finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
@@ -484,13 +485,12 @@ def test_finish_job_the_first_configs_and_splits_keep_the_priority(
     main_size: Optional[int], num_children_with_priority: int
 ) -> None:
     # the Hub lists all the configs in its config selector: a dataset with a few configs gets them all
-    config_names = [f"config{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
-    split_names = [f"split{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
+    names = [f"name{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
     expected_priorities = [Priority.NORMAL] * num_children_with_priority + [Priority.LOW] * (
-        len(config_names) - num_children_with_priority
+        len(names) - num_children_with_priority
     )
     add_config_names_job(Priority.NORMAL)
-    content: dict[str, Any] = {"config_names": [{"dataset": DATASET_NAME, "config": name} for name in config_names]}
+    content: dict[str, Any] = {"config_names": [{"dataset": DATASET_NAME, "config": name} for name in names]}
     if main_size is not None:
         content["main_size"] = main_size
     finish_with_content(Queue().start_job(), content)
@@ -500,7 +500,7 @@ def test_finish_job_the_first_configs_and_splits_keep_the_priority(
 
     finish_with_content(
         start_config_split_names_job(Priority.NORMAL),
-        {"splits": [{"dataset": DATASET_NAME, "config": config_names[0], "split": name} for name in split_names]},
+        {"splits": [{"dataset": DATASET_NAME, "config": names[0], "split": name} for name in names]},
     )
     assert [priority for _, _, priority in get_waiting_priorities("split-first-rows")] == expected_priorities
 
@@ -577,6 +577,7 @@ def test_finish_job_rerun_after_parquet_joins_the_back() -> None:
     assert [job.created_at > queued_at for job in split_names_jobs] == [True]
 
 
+@pytest.mark.usefixtures("one_fan_out_child_with_priority")
 @pytest.mark.parametrize(
     "processing_graph,artifacts_to_create",
     [
@@ -586,7 +587,6 @@ def test_finish_job_rerun_after_parquet_joins_the_back() -> None:
 def test_finish_job_priority_update(
     processing_graph: ProcessingGraph,
     artifacts_to_create: list[str],
-    one_fan_out_child_with_priority: None,
 ) -> None:
     Queue().add_job(
         dataset=DATASET_NAME,
