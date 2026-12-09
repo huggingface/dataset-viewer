@@ -4,6 +4,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from libcommon.constants import (
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
     MIN_MAIN_SIZE_FOR_LOW_FAN_OUT,
+    NUM_FAN_OUT_CHILDREN_WITH_PRIORITY,
     PREVIEW_JOB_TYPES,
     PREVIEW_PATH,
     SPLIT_HAS_PREVIEW_KIND,
@@ -507,7 +509,7 @@ class AfterJobPlan(Plan):
     revision: str = field(init=False)
     priority: Priority = field(init=False)
     queue_place_kept_for: set[str] = field(init=False, default_factory=set)
-    fan_out_priority_given_to: set[str] = field(init=False, default_factory=set)
+    num_fan_out_children: Counter[str] = field(init=False, default_factory=Counter)
     min_difficulties: dict[tuple[str, Optional[str], Optional[str]], int] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -632,9 +634,11 @@ class AfterJobPlan(Plan):
             self.add_task(CreateJobsTask(job_infos=list(self.job_infos_to_create.values())))
 
     @cached_property
-    def is_small_dataset(self) -> bool:
+    def num_fan_out_children_with_priority(self) -> int:
         main_size = get_main_size_from_config_names(self.dataset)
-        return main_size is not None and main_size < MIN_MAIN_SIZE_FOR_LOW_FAN_OUT
+        if main_size is not None and main_size >= MIN_MAIN_SIZE_FOR_LOW_FAN_OUT:
+            return 1
+        return NUM_FAN_OUT_CHILDREN_WITH_PRIORITY
 
     def update(
         self,
@@ -675,14 +679,22 @@ class AfterJobPlan(Plan):
         keep_queue_place = on_preview_path and job_type not in self.queue_place_kept_for
         if keep_queue_place:
             self.queue_place_kept_for.add(job_type)
-        is_first_fan_out_child = job_type not in self.fan_out_priority_given_to
         if fan_out:
-            self.fan_out_priority_given_to.add(job_type)
-        if fan_out and not is_first_fan_out_child and not self.is_small_dataset:
-            # the Hub needs one config and one split to show a preview: the other ones don't hold the workers
+            self.num_fan_out_children[job_type] += 1
+        child_rank = self.num_fan_out_children[job_type] if fan_out else 1
+        # the size is only read when it changes the result
+        if child_rank > NUM_FAN_OUT_CHILDREN_WITH_PRIORITY or (
+            child_rank > 1 and child_rank > self.num_fan_out_children_with_priority
+        ):
+            # the configs and splits of a dataset with many of them don't hold the workers
             priority = Priority.LOW
-        elif self.priority == Priority.HIGH and self.job_info["type"] in PREVIEW_JOB_TYPES and not on_preview_path:
-            # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path
+        elif (
+            self.priority == Priority.HIGH
+            and self.job_info["type"] in PREVIEW_JOB_TYPES
+            and (not on_preview_path or child_rank > 1)
+        ):
+            # a HIGH preview job (promoted because someone asked for the preview) only rushes the preview path, for the
+            # first config and the first split: the Hub needs one of each to show a preview
             priority = Priority.NORMAL
         else:
             priority = self.priority
@@ -1625,7 +1637,7 @@ def promote_config_jobs(
     """
     Set the NORMAL priority on the LOW waiting and started jobs of a config (and of a split, if any) that lead to a
         processing step, so that someone who asks for a config that is not the first one of the dataset gets it. Only
-        the first config of a dataset, and the first split of a config, get the priority of their parent (see
+        the first configs of a dataset, and the first splits of a config, get the priority of their parent (see
         AfterJobPlan).
 
     Args:
