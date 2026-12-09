@@ -350,14 +350,14 @@ def test_the_cause_of_a_500_is_logged(caplog: pytest.LogCaptureFixture) -> None:
         ),
         # the config that got the priority still runs: the other pending ones stay as they are
         ({"splits": [], "pending": [{"dataset": "dataset", "config": "config2"}], "failed": []}, Priority.LOW),
-        # the Hub shows a config that has split names: the pending ones stay as they are
+        # the Hub shows a config that has split names, and lists the pending ones without asking for them
         (
             {
                 "splits": [{"dataset": "dataset", "config": "config1", "split": "train"}],
                 "pending": [{"dataset": "dataset", "config": "config2"}],
                 "failed": [],
             },
-            Priority.LOW,
+            Priority.NORMAL,
         ),
         # all the configs are done
         (

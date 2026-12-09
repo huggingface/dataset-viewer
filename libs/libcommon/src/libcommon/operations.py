@@ -7,6 +7,7 @@ from typing import Optional, Union
 
 from huggingface_hub import DatasetInfo, HfApi, get_session
 from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
+from huggingface_hub.hf_api import ExpandDatasetProperty_T
 from huggingface_hub.utils._http import hf_raise_for_status
 from huggingface_hub.utils._validators import validate_hf_hub_args
 
@@ -103,10 +104,11 @@ def get_dataset_info(
     hf_endpoint: str,
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
+    expand: Optional[list[ExpandDatasetProperty_T]] = None,
 ) -> DatasetInfo:
     # let's the exceptions bubble up if any
     return HfApi(endpoint=hf_endpoint).dataset_info(
-        repo_id=dataset, token=hf_token, timeout=hf_timeout_seconds, files_metadata=False
+        repo_id=dataset, token=hf_token, timeout=hf_timeout_seconds, files_metadata=False, expand=expand
     )
 
 
