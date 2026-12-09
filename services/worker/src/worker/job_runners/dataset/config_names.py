@@ -25,7 +25,6 @@ from libcommon.exceptions import (
     FileFormatMismatchBetweenSplitsError,
     RetryableConfigNamesError,
 )
-from libcommon.operations import get_dataset_info
 
 from worker.dtos import CompleteJobResult, ConfigNameItem, DatasetConfigNamesResponse
 from worker.job_runners.dataset.dataset_job_runner import (
@@ -42,28 +41,10 @@ RETRYABLE_CONFIG_NAMES_ERRORS = (
     httpx.TransportError,
 )
 
-MAIN_SIZE_TIMEOUT_SECONDS = 10
-
-
-def get_main_size(dataset: str, hf_endpoint: str, hf_token: Optional[str] = None) -> Optional[int]:
-    """The size in bytes of the files in the main branch, or None if the Hub does not give it."""
-    try:
-        return get_dataset_info(
-            dataset=dataset,
-            hf_endpoint=hf_endpoint,
-            hf_token=hf_token,
-            hf_timeout_seconds=MAIN_SIZE_TIMEOUT_SECONDS,
-            expand=["mainSize"],
-        ).main_size
-    except Exception:
-        logging.warning(f"cannot get the main size of {dataset=}", exc_info=True)
-        return None
-
 
 def compute_config_names_response(
     dataset: str,
     max_number: int,
-    hf_endpoint: str,
     hf_token: Optional[str] = None,
 ) -> DatasetConfigNamesResponse:
     """
@@ -76,8 +57,6 @@ def compute_config_names_response(
             A namespace (user or an organization) and a repo name separated by a `/`.
         max_number (`int`):
             The maximum number of configs for a dataset.
-        hf_endpoint (`str`):
-            The Hub endpoint (for instance: "https://huggingface.co")
         hf_token (`str`, *optional*):
             An authentication token (See https://huggingface.co/settings/token)
 
@@ -133,10 +112,7 @@ def compute_config_names_response(
             f"The maximum number of configs allowed is {max_number}, dataset has {number_of_configs} configs."
         )
 
-    return DatasetConfigNamesResponse(
-        config_names=config_name_items,
-        main_size=get_main_size(dataset=dataset, hf_endpoint=hf_endpoint, hf_token=hf_token),
-    )
+    return DatasetConfigNamesResponse(config_names=config_name_items)
 
 
 class DatasetConfigNamesJobRunner(DatasetJobRunnerWithDatasetsCache):
@@ -148,7 +124,6 @@ class DatasetConfigNamesJobRunner(DatasetJobRunnerWithDatasetsCache):
         yield CompleteJobResult(
             compute_config_names_response(
                 dataset=self.dataset,
-                hf_endpoint=self.app_config.common.hf_endpoint,
                 hf_token=self.app_config.common.hf_token,
                 max_number=self.app_config.config_names.max_number,
             )

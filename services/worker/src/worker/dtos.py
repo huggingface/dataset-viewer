@@ -237,7 +237,6 @@ class ConfigNameItem(TypedDict):
 
 class DatasetConfigNamesResponse(TypedDict):
     config_names: list[ConfigNameItem]
-    main_size: Optional[int]
 
 
 class DatasetInfoResponse(TypedDict):

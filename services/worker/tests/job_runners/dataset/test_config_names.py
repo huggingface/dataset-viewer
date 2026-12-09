@@ -166,8 +166,7 @@ def test_compute_splits_response(
     job_runner.pre_compute()
     if error_code is None:
         result = list(job_runner.compute())[0].content
-        assert result["config_names"] == expected_configs_response["config_names"]
-        assert isinstance(result["main_size"], int)
+        assert result == expected_configs_response
         return
 
     with pytest.raises(CustomError) as exc_info:

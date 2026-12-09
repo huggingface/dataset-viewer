@@ -15,7 +15,7 @@ from prometheus_client import REGISTRY
 
 from libcommon.constants import (
     DATASET_CONFIG_NAMES_KIND,
-    MIN_MAIN_SIZE_FOR_LOW_FAN_OUT,
+    NUM_FAN_OUT_CHILDREN_WITH_PRIORITY,
     PARQUET_REVISION,
     SPLIT_HAS_PREVIEW_KIND,
 )
@@ -368,8 +368,16 @@ def get_waiting_priorities(job_type: str) -> list[tuple[Optional[str], Optional[
     return [(job.config, job.split, job.priority) for job in jobs]
 
 
+@pytest.fixture
+def one_fan_out_child_with_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the tests below have two configs and two splits: with one child with priority, the second one is LOW
+    monkeypatch.setattr("libcommon.orchestrator.NUM_FAN_OUT_CHILDREN_WITH_PRIORITY", 1)
+
+
 @pytest.mark.parametrize("priority", [Priority.NORMAL, Priority.HIGH])
-def test_finish_job_only_the_first_config_rushes_the_preview(priority: Priority) -> None:
+def test_finish_job_only_the_first_config_rushes_the_preview(
+    priority: Priority, one_fan_out_child_with_priority: None
+) -> None:
     # on the real graph: the Hub needs one config (the default one, listed first) and one split to show a preview
     add_config_names_job(priority)
     finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
@@ -400,37 +408,9 @@ def test_finish_job_only_the_first_config_rushes_the_preview(priority: Priority)
     assert get_waiting_priorities("dataset-split-names") == [(None, None, priority)]
 
 
-@pytest.mark.parametrize(
-    "main_size,other_priority",
-    [
-        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT - 1, Priority.NORMAL),
-        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT, Priority.LOW),
-        # the response of an older job runner has no main size
-        (None, Priority.LOW),
-    ],
-)
-def test_finish_job_small_dataset_keeps_the_priority_of_all_its_configs(
-    main_size: Optional[int], other_priority: Priority
+def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names(
+    one_fan_out_child_with_priority: None,
 ) -> None:
-    # the Hub lists all the configs in its config selector, and the jobs of a small dataset are short
-    add_config_names_job(Priority.NORMAL)
-    content: dict[str, Any] = dict(CONFIG_NAMES_CONTENT)
-    if main_size is not None:
-        content["main_size"] = main_size
-    finish_with_content(Queue().start_job(), content)
-
-    assert get_waiting_priorities("config-split-names") == [
-        (CONFIG_NAME_1, None, Priority.NORMAL),
-        (CONFIG_NAME_2, None, other_priority),
-    ]
-    finish_with_content(start_config_split_names_job(Priority.NORMAL), SPLIT_NAMES_CONTENT)
-    assert get_waiting_priorities("split-first-rows") == [
-        (CONFIG_NAME_1, SPLIT_NAME_1, Priority.NORMAL),
-        (CONFIG_NAME_1, SPLIT_NAME_2, other_priority),
-    ]
-
-
-def test_finish_job_low_config_split_names_keeps_the_fast_dataset_split_names() -> None:
     # dataset-split-names reads the split names of all the configs: a LOW config does not replace the waiting job of
     # the first config, which the Hub needs to show the preview
     add_config_names_job(Priority.NORMAL)
@@ -470,7 +450,7 @@ def test_order_split_names(split_names: list[str], expected: list[str]) -> None:
     assert order_split_names(split_names) == expected
 
 
-def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview() -> None:
+def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview(one_fan_out_child_with_priority: None) -> None:
     # the README lists test before train: the Hub shows train, so train gets the priority
     add_config_names_job(Priority.NORMAL)
     finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
@@ -486,6 +466,37 @@ def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview() -> None:
     assert get_waiting_priorities("split-first-rows") == [
         (CONFIG_NAME_1, "test", Priority.LOW),
         (CONFIG_NAME_1, "train", Priority.NORMAL),
+    ]
+
+
+def test_finish_job_the_first_configs_and_splits_keep_the_priority() -> None:
+    # the Hub lists all the configs in its config selector: a dataset with a few configs gets them all
+    config_names = [f"config{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
+    split_names = [f"split{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
+    expected_priorities = [Priority.NORMAL] * NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + [Priority.LOW] * 2
+    add_config_names_job(Priority.NORMAL)
+    finish_with_content(
+        Queue().start_job(), {"config_names": [{"dataset": DATASET_NAME, "config": name} for name in config_names]}
+    )
+
+    assert [priority for _, _, priority in get_waiting_priorities("config-split-names")] == expected_priorities
+    assert [priority for _, _, priority in get_waiting_priorities("config-parquet-and-info")] == expected_priorities
+
+    finish_with_content(
+        start_config_split_names_job(Priority.NORMAL),
+        {"splits": [{"dataset": DATASET_NAME, "config": config_names[0], "split": name} for name in split_names]},
+    )
+    assert [priority for _, _, priority in get_waiting_priorities("split-first-rows")] == expected_priorities
+
+
+def test_finish_job_high_preview_rushes_only_the_first_config() -> None:
+    # someone asked for the preview: the other configs keep the priority, but don't rush with the first one
+    add_config_names_job(Priority.HIGH)
+    finish_with_content(Queue().start_job(), CONFIG_NAMES_CONTENT)
+
+    assert get_waiting_priorities("config-split-names") == [
+        (CONFIG_NAME_1, None, Priority.HIGH),
+        (CONFIG_NAME_2, None, Priority.NORMAL),
     ]
 
 
@@ -559,6 +570,7 @@ def test_finish_job_rerun_after_parquet_joins_the_back() -> None:
 def test_finish_job_priority_update(
     processing_graph: ProcessingGraph,
     artifacts_to_create: list[str],
+    one_fan_out_child_with_priority: None,
 ) -> None:
     Queue().add_job(
         dataset=DATASET_NAME,

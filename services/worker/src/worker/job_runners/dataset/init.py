@@ -30,11 +30,7 @@ from worker.dtos import (
     JobResult,
     ShortcutJobResult,
 )
-from worker.job_runners.dataset.config_names import (
-    RETRYABLE_CONFIG_NAMES_ERRORS,
-    DatasetConfigNamesJobRunner,
-    get_main_size,
-)
+from worker.job_runners.dataset.config_names import RETRYABLE_CONFIG_NAMES_ERRORS, DatasetConfigNamesJobRunner
 from worker.job_runners.dataset.dataset_job_runner import (
     DatasetJobRunnerWithDatasetsCache,
 )
@@ -44,7 +40,6 @@ from worker.utils import resolve_hf_path
 def compute_init_responses(
     dataset: str,
     max_num_configs: int,
-    hf_endpoint: str,
     hf_token: Optional[str] = None,
 ) -> Iterator[JobResult]:
     """
@@ -57,8 +52,6 @@ def compute_init_responses(
             A namespace (user or an organization) and a repo name separated by a `/`.
         max_number (`int`):
             The maximum number of configs for a dataset.
-        hf_endpoint (`str`):
-            The Hub endpoint (for instance: "https://huggingface.co")
         hf_token (`str`, *optional*):
             An authentication token (See https://huggingface.co/settings/token)
 
@@ -145,10 +138,7 @@ def compute_init_responses(
     }
     dataset_init_response["successes"].append(job)
     yield ShortcutJobResult(
-        content=DatasetConfigNamesResponse(
-            config_names=config_name_items,
-            main_size=get_main_size(dataset=dataset, hf_endpoint=hf_endpoint, hf_token=hf_token),
-        ),
+        content=DatasetConfigNamesResponse(config_names=config_name_items),
         job=job,
     )
     yield JobResult(dataset_init_response, progress=1.0)
@@ -162,7 +152,6 @@ class DatasetInitJobRunner(DatasetJobRunnerWithDatasetsCache):
     def compute(self) -> Iterator[JobResult]:
         yield from compute_init_responses(
             dataset=self.dataset,
-            hf_endpoint=self.app_config.common.hf_endpoint,
             hf_token=self.app_config.common.hf_token,
             max_num_configs=self.app_config.config_names.max_number_for_init,
         )
