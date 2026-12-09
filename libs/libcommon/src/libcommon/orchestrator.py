@@ -9,7 +9,7 @@ from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from http import HTTPStatus
 from typing import Optional, Union
 
@@ -27,6 +27,7 @@ from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DIFFICULTY_BONUS_BY_FAILED_RUNS,
     EXCEEDED_MAXIMUM_MEMORY_ERROR_CODE,
+    MIN_MAIN_SIZE_FOR_LOW_FAN_OUT,
     NUM_FAN_OUT_CHILDREN_WITH_PRIORITY,
     PREVIEW_JOB_TYPES,
     PREVIEW_PATH,
@@ -47,6 +48,7 @@ from libcommon.queue.lock import lock
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
+    CachedResponseDocument,
     claim_first_preview,
     delete_dataset_responses,
     fetch_names,
@@ -476,6 +478,16 @@ def get_num_bytes_from_config_infos(dataset: str, config: str, split: Optional[s
     return None
 
 
+def get_main_size_from_config_names(dataset: str) -> Optional[int]:
+    response = (
+        CachedResponseDocument.objects(kind=DATASET_CONFIG_NAMES_KIND, dataset=dataset, config=None, split=None)
+        .only("content.main_size")
+        .first()
+    )
+    main_size = response.content.get("main_size") if response else None
+    return main_size if isinstance(main_size, int) else None
+
+
 @dataclass
 class AfterJobPlan(Plan):
     """
@@ -621,6 +633,13 @@ class AfterJobPlan(Plan):
         if self.job_infos_to_create:
             self.add_task(CreateJobsTask(job_infos=list(self.job_infos_to_create.values())))
 
+    @cached_property
+    def num_fan_out_children_with_priority(self) -> int:
+        main_size = get_main_size_from_config_names(self.dataset)
+        if main_size is not None and main_size >= MIN_MAIN_SIZE_FOR_LOW_FAN_OUT:
+            return 1
+        return NUM_FAN_OUT_CHILDREN_WITH_PRIORITY
+
     def update(
         self,
         next_processing_step: ProcessingStep,
@@ -662,7 +681,7 @@ class AfterJobPlan(Plan):
             self.queue_place_kept_for.add(job_type)
         if fan_out:
             self.num_fan_out_children[job_type] += 1
-        if fan_out and self.num_fan_out_children[job_type] > NUM_FAN_OUT_CHILDREN_WITH_PRIORITY:
+        if fan_out and self.num_fan_out_children[job_type] > self.num_fan_out_children_with_priority:
             # the configs and splits of a dataset with many of them don't hold the workers
             priority = Priority.LOW
         elif (

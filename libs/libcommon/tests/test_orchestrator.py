@@ -15,6 +15,7 @@ from prometheus_client import REGISTRY
 
 from libcommon.constants import (
     DATASET_CONFIG_NAMES_KIND,
+    MIN_MAIN_SIZE_FOR_LOW_FAN_OUT,
     NUM_FAN_OUT_CHILDREN_WITH_PRIORITY,
     PARQUET_REVISION,
     SPLIT_HAS_PREVIEW_KIND,
@@ -469,15 +470,30 @@ def test_finish_job_the_split_shown_by_the_hub_rushes_the_preview(one_fan_out_ch
     ]
 
 
-def test_finish_job_the_first_configs_and_splits_keep_the_priority() -> None:
+@pytest.mark.parametrize(
+    "main_size,num_children_with_priority",
+    [
+        # the Hub gives no size just after a push, nor did the older job runners
+        (None, NUM_FAN_OUT_CHILDREN_WITH_PRIORITY),
+        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT - 1, NUM_FAN_OUT_CHILDREN_WITH_PRIORITY),
+        # the jobs of a big dataset are long: only the first child gets the priority
+        (MIN_MAIN_SIZE_FOR_LOW_FAN_OUT, 1),
+    ],
+)
+def test_finish_job_the_first_configs_and_splits_keep_the_priority(
+    main_size: Optional[int], num_children_with_priority: int
+) -> None:
     # the Hub lists all the configs in its config selector: a dataset with a few configs gets them all
     config_names = [f"config{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
     split_names = [f"split{i}" for i in range(NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + 2)]
-    expected_priorities = [Priority.NORMAL] * NUM_FAN_OUT_CHILDREN_WITH_PRIORITY + [Priority.LOW] * 2
-    add_config_names_job(Priority.NORMAL)
-    finish_with_content(
-        Queue().start_job(), {"config_names": [{"dataset": DATASET_NAME, "config": name} for name in config_names]}
+    expected_priorities = [Priority.NORMAL] * num_children_with_priority + [Priority.LOW] * (
+        len(config_names) - num_children_with_priority
     )
+    add_config_names_job(Priority.NORMAL)
+    content: dict[str, Any] = {"config_names": [{"dataset": DATASET_NAME, "config": name} for name in config_names]}
+    if main_size is not None:
+        content["main_size"] = main_size
+    finish_with_content(Queue().start_job(), content)
 
     assert [priority for _, _, priority in get_waiting_priorities("config-split-names")] == expected_priorities
     assert [priority for _, _, priority in get_waiting_priorities("config-parquet-and-info")] == expected_priorities
