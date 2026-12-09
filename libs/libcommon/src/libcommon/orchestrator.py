@@ -46,6 +46,7 @@ from libcommon.queue.lock import lock
 from libcommon.queue.metrics import WorkerSizeJobsCountDocument
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
+    CachedResponseDocument,
     claim_first_preview,
     delete_dataset_responses,
     fetch_names,
@@ -476,10 +477,12 @@ def get_num_bytes_from_config_infos(dataset: str, config: str, split: Optional[s
 
 
 def get_main_size_from_config_names(dataset: str) -> Optional[int]:
-    try:
-        main_size = get_response(kind=DATASET_CONFIG_NAMES_KIND, dataset=dataset)["content"].get("main_size")
-    except CachedArtifactNotFoundError:
-        return None
+    response = (
+        CachedResponseDocument.objects(kind=DATASET_CONFIG_NAMES_KIND, dataset=dataset, config=None, split=None)
+        .only("content.main_size")
+        .first()
+    )
+    main_size = response.content.get("main_size") if response else None
     return main_size if isinstance(main_size, int) else None
 
 

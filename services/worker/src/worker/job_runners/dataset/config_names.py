@@ -15,7 +15,6 @@ from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
 )
 from datasets.exceptions import DatasetNotFoundError
-from huggingface_hub import HfApi
 from huggingface_hub.utils import HfHubHTTPError
 from libcommon.exceptions import (
     ConfigNamesError,
@@ -26,6 +25,7 @@ from libcommon.exceptions import (
     FileFormatMismatchBetweenSplitsError,
     RetryableConfigNamesError,
 )
+from libcommon.operations import get_dataset_info
 
 from worker.dtos import CompleteJobResult, ConfigNameItem, DatasetConfigNamesResponse
 from worker.job_runners.dataset.dataset_job_runner import (
@@ -48,15 +48,16 @@ MAIN_SIZE_TIMEOUT_SECONDS = 10
 def get_main_size(dataset: str, hf_endpoint: str, hf_token: Optional[str] = None) -> Optional[int]:
     """The size in bytes of the files in the main branch, or None if the Hub does not give it."""
     try:
-        main_size = (
-            HfApi(endpoint=hf_endpoint, token=hf_token)
-            .dataset_info(dataset, expand=["mainSize"], timeout=MAIN_SIZE_TIMEOUT_SECONDS)
-            .main_size
-        )
+        return get_dataset_info(
+            dataset=dataset,
+            hf_endpoint=hf_endpoint,
+            hf_token=hf_token,
+            hf_timeout_seconds=MAIN_SIZE_TIMEOUT_SECONDS,
+            expand=["mainSize"],
+        ).main_size
     except Exception:
         logging.warning(f"cannot get the main size of {dataset=}", exc_info=True)
         return None
-    return main_size if isinstance(main_size, int) else None
 
 
 def compute_config_names_response(

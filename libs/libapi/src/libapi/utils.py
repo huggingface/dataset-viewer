@@ -175,8 +175,8 @@ def promote_jobs_on_demand(
     split: Optional[str] = None,
     promote_preview: bool = True,
 ) -> None:
-    """Promote the preview jobs of a dataset (unless `promote_preview` is False), and the jobs of the asked config if
-    any, within the rate limit of the process."""
+    """Promote the preview jobs of a dataset, and the jobs of the asked config if any, within the rate limit of the
+    process."""
     global _promotion_window_start, _num_promotions
     now = time.monotonic()
     if now - _promotion_window_start >= 60:
