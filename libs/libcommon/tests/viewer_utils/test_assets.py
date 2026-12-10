@@ -530,6 +530,21 @@ def test_render_trimesh_scene_to_png_shrinks_large_textures() -> None:
     assert red > 2 * max(green, blue), "the box is red, the color of its texture"
 
 
+def test_render_trimesh_scene_to_png_texture_without_texture_coordinates() -> None:
+    """A mesh with a texture but no texture coordinates is drawn with the color of its material."""
+    ensure_mesh_rendering()
+    box = trimesh.creation.box()
+    material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+        baseColorTexture=PILImage.new("RGB", (8, 8), (255, 0, 0)), baseColorFactor=[0, 255, 0, 255]
+    )
+    box.visual = trimesh.visual.TextureVisuals(uv=None, material=material)  # type: ignore[no-untyped-call]
+    output_buffer = BytesIO()
+    _render_trimesh_scene_to_png(trimesh.Scene([box]), output_buffer)
+    pixels = np.array(PILImage.open(output_buffer))
+    red, green, blue = pixels[pixels[:, :, 3] > 0][:, :3].astype(int).mean(axis=0)
+    assert green > 2 * max(red, blue), "the box is green, the color of its material"
+
+
 def test_render_trimesh_scene_to_png_without_alpha_channel() -> None:
     """A platform which doesn't render the alpha channel (e.g OSMesa) still gives a valid RGBA image."""
     # the OpenGL platform, and the renderer which draws on it, are replaced by mocks which return

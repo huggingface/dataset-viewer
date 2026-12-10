@@ -911,8 +911,12 @@ def _render_trimesh_scene_to_png(
         try:
             if isinstance(geom, trimesh.PointCloud):
                 geometries[name] = _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
-            else:
+            elif isinstance(geom, trimesh.Trimesh):  # pyrender doesn't draw the paths (lines and curves)
                 _shrink_textures(geom)
+                visual = geom.visual
+                if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
+                    # the shader reads the textures at the texture coordinates: it doesn't compile without them
+                    geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 geometries[name] = pyrender.Mesh.from_trimesh(geom)
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
