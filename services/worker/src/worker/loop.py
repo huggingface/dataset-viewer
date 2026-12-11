@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from multiprocessing.connection import Connection, Pipe
 from typing import Optional
 
-import orjson
+import meteorjson
 import pyarrow as pa
 from filelock import FileLock
 from huggingface_hub import HfFileSystem
@@ -680,4 +680,4 @@ class Loop:
     def write_worker_state(self, worker_state: WorkerState) -> None:
         with FileLock(f"{self.state_file_path}.lock"):
             with open(self.state_file_path, "wb") as worker_state_f:
-                worker_state_f.write(orjson.dumps(worker_state))
+                worker_state_f.write(meteorjson.dumps(worker_state))

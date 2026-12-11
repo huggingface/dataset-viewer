@@ -18,11 +18,13 @@ filelock = "^3.18.0"
 fsspec = {version = "2026.9.0", extras = ["s3"]}
 huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub.git", rev = "1b05d23001f4160aa0a4ea5815929d58ffd0f9a0" }  # Xet range and stream reads in HfFileSystem (huggingface/huggingface_hub#5165) and the s3proxy redirect fix (huggingface/huggingface_hub#5484)
 libviewer = { path = "../libviewer", develop = true }
+# orjson is unpatched and vulnerable (CVE-2026-111182, CVE-2026-111186, CVE-2026-120505, CVE-2026-120506):
+# using meteorjson, the Trail of Bits fork that fixes them. Migration window ends 2027-05-31.
+meteorjson = "^3.13.0"
 mongo-types = "0.15.1"
 mongoengine = "^0.29.1"
 networkx = "^3.0"
 numpy = "^2.3.3"
-orjson = "^3.9.15"
 pandas = "^2.2.0"
 pdfplumber = ">=0.11.4"
 pillow = "^13.0.0"

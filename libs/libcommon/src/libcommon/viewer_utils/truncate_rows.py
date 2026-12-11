@@ -25,7 +25,7 @@ def truncate_row_item(row_item: RowItem, min_cell_bytes: int, columns_to_keep_un
         row_item ([`RowItem`]): the row item to truncate.
         min_cell_bytes (`int`): the minimum number of bytes for a cell. If a cell has less than this number of bytes,
             it is not truncated. If it has more, it is truncated to this number of bytes.
-            The size of a cell is computed as the size of its JSON serialization using orjson_dumps().
+            The size of a cell is computed as the size of its JSON serialization using json_dumps().
         columns_to_keep_untruncated (`list[str]`): the list of columns to keep untruncated.
 
     Returns:
@@ -66,7 +66,7 @@ def truncate_row_items_cells(
         row_items (`list[RowItem]`): the row items to truncate.
         min_cell_bytes (`int`): the minimum number of bytes for a cell. If a cell has less than this number of bytes,
             it is not truncated. If it has more, it is serialized to JSON and truncated to this number of bytes.
-            The size of a cell is computed as the size of its JSON serialization using orjson_dumps().
+            The size of a cell is computed as the size of its JSON serialization using json_dumps().
         rows_max_bytes (`int`): the maximum number of bytes of the rows JSON serialization, after truncation of the last ones.
             The size accounts for the comma separators between rows.
         columns_to_keep_untruncated (`list[str]`): the list of columns to keep untruncated.
@@ -120,7 +120,7 @@ def create_truncated_row_items(
         rows (`list[Row]`): the rows to truncate.
         min_cell_bytes (`int`): the minimum number of bytes for a cell. If a cell has less than this number of bytes,
             it is not truncated. If it has more, it is serialized to JSON and truncated to this number of bytes.
-            The size of a cell is computed as the size of its JSON serialization using orjson_dumps().
+            The size of a cell is computed as the size of its JSON serialization using json_dumps().
         rows_max_bytes (`int`): the maximum number of bytes of the rows JSON serialization, after truncation of the last ones.
             The size accounts for the comma separators between rows.
         rows_min_number (`int`): the minimum number of rows to keep.

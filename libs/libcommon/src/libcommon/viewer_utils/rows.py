@@ -98,7 +98,7 @@ def create_first_rows_response(
     1. the last rows are removed, one by one, until the conditions are met.
     2. if the minimim number of rows has been reached, the remaining rows are "truncated" (backwards) to fit within the
          restrictions. For each row, the size of a each cell is computed as the size of its JSON serialization using
-        orjson_dumps(). If a cell has less than min_cell_bytes, it is not truncated. If it has more, it is serialized
+        json_dumps(). If a cell has less than min_cell_bytes, it is not truncated. If it has more, it is serialized
         to JSON and truncated to min_cell_bytes. The names of the truncated cells are listed in row_item["truncated_cells"].
         The cells from columns with type Audio or Image are never truncated (only applies to top-level types, nested audio
         files and images can be truncated).

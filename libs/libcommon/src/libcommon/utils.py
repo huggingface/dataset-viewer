@@ -13,7 +13,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Optional, TypeVar, cast
 
-import orjson
+import meteorjson
 import pandas as pd
 import pytz
 from dateutil import parser
@@ -24,8 +24,8 @@ from libcommon.exceptions import DatasetInBlockListError
 from libcommon.storage import StrPath
 
 
-# orjson is used to get rid of errors with datetime (see allenai/c4)
-def orjson_default(obj: Any) -> Any:
+# meteorjson (the maintained fork of orjson) is used to get rid of errors with datetime (see allenai/c4)
+def json_default(obj: Any) -> Any:
     if isinstance(obj, bytes):
         # see https://stackoverflow.com/a/40000564/7351594 for example
         # the bytes are encoded with base64, and then decoded as utf-8
@@ -36,14 +36,16 @@ def orjson_default(obj: Any) -> Any:
     return str(obj)
 
 
-def orjson_dumps(content: Any) -> bytes:
-    return orjson.dumps(
-        content, option=orjson.OPT_UTC_Z | orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS, default=orjson_default
+def json_dumps(content: Any) -> bytes:
+    return meteorjson.dumps(
+        content,
+        option=meteorjson.OPT_UTC_Z | meteorjson.OPT_SERIALIZE_NUMPY | meteorjson.OPT_NON_STR_KEYS,
+        default=json_default,
     )
 
 
 def get_json_size(obj: Any) -> int:
-    """Returns the size of an object in bytes once serialized as JSON
+    """Returns the size of an object in bytes once serialized as JSON with json_dumps()
 
     Args:
         obj (`Any`): the Python object
@@ -51,7 +53,7 @@ def get_json_size(obj: Any) -> int:
     Returns:
         `int`: the size of the serialized object in bytes
     """
-    return len(orjson_dumps(obj))
+    return len(json_dumps(obj))
 
 
 # from https://stackoverflow.com/a/43848928/7351594
@@ -78,7 +80,7 @@ def serialize_and_truncate(obj: Any, max_bytes: int) -> str:
     Returns:
         `str`: the serialized object, truncated to max_bytes.
     """
-    serialized_bytes = orjson_dumps(obj)
+    serialized_bytes = json_dumps(obj)
     if len(serialized_bytes) <= max_bytes:
         raise SmallerThanMaxBytesError()
     # If text[max_bytes] is not a lead byte, back up until a lead byte is

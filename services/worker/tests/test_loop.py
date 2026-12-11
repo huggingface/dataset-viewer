@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import httpx2
 import libviewer as lv
-import orjson
+import meteorjson
 import pytest
 import requests
 from huggingface_hub import HfFileSystem
@@ -711,7 +711,7 @@ def test_a_job_over_the_maximum_duration_is_killed_and_the_loop_runs_the_next_jo
         assert not loop.queue.is_job_in_process(job_type=JOB_TYPE, dataset="long", revision="revision")
         assert Lock.objects(owner__ne=None).count() == 0
         with open(worker_state_file_path, "rb") as worker_state_f:
-            assert orjson.loads(worker_state_f.read())["current_job_info"] is None
+            assert meteorjson.loads(worker_state_f.read())["current_job_info"] is None
         loop.queue.delete_dataset_waiting_jobs("long")
 
         loop.queue.add_job(job_type=JOB_TYPE, dataset="next", revision="revision", difficulty=60)
