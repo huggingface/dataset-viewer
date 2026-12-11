@@ -31,7 +31,7 @@ from libcommon.simple_cache import (
     CachedArtifactError,
     CachedArtifactNotFoundError,
 )
-from libcommon.utils import get_duration_or_none, orjson_dumps
+from libcommon.utils import get_duration_or_none, json_dumps
 from mongoengine.errors import OperationError
 
 from worker.config import AppConfig, WorkerConfig
@@ -193,7 +193,7 @@ class JobManager:
                     content = job_result.content
 
                     # Validate content size
-                    if len(orjson_dumps(content)) > self.worker_config.content_max_bytes:
+                    if len(json_dumps(content)) > self.worker_config.content_max_bytes:
                         raise TooBigContentError(
                             "The computed response content exceeds the supported size in bytes"
                             f" ({self.worker_config.content_max_bytes})."

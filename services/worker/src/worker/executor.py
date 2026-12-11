@@ -12,7 +12,7 @@ from functools import partial
 from random import random
 from typing import Any, Optional, Union
 
-import orjson
+import meteorjson
 from filelock import FileLock
 from libcommon.dtos import JobInfo, Priority
 from libcommon.queue.jobs import Queue
@@ -210,13 +210,13 @@ class WorkerExecutor:
         with FileLock(f"{worker_state_file_path}.lock"):
             try:
                 with open(worker_state_file_path, "rb") as worker_state_f:
-                    worker_state = orjson.loads(worker_state_f.read())
+                    worker_state = meteorjson.loads(worker_state_f.read())
                     return WorkerState(
                         current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
                         results_saved=worker_state.get("results_saved", False),
                     )
-            except (orjson.JSONDecodeError, KeyError) as err:
+            except (meteorjson.JSONDecodeError, KeyError) as err:
                 raise BadWorkerState(f"Failed to read worker state at {worker_state_file_path}") from err
 
     def heartbeat(self) -> None:

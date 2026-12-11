@@ -19,7 +19,7 @@ from libcommon.utils import (
     inputs_to_string,
     is_image_url,
     is_streaming_manifest,
-    orjson_dumps,
+    json_dumps,
     raise_if_blocked,
     serialize_and_truncate,
     thread_map,
@@ -79,7 +79,7 @@ def test_raise_if_blocked(dataset: str, blocked: list[str], expectation: Any) ->
         raise_if_blocked(dataset=dataset, blocked_datasets=blocked)
 
 
-def test_orjson_dumps() -> None:
+def test_json_dumps() -> None:
     obj = {
         "int": 1,
         "bool": True,
@@ -91,7 +91,7 @@ def test_orjson_dumps() -> None:
         "non_string_key": {1: 20},
         "pd_timestmap": pd.Timestamp("2023-10-06"),
     }
-    serialized_obj = orjson_dumps(obj)
+    serialized_obj = json_dumps(obj)
     assert serialized_obj is not None
 
 

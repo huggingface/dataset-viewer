@@ -13,7 +13,7 @@ from typing import Optional
 from unittest.mock import Mock, patch
 from urllib.request import urlopen
 
-import orjson
+import meteorjson
 import pytest
 import pytz
 from filelock import FileLock
@@ -59,7 +59,7 @@ def get_job_info(prefix: str = "base") -> JobInfo:
 def write_worker_state(worker_state: WorkerState, worker_state_file_path: str) -> None:
     with FileLock(worker_state_file_path + ".lock"):
         with open(worker_state_file_path, "wb") as worker_state_f:
-            worker_state_f.write(orjson.dumps(worker_state))
+            worker_state_f.write(meteorjson.dumps(worker_state))
 
 
 def start_worker_loop() -> None:

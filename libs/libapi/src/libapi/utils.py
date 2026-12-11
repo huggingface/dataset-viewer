@@ -34,7 +34,7 @@ from libcommon.simple_cache import (
     get_response as get_cached_response,
 )
 from libcommon.storage_client import StorageClient
-from libcommon.utils import orjson_dumps
+from libcommon.utils import json_dumps
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -47,14 +47,14 @@ from libapi.exceptions import (
 from libapi.rows_utils import transform_rows
 
 
-class OrjsonResponse(JSONResponse):
+class MeteorjsonResponse(JSONResponse):
     def render(self, content: Any) -> bytes:
-        return orjson_dumps(content=content)
+        return json_dumps(content=content)
 
 
 def get_response(content: Any, status_code: int = 200, max_age: int = 0) -> Response:
     headers = {"Cache-Control": f"max-age={max_age}"} if max_age > 0 else {"Cache-Control": "no-store"}
-    return OrjsonResponse(content=content, status_code=status_code, headers=headers)
+    return MeteorjsonResponse(content=content, status_code=status_code, headers=headers)
 
 
 def get_json_response(
@@ -72,7 +72,7 @@ def get_json_response(
         headers["X-Error-Code"] = error_code
     if revision is not None:
         headers["X-Revision"] = revision
-    return OrjsonResponse(content=content, status_code=status_code.value, headers=headers)
+    return MeteorjsonResponse(content=content, status_code=status_code.value, headers=headers)
 
 
 # these headers are exposed to the client (browser)
