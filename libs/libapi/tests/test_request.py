@@ -13,6 +13,7 @@ from libapi.exceptions import InvalidParameterError, MissingRequiredParameterErr
 from libapi.request import (
     MAX_CALLER_HEADER_LENGTH,
     get_caller_debug_info,
+    get_request_client,
     get_request_ip,
     get_request_parameter,
     get_request_parameter_length,
@@ -111,6 +112,24 @@ def test_get_request_ip(build_request: Callable[..., Request]) -> None:
     # the forwarded headers are not used: they are set by the callers, when the peer address comes from the connection
     request = build_request(headers={"x-forwarded-for": HUB_IP}, client=("192.0.2.1", 555))
     assert get_request_ip(request) == "192.0.2.1"
+
+
+@pytest.mark.parametrize(
+    "forwarded_for,expected",
+    [
+        # CloudFront appends the caller, then the load balancer appends CloudFront: the caller can't forge them
+        ("198.51.100.1, 203.0.113.7", "198.51.100.1"),
+        ("192.0.2.66, 198.51.100.1, 203.0.113.7", "198.51.100.1"),
+        # through the internal load balancer only
+        ("198.51.100.1", "198.51.100.1"),
+        (None, "10.0.5.42"),
+    ],
+)
+def test_get_request_client(
+    build_request: Callable[..., Request], forwarded_for: Optional[str], expected: str
+) -> None:
+    headers = {"x-forwarded-for": forwarded_for} if forwarded_for else {}
+    assert get_request_client(build_request(headers=headers, client=("10.0.5.42", 555))) == expected
 
 
 def test_get_caller_debug_info(build_request: Callable[..., Request]) -> None:
