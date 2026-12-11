@@ -2,6 +2,7 @@
 # Copyright 2026 The HuggingFace Authors.
 
 import asyncio
+import json
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import patch
@@ -38,8 +39,8 @@ class FakeRowsIndex:
         return pa.table({"a": [offset]}).slice(0, length), []
 
 
-def request(split: str = "train", dataset: str = "ds") -> Request:
-    query = f"dataset={dataset}&config=default&split={split}&offset=0&length=1".encode()
+def request(split: str = "train", dataset: str = "ds", *, offset: int = 0, length: int = 1) -> Request:
+    query = f"dataset={dataset}&config=default&split={split}&offset={offset}&length={length}".encode()
     return Request({"type": "http", "method": "GET", "path": "/rows", "query_string": query, "headers": []})
 
 
@@ -60,6 +61,41 @@ def endpoint(tmp_path: Any, max_concurrent_queries: int = 8, **kwargs: Any) -> A
 
 async def no_auth_check(**_: Any) -> None:
     return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit_at", ["scan_size", "query"])
+async def test_resume_after_a_page_exceeds_the_scan_limit(tmp_path: Any, limit_at: str) -> None:
+    class MixedSizeRowsIndex(FakeRowsIndex):
+        num_rows_total = 115
+
+        async def scan_size(self, offset: int, length: int) -> int:
+            if limit_at == "scan_size" and offset == 100 and length > 10:
+                raise TooBigRows("Scan size limit exceeded")
+            return 1
+
+        async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+            if limit_at == "query" and offset == 100 and length > 10:
+                raise TooBigRows("Scan size limit exceeded")
+            return pa.table({"a": range(offset, min(offset + length, self.num_rows_total))}), []
+
+    with (
+        patch.object(rows, "RowsIndex", lambda **_: MixedSizeRowsIndex()),
+        patch.object(rows, "auth_check", no_auth_check),
+    ):
+        rows_endpoint = endpoint(tmp_path, max_concurrent_queries=1)
+        offset = 0
+        for expected_length, page_size in [(100, 100), (10, 10), (5, 100)]:
+            response = await rows_endpoint(request(offset=offset, length=100))
+            assert response.status_code == HTTPStatus.OK
+            page = json.loads(response.body)
+            assert page["num_rows_total"] == 115
+            assert page["num_rows_per_page"] == page_size
+            assert [(row["row_idx"], row["row"]["a"]) for row in page["rows"]] == [
+                (i, i) for i in range(offset, offset + expected_length)
+            ]
+            offset = page["rows"][-1]["row_idx"] + 1
+        assert offset == 115
 
 
 @pytest.mark.anyio
@@ -165,7 +201,8 @@ class TooBigScanRowsIndex(FakeRowsIndex):
 
 
 @pytest.mark.anyio
-async def test_a_scan_over_the_limit_does_not_wait_for_the_budget(tmp_path: Any) -> None:
+@pytest.mark.parametrize("length", [1, 100])
+async def test_a_scan_over_the_limit_does_not_wait_for_the_budget(tmp_path: Any, length: int) -> None:
     rows_index = FakeRowsIndex()
 
     def rows_index_of(split: str, **_: Any) -> FakeRowsIndex:
@@ -177,7 +214,9 @@ async def test_a_scan_over_the_limit_does_not_wait_for_the_budget(tmp_path: Any)
         patch.object(rows, "QUERY_SLOT_WAIT_SECONDS", 0.05),
     ):
         rows_endpoint = endpoint(tmp_path, max_concurrent_queries=1, max_age_long=120, max_age_short=10)
-        busy, too_big = await asyncio.gather(rows_endpoint(request()), rows_endpoint(request(split="too-big")))
+        busy, too_big = await asyncio.gather(
+            rows_endpoint(request()), rows_endpoint(request(split="too-big", length=length))
+        )
 
     assert busy.status_code == HTTPStatus.OK
     assert too_big.status_code == HTTPStatus.UNPROCESSABLE_ENTITY

@@ -32,6 +32,7 @@ from libapi.utils import (
     try_backfill_dataset_then_raise,
 )
 from libcommon.constants import CONFIG_PARQUET_METADATA_KIND
+from libcommon.dtos import PaginatedResponse
 from libcommon.exceptions import NotSupportedError
 from libcommon.parquet_utils import (
     EmptyParquetMetadataError,
@@ -59,6 +60,7 @@ MAX_USER_AGENT_LENGTH = 200
 PROBE_DATASETS = {"lhoestq/probe-rows-service"}
 # a request that waits longer for a query slot gives up before the load balancer does, and tells the client to retry
 QUERY_SLOT_WAIT_SECONDS = 20
+FALLBACK_PAGE_LENGTH = 10
 
 
 def create_rows_endpoint(
@@ -151,32 +153,44 @@ def create_rows_endpoint(
                     with StepProfiler(method="rows_endpoint", step="get row groups index"):
                         rows_index = get_rows_index(dataset=dataset, config=config, split=split)
                         revision = rows_index.revision
-                    with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
-                        scan_size = await rows_index.scan_size(offset=offset, length=length)
-                    query_bytes = max(scan_size, query_slot_bytes)
-                    async with arrow_budget.hold(query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS) as hold_at_least:
-                        with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
-                            with StepProfiler(method="rows_endpoint", step="query the rows"):
-                                # Some datasets have very long binary data that we truncate
-                                pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
-                            record_arrow_bytes(tracked, pa_table.nbytes)
-                            hold_at_least(pa_table.nbytes)
-                            with StepProfiler(method="rows_endpoint", step="transform to a list"):
-                                response = await create_response(
-                                    dataset=dataset,
-                                    revision=revision,
-                                    config=config,
-                                    split=split,
-                                    storage_client=cached_assets_storage_client,
-                                    hf_endpoint=hf_endpoint,
-                                    hf_token=hf_token,
-                                    pa_table=pa_table,
-                                    offset=offset,
-                                    features=rows_index.features,
-                                    partial=rows_index.partial,
-                                    num_rows_total=rows_index.num_rows_total,
-                                    truncated_columns=truncated_columns,
-                                )
+
+                    async def read_page(length: int) -> PaginatedResponse:
+                        with StepProfiler(method="rows_endpoint", step="get the size of the rows"):
+                            scan_size = await rows_index.scan_size(offset=offset, length=length)
+                        query_bytes = max(scan_size, query_slot_bytes)
+                        async with arrow_budget.hold(
+                            query_bytes, wait_seconds=QUERY_SLOT_WAIT_SECONDS
+                        ) as hold_at_least:
+                            with track_request(f"{dataset=} {config=} {split=} {offset=} {length=}") as tracked:
+                                with StepProfiler(method="rows_endpoint", step="query the rows"):
+                                    # Some datasets have very long binary data that we truncate
+                                    pa_table, truncated_columns = await rows_index.query(offset=offset, length=length)
+                                record_arrow_bytes(tracked, pa_table.nbytes)
+                                hold_at_least(pa_table.nbytes)
+                                with StepProfiler(method="rows_endpoint", step="transform to a list"):
+                                    return await create_response(
+                                        dataset=dataset,
+                                        revision=rows_index.revision,
+                                        config=config,
+                                        split=split,
+                                        storage_client=cached_assets_storage_client,
+                                        hf_endpoint=hf_endpoint,
+                                        hf_token=hf_token,
+                                        pa_table=pa_table,
+                                        offset=offset,
+                                        features=rows_index.features,
+                                        partial=rows_index.partial,
+                                        num_rows_total=rows_index.num_rows_total,
+                                        truncated_columns=truncated_columns,
+                                    )
+
+                    try:
+                        response = await read_page(length)
+                    except TooBigRows:
+                        if length <= FALLBACK_PAGE_LENGTH:
+                            raise
+                        response = await read_page(FALLBACK_PAGE_LENGTH)
+                        response["num_rows_per_page"] = FALLBACK_PAGE_LENGTH
                 except TooBigRows as err:
                     raise TooBigContentError(str(err)) from None
                 except EmptyParquetMetadataError:
