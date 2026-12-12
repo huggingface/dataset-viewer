@@ -2,25 +2,33 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import datetime
+import ssl
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import nullcontext as does_not_raise
+from pathlib import Path
 from typing import Any, Optional
 
+import anyio
 import jwt
 import pytest
 import werkzeug.wrappers
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from pytest_httpserver import HTTPServer
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from werkzeug.wrappers import Request as WerkzeugRequest
 from werkzeug.wrappers import Response as WerkzeugResponse
 
-from libapi.authentication import auth_check
+from libapi.authentication import auth_check, get_auth_kind
 from libapi.exceptions import (
     AuthCheckHubRequestError,
     ExternalAuthenticatedError,
     ExternalUnauthenticatedError,
+    JWTInvalidClaimIss,
     RenamedDatasetError,
 )
 
@@ -182,7 +190,12 @@ def create_request(headers: Mapping[str, str]) -> Request:
 
 def get_jwt(dataset: str) -> str:
     return jwt.encode(
-        {"sub": f"/datasets/{dataset}", "permissions": {"repo.content.read": read_ok}, "exp": exp_ok},
+        {
+            "iss": "https://huggingface.co",
+            "sub": f"/datasets/{dataset}",
+            "permissions": {"repo.content.read": read_ok},
+            "exp": exp_ok,
+        },
         private_key,
         algorithm=algorithm_rs256,
     )
@@ -205,6 +218,7 @@ async def assert_auth_headers(
             request=create_request(headers=headers),
             hf_jwt_public_keys=[public_key],
             hf_jwt_algorithm=algorithm_rs256,
+            hf_jwt_issuers=["https://huggingface.co"],
         )
 
 
@@ -342,3 +356,97 @@ async def test_external_auth_service_dataset_public_renamed(
     expectation: Any,
 ) -> None:
     await assert_auth_headers(httpserver, hf_endpoint, hf_auth_path, dataset_public_renamed, headers, expectation)
+
+
+@pytest.mark.parametrize(
+    "headers,expected_auth_kind",
+    [
+        ({}, "none"),
+        ({"Cookie": cookie_is_not_supported_anymore}, "none"),
+        ({"Authorization": f"Bearer hf_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer api_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer api_org_{api_token_ok}"}, "hf_token"),
+        ({"Authorization": f"Bearer jwt:{get_jwt(dataset_public)}"}, "jwt"),
+        ({"X-Api-Key": get_jwt(dataset_public)}, "jwt"),
+        ({"Authorization": f"Bearer {api_token_ok}"}, "other"),
+        ({"Authorization": "Basic dXNlcjpwYXNz"}, "other"),
+    ],
+)
+def test_get_auth_kind(headers: Mapping[str, str], expected_auth_kind: str) -> None:
+    assert get_auth_kind(create_request(headers)) == expected_auth_kind
+
+
+async def test_jwt_with_unknown_issuer() -> None:
+    token = jwt.encode(
+        {
+            "iss": "https://other.example.com",
+            "sub": f"/datasets/{dataset_protected_with_access}",
+            "permissions": {"repo.content.read": read_ok},
+            "exp": exp_ok,
+        },
+        private_key,
+        algorithm=algorithm_rs256,
+    )
+    with pytest.raises(JWTInvalidClaimIss):
+        await auth_check(
+            dataset_protected_with_access,
+            request=create_request(headers={"X-Api-Key": token}),
+            hf_jwt_public_keys=[public_key],
+            hf_jwt_algorithm=algorithm_rs256,
+            hf_jwt_issuers=["https://huggingface.co"],
+        )
+
+
+@pytest.fixture
+def https_server(tmp_path: Path) -> Iterator[tuple[HTTPServer, str]]:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    certificate_path = tmp_path / "certificate.pem"
+    key_path = tmp_path / "key.pem"
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(certificate_path, key_path)
+    server = HTTPServer(host="localhost", ssl_context=server_context)
+    server.start()
+    try:
+        yield server, str(certificate_path)
+    finally:
+        server.clear()
+        server.stop()
+
+
+async def test_auth_check_does_not_wait_for_the_worker_threads(
+    https_server: tuple[HTTPServer, str], hf_auth_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, certificate_path = https_server
+    monkeypatch.setattr(
+        "libapi.authentication.AUTH_CHECK_SSL_CONTEXT", ssl.create_default_context(cafile=certificate_path)
+    )
+    dataset = "dataset"
+    server.expect_request(hf_auth_path % dataset).respond_with_data(status=200)
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    borrowers = [object() for _ in range(int(limiter.total_tokens))]
+    for borrower in borrowers:
+        limiter.acquire_on_behalf_of_nowait(borrower)
+    try:
+        with anyio.fail_after(5):
+            assert await auth_check(dataset, external_auth_url=server.url_for(hf_auth_path), hf_timeout_seconds=2)
+    finally:
+        for borrower in borrowers:
+            limiter.release_on_behalf_of(borrower)

@@ -3,15 +3,15 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Optional
 
-import httpx
+import httpx2 as httpx
 import pytest
 import pytest_asyncio
 import uvicorn
-from httpx_sse import aconnect_sse
 from libcommon.resources import CacheMongoResource
 from libcommon.simple_cache import delete_response, upsert_response
 from starlette.applications import Starlette
@@ -26,24 +26,43 @@ REVISION_NAME = "revision"
 
 
 @pytest_asyncio.fixture(scope="function")
-async def app_test(app_config: AppConfig) -> AsyncGenerator[Starlette, None]:
-    app = create_app_with_config(app_config)
-    config = uvicorn.Config(app=app, port=5555, log_level="warning", loop="asyncio")  # event_loop)
+async def app_test(app_config: AppConfig) -> Starlette:
+    # created before cache_mongo_resource: creating the app closes the mongoengine connection of the cache
+    return create_app_with_config(app_config)
 
-    server = UvicornServer(config)
+
+TIMEOUT = 0.5
+# a slow runner can take seconds to publish the first change: wait for each expected event that long
+EVENT_TIMEOUT = 10
+
+
+@asynccontextmanager
+async def serve(app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
+    # the server starts once the watcher follows the cache: the changes made after that are published
+    server = UvicornServer(uvicorn.Config(app=app, port=5555, log_level="warning", loop="asyncio"))
     await server.start()
     try:
-        yield app
+        async with httpx.AsyncClient(base_url=APP_HOST, timeout=EVENT_TIMEOUT) as client:
+            yield client
     finally:
         await server.shutdown()
 
 
-TIMEOUT = 0.5
+@pytest_asyncio.fixture(scope="function")
+async def client(
+    app_test: Starlette, cache_mongo_resource: CacheMongoResource
+) -> AsyncGenerator[httpx.AsyncClient, None]:
+    async with serve(app_test) as client:
+        yield client
 
 
 @pytest_asyncio.fixture(scope="function")
-async def client(app_test: Starlette) -> AsyncGenerator[httpx.AsyncClient, None]:
-    async with httpx.AsyncClient(base_url=APP_HOST, timeout=TIMEOUT) as client:
+async def client_on_initial_hub_cache(
+    app_test: Starlette, cache_mongo_resource: CacheMongoResource
+) -> AsyncGenerator[httpx.AsyncClient, None]:
+    # written before the watcher starts, so that only the initialization (?all=true) sends this content
+    init_hub_cache()
+    async with serve(app_test) as client:
         yield client
 
 
@@ -335,37 +354,37 @@ UPDATE_ONLY_AFTER_INIT_EVENTS: EventsList = [
 INIT_AND_UPDATE_EVENTS: EventsList = INIT_ONLY_EVENTS + UPDATE_ONLY_AFTER_INIT_EVENTS
 
 
-async def check(client: httpx.AsyncClient, url: str, expected_events: EventsList) -> None:
-    async with aconnect_sse(client, url) as event_source:
-        event_iter = event_source.aiter_sse()
-        i = 0
-        while True:
-            try:
-                event = await event_iter.__anext__()
-                # event = await anext(event_iter)
-                # ^ only available in 3.10
+async def check(
+    client: httpx.AsyncClient,
+    url: str,
+    expected_events: EventsList,
+    update: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
+    num_events_before_update: int = 0,
+) -> None:
+    async with client.sse(url) as event_source:
+        # the endpoint subscribes to the changes before it sends the response headers
+        update_task: Optional[asyncio.Task[None]] = None
+        try:
+            event_iter = aiter(event_source)
+            for i, expected_event in enumerate(expected_events):
+                if update and i == num_events_before_update:
+                    update_task = asyncio.create_task(update())
+                event = await asyncio.wait_for(anext(event_iter), timeout=EVENT_TIMEOUT)
                 assert event.event == "message", event.data
-                assert event.data == json.dumps(expected_events[i])
-                i += 1
-            except httpx.ReadTimeout:
-                break
-    assert i == len(expected_events)
+                assert event.data == json.dumps(expected_event)
+            if update_task:
+                await update_task
+            with pytest.raises(TimeoutError):
+                extra_event = await asyncio.wait_for(anext(event_iter), timeout=TIMEOUT)
+                raise AssertionError(f"unexpected event: {extra_event.data}")
+        finally:
+            if update_task:
+                update_task.cancel()
 
 
 @pytest.mark.asyncio
-async def test_hub_cache_only_updates(
-    client: httpx.AsyncClient,
-    cache_mongo_resource: CacheMongoResource,
-) -> None:
-    update_task = asyncio.create_task(update_hub_cache())
-
-    try:
-        await check(client, f"{APP_HOST}/sse/hub-cache", UPDATE_ONLY_EVENTS)
-    except Exception as err:
-        update_task.cancel()
-        raise err
-    else:
-        await update_task
+async def test_hub_cache_only_updates(client: httpx.AsyncClient) -> None:
+    await check(client, f"{APP_HOST}/sse/hub-cache", UPDATE_ONLY_EVENTS, update=update_hub_cache)
 
 
 @pytest.mark.parametrize(
@@ -378,13 +397,11 @@ async def test_hub_cache_only_updates(
 )
 @pytest.mark.asyncio
 async def test_hub_cache_only_initialization(
-    client: httpx.AsyncClient,
-    cache_mongo_resource: CacheMongoResource,
+    client_on_initial_hub_cache: httpx.AsyncClient,
     all: str,
     expected_events: EventsList,
 ) -> None:
-    init_hub_cache()
-    await check(client, f"{APP_HOST}/sse/hub-cache{all}", expected_events)
+    await check(client_on_initial_hub_cache, f"{APP_HOST}/sse/hub-cache{all}", expected_events)
 
 
 @pytest.mark.parametrize(
@@ -397,18 +414,15 @@ async def test_hub_cache_only_initialization(
 )
 @pytest.mark.asyncio
 async def test_hub_cache_initialization_and_updates(
-    client: httpx.AsyncClient,
-    cache_mongo_resource: CacheMongoResource,
+    client_on_initial_hub_cache: httpx.AsyncClient,
     all: str,
     expected_events: EventsList,
 ) -> None:
-    init_hub_cache()
-    update_task = asyncio.create_task(update_hub_cache())
-    # ^ We are not testing concurrency between the loop on the initial content and the loop on the updates
-    try:
-        await check(client, f"{APP_HOST}/sse/hub-cache{all}", expected_events)
-    except Exception as err:
-        update_task.cancel()
-        raise err
-    else:
-        await update_task
+    # the updates start once the initial content is sent: the two loops are not tested concurrently
+    await check(
+        client_on_initial_hub_cache,
+        f"{APP_HOST}/sse/hub-cache{all}",
+        expected_events,
+        update=update_hub_cache,
+        num_events_before_update=len(INIT_ONLY_EVENTS) if all == "?all=true" else 0,
+    )

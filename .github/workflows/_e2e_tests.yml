@@ -25,17 +25,33 @@ jobs:
       run:
         shell: bash
         working-directory: e2e
-    runs-on: "ubuntu-latest"
+    runs-on: "ubuntu-24.04"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Assume the AWS role that writes the test fixtures
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
         with:
           role-to-assume: arn:aws:iam::707930574880:role/dataset-viewer-e2e
           aws-region: us-east-1
-      - name: Build and launch the services (no cache)
+      - name: Get the apt snapshot of the week
+        id: week
+        run: echo "apt_snapshot=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Use the containerd image store
+        # the default docker builder reads the registry build cache that the CD pushes only with this store, and it
+        # loads the images in place: with a docker-container builder, exporting the 7 images took about 4 minutes
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6  # v5.7.0
+        with:
+          daemon-config: |
+            {
+              "features": {
+                "containerd-snapshotter": true
+              }
+            }
+      - name: Build and launch the services
         env:
+          # same value as the CD (see APT_SNAPSHOT in the Dockerfile), or the apt layer misses the cache
+          APT_SNAPSHOT: ${{ steps.week.outputs.apt_snapshot }}
           ADMIN_UVICORN_NUM_WORKERS: "1"
           ADMIN_UVICORN_PORT: "8081"
           API_HF_JWT_ALGORITHM: "EdDSA"
@@ -84,7 +100,7 @@ jobs:
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }}
       - name: Use Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.python-version }}
           cache: "poetry"

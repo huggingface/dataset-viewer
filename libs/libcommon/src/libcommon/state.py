@@ -13,6 +13,7 @@ from libcommon.constants import (
     DATASET_CONFIG_NAMES_KIND,
     MAX_FAILED_RUNS_PER_ERROR_CODE,
 )
+from libcommon.dtos import Status
 from libcommon.processing_graph import Artifact, ProcessingGraph
 from libcommon.prometheus import StepProfiler
 from libcommon.simple_cache import CacheEntryMetadata, fetch_names
@@ -45,6 +46,7 @@ class JobState:
     # contains at most one row (but the logic does not depend on it):
     valid_pending_jobs_df: pd.DataFrame = field(init=False)
     is_in_process: bool = field(init=False)
+    is_started: bool = field(init=False)
 
     pending_jobs_df: InitVar[pd.DataFrame]
 
@@ -56,6 +58,8 @@ class JobState:
         )
         # ^ only keep the first valid job, if any, in order of priority
         self.is_in_process = not self.valid_pending_jobs_df.empty
+        # a started job is sorted first
+        self.is_started = self.is_in_process and self.valid_pending_jobs_df["status"].iloc[0] == Status.STARTED.value
 
 
 @dataclass
@@ -91,6 +95,7 @@ class CacheState:
                 updated_at=entry["updated_at"],
                 progress=entry["progress"],
                 failed_runs=entry["failed_runs"],
+                min_difficulty=None if pd.isna(entry["min_difficulty"]) else int(entry["min_difficulty"]),
             )
 
         """Whether the cache entry exists."""

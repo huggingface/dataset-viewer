@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import signal
+import subprocess  # nosec
 import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -11,25 +12,27 @@ from functools import partial
 from random import random
 from typing import Any, Optional, Union
 
-import orjson
+import meteorjson
 from filelock import FileLock
+from libcommon.dtos import JobInfo, Priority
 from libcommon.queue.jobs import Queue
 from libcommon.utils import get_datetime, get_duration
 from mirakuru import OutputExecutor, ProcessExitedWithError, TCPExecutor
 
-from worker import start_web_app, start_worker_loop
 from worker.config import AppConfig, UvicornConfig
 from worker.job_manager import JobManager
-from worker.job_runner_factory import JobRunnerFactory
-from worker.loop import WorkerState
+from worker.shared import WorkerState, get_max_job_duration_seconds, is_transient_mongo_error
 
-START_WORKER_LOOP_PATH = start_worker_loop.__file__
-START_WEB_APP_PATH = start_web_app.__file__
+START_WORKER_LOOP_PATH = os.path.join(os.path.dirname(__file__), "start_worker_loop.py")
+START_WEB_APP_PATH = os.path.join(os.path.dirname(__file__), "start_web_app.py")
 
 # Seconds to wait for the web app to accept connections. It has to cover a cold start on a
 # CPU-throttled worker, where the imports alone can take tens of seconds: timing out here
 # exits the container, so a value that is too low turns a slow start into a crash loop.
 WEB_APP_STARTUP_TIMEOUT_SECONDS = 60
+# When the jobs run in a child process, the loop kills a long job itself and goes on with the next one. The executor
+# stops the whole loop only if the job is still running after this margin: the loop is stuck.
+STUCK_LOOP_MARGIN_SECONDS = 10 * 60
 
 
 async def every(
@@ -40,7 +43,14 @@ async def every(
     **kwargs: Any,
 ) -> None:
     while True:
-        out = func(*args, **kwargs)
+        try:
+            out = func(*args, **kwargs)
+        except Exception as err:
+            # an error ends the task for good, and the executor would stop killing the stuck and long jobs
+            if not is_transient_mongo_error(err):
+                raise
+            logging.warning(f"{func.__name__} failed while the database is not available: {err}")
+            out = None
         if stop_on is not None and out == stop_on:
             break
         delay = (
@@ -55,10 +65,33 @@ class BadWorkerState(RuntimeError):
     pass
 
 
+def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
+    return None if value is None else datetime.fromisoformat(value)
+
+
+def _parse_job_info(job_info: Optional[dict[str, Any]]) -> Optional[JobInfo]:
+    """Give back the types of the job info that the loop wrote as JSON: the job manager computes durations from the
+    dates of the job, and the queue compares its priority."""
+    if job_info is None:
+        return None
+    parsed = JobInfo(
+        job_id=job_info["job_id"],
+        type=job_info["type"],
+        params=job_info["params"],
+        priority=Priority(job_info["priority"]),
+        difficulty=job_info["difficulty"],
+        started_at=_parse_datetime(job_info["started_at"]),
+    )
+    if "created_at" in job_info:
+        parsed["created_at"] = _parse_datetime(job_info["created_at"])
+    if "first_job_created_at" in job_info:
+        parsed["first_job_created_at"] = _parse_datetime(job_info["first_job_created_at"])
+    return parsed
+
+
 class WorkerExecutor:
-    def __init__(self, app_config: AppConfig, job_runner_factory: JobRunnerFactory, state_file_path: str) -> None:
+    def __init__(self, app_config: AppConfig, state_file_path: str) -> None:
         self.app_config = app_config
-        self.job_runner_factory = job_runner_factory
         self.state_file_path = state_file_path
 
         max_missing_heartbeats = self.app_config.worker.max_missing_heartbeats
@@ -95,6 +128,9 @@ class WorkerExecutor:
             host=uvicorn_config.hostname,
             port=uvicorn_config.port,
             timeout=WEB_APP_STARTUP_TIMEOUT_SECONDS,
+            # mirakuru pipes stdout by default and nothing reads that pipe, so uvicorn's access log
+            # fills it and blocks the web app. Errors still reach stderr.
+            stdout=subprocess.DEVNULL,
         )
 
     def start(self) -> None:
@@ -147,15 +183,16 @@ class WorkerExecutor:
     def sigterm_stop(self, web_app_executor: TCPExecutor) -> None:
         logging.error("Executor received SIGTERM")
         logging.error("Web app was not running" if not self.is_webapp_alive(web_app_executor) else "Reason unknown")
+        # The worker loop runs in its own session and never gets the SIGTERM: the "sigterm" file stops it before its
+        # next job, also when it is idle, else it would start a job that the SIGKILL interrupts.
+        with open(os.path.join(os.path.dirname(self.state_file_path), "sigterm"), "wb"):
+            pass
         # Mark the current job as terminated so kill_stuck_jobs() can identify SIGTERM-caused crashes
-        # and notify the worker loop process that sigterm was received so it can stop with a "sigterm" file
         worker_state = self.get_state()
         if worker_state and worker_state["current_job_info"]:
             job_id = worker_state["current_job_info"]["job_id"]
             try:
                 Queue().set_terminated(job_id=job_id)
-                with open(os.path.join(os.path.dirname(self.state_file_path), "sigterm"), "wb"):
-                    pass
                 logging.info("Marked job %s as terminated (SIGTERM received).", job_id)
             except Exception as error:
                 logging.warning("Failed to mark job %s as terminated: %s", job_id, error)
@@ -173,12 +210,13 @@ class WorkerExecutor:
         with FileLock(f"{worker_state_file_path}.lock"):
             try:
                 with open(worker_state_file_path, "rb") as worker_state_f:
-                    worker_state = orjson.loads(worker_state_f.read())
+                    worker_state = meteorjson.loads(worker_state_f.read())
                     return WorkerState(
-                        current_job_info=worker_state.get("current_job_info"),
+                        current_job_info=_parse_job_info(worker_state.get("current_job_info")),
                         last_updated=datetime.fromisoformat(worker_state["last_updated"]),
+                        results_saved=worker_state.get("results_saved", False),
                     )
-            except (orjson.JSONDecodeError, KeyError) as err:
+            except (meteorjson.JSONDecodeError, KeyError) as err:
                 raise BadWorkerState(f"Failed to read worker state at {worker_state_file_path}") from err
 
     def heartbeat(self) -> None:
@@ -197,15 +235,13 @@ class WorkerExecutor:
         queue = Queue()
         stuck = queue.get_stuck_jobs(max_seconds_without_heartbeat=self.max_seconds_without_heartbeat_for_zombies)
         for job_info, reason in stuck:
-            job_runner = self.job_runner_factory.create_job_runner(job_info)
-            job_manager = JobManager(job_info=job_info, app_config=self.app_config, job_runner=job_runner)
+            job_manager = JobManager(job_info=job_info, app_config=self.app_config)
             if reason == "terminated":
-                message = (
-                    "Job has been terminated due to a temporary spike in resource usage and may be restarted later."
-                )
+                job_manager.set_terminated()
             else:
-                message = "Job manager crashed while running this job (missing heartbeats)."
-            job_manager.set_stuck(message=message, reason=reason)
+                job_manager.set_stuck(
+                    message="Job manager crashed while running this job (missing heartbeats).", reason=reason
+                )
             logging.info(f"Killing {reason} job. Job info = {job_info}")
 
     def kill_long_job(self, worker_loop_executor: OutputExecutor) -> None:
@@ -213,21 +249,29 @@ class WorkerExecutor:
         if worker_state and worker_state["current_job_info"]:
             long_job = worker_state["current_job_info"]
             last_updated = worker_state["last_updated"]
-            coefficient = 10 if long_job["params"]["dataset"] == "cerebras/SlimPajama-627B" else 1
-            if last_updated + timedelta(seconds=coefficient * self.max_job_duration_seconds) <= get_datetime():
+            max_duration_seconds = get_max_job_duration_seconds(long_job, self.max_job_duration_seconds)
+            if self.app_config.worker.kill_job_memory_pct > 0:
+                max_duration_seconds += STUCK_LOOP_MARGIN_SECONDS
+            if last_updated + timedelta(seconds=max_duration_seconds) <= get_datetime():
                 _duration_seconds = int(get_duration(last_updated))
                 logging.warning(
                     f"Job {long_job} exceeded maximum duration of"
-                    f" {self.max_job_duration_seconds} seconds ({_duration_seconds} seconds)."
+                    f" {max_duration_seconds} seconds ({_duration_seconds} seconds)."
                 )
                 try:
                     worker_loop_executor.stop()  # raises an error if the worker returned exit code 1
                 finally:
-                    logging.info(f"Killing a long job. Job info = {long_job}")
-                    job_runner = self.job_runner_factory.create_job_runner(long_job)
-                    job_manager = JobManager(job_info=long_job, app_config=self.app_config, job_runner=job_runner)
-                    message = "Job manager was killed while running this job (job exceeded maximum duration)."
-                    job_manager.set_exceeded_maximum_duration(message=message)
+                    job_manager = JobManager(job_info=long_job, app_config=self.app_config)
+                    # the loop can be killed after the job saved its result (eg. in finish_job), or the state can be
+                    # older than the end of the job: the result must not be overwritten with an error
+                    if Queue().get_started_job_priority(job_id=long_job["job_id"]) is None:
+                        logging.info(f"The long job is not started anymore. Job info = {long_job}")
+                    elif worker_state.get("results_saved"):
+                        logging.info(f"Finishing a long job that saved its result. Job info = {long_job}")
+                        job_manager.finish()
+                    else:
+                        logging.info(f"Killing a long job. Job info = {long_job}")
+                        job_manager.set_exceeded_maximum_duration()
 
     def _is_executor_alive(self, executor: Union[OutputExecutor, TCPExecutor], name: str) -> bool:
         """raise an error if the executor crashed"""

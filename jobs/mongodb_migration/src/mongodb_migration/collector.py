@@ -99,6 +99,21 @@ from mongodb_migration.migrations._20240731143600_queue_add_dataset_status_to_qu
 from mongodb_migration.migrations._20261013120000_queue_add_worker_size_to_jobs import (
     MigrationQueueAddWorkerSizeToJobs,
 )
+from mongodb_migration.migrations._20261125160000_cache_add_min_difficulty_index import (
+    MigrationCacheAddMinDifficultyIndex,
+)
+from mongodb_migration.migrations._20261126120000_queue_add_started_job_unicity_index import (
+    MigrationQueueAddStartedJobUnicityIndex,
+)
+from mongodb_migration.migrations._20261130120000_queue_add_next_waiting_preview_job_index import (
+    MigrationQueueAddNextWaitingPreviewJobIndex,
+)
+from mongodb_migration.migrations._20261206150000_cache_retry_network_errors_of_parquet_conversion import (
+    MigrationCacheRetryNetworkErrorsOfParquetConversion,
+)
+from mongodb_migration.migrations._20261207090000_cache_reclassify_quota_and_transient_errors import (
+    MigrationCacheReclassifyQuotaAndTransientErrors,
+)
 from mongodb_migration.renaming_migrations import (
     CacheRenamingMigration,
     QueueRenamingMigration,
@@ -423,5 +438,21 @@ class MigrationsCollector:
             ),
             MigrationQueueAddWorkerSizeToJobs(
                 version="20261013120000", description="add 'worker_size' field and index to the jobs"
+            ),
+            MigrationCacheAddMinDifficultyIndex(
+                version="20261125160000", description="add the 'min_difficulty' partial index to the cache"
+            ),
+            MigrationQueueAddStartedJobUnicityIndex(
+                version="20261126120000", description="add the unique index on the started jobs of the queue"
+            ),
+            MigrationQueueAddNextWaitingPreviewJobIndex(
+                version="20261130120000", description="add the index of the next waiting preview job to the queue"
+            ),
+            MigrationCacheRetryNetworkErrorsOfParquetConversion(
+                version="20261206150000", description="retry the network errors of the parquet conversion"
+            ),
+            MigrationCacheReclassifyQuotaAndTransientErrors(
+                version="20261207090000",
+                description="set the storage quota errors as not retried, and retry the transient errors",
             ),
         ]

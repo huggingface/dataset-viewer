@@ -1,17 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Optional
 from unittest.mock import patch
 
 import pytest
 import pytz
+from pymongo.collection import Collection
+from pymongo.database import Database
 
-from libcommon.constants import QUEUE_TTL_SECONDS
-from libcommon.dtos import Priority, Status, WorkerSize
+from libcommon.constants import QUEUE_STARTED_JOB_UNICITY_INDEX_NAME, QUEUE_TTL_SECONDS
+from libcommon.dtos import JobInfo, Priority, Status, WorkerSize
 from libcommon.queue.dataset_blockages import DATASET_STATUS_NORMAL, block_dataset
-from libcommon.queue.jobs import EmptyQueueError, JobDocument, Queue
+from libcommon.queue.jobs import (
+    FAIRNESS_CACHE_TTL_SECONDS,
+    AlreadyStartedJobError,
+    EmptyQueueError,
+    JobDocument,
+    JobDoesNotExistError,
+    NoWaitingJobError,
+    Queue,
+)
+from libcommon.queue.lock import Lock
 from libcommon.queue.metrics import JobTotalMetricDocument, WorkerSizeJobsCountDocument
 from libcommon.queue.past_jobs import JOB_DURATION_MIN_SECONDS, PastJobDocument
 from libcommon.resources import QueueMongoResource
@@ -30,6 +42,10 @@ def assert_metric_jobs_per_worker(worker_size: str, jobs_count: int) -> None:
     metric = WorkerSizeJobsCountDocument.objects(worker_size=worker_size).first()
     assert metric is not None, metric
     assert metric.jobs_count == jobs_count, metric.jobs_count
+
+
+def get_metrics_per_worker() -> dict[str, int]:
+    return {metric.worker_size.value: metric.jobs_count for metric in WorkerSizeJobsCountDocument.objects()}
 
 
 def assert_past_jobs_number(count: int) -> None:
@@ -233,6 +249,240 @@ def test_delete_waiting_jobs_by_job_id_blocked() -> None:
     assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
     assert queue.delete_waiting_jobs_by_job_id(job_ids=[job.info()["job_id"]]) == 1
     assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+
+
+def test_update_job_priority() -> None:
+    test_type = "test_type"
+    test_difficulty = 50
+    queue = Queue()
+    job = queue.add_job(
+        job_type=test_type, dataset="test_dataset", revision="test_revision", difficulty=test_difficulty
+    )
+    job_id = job.info()["job_id"]
+    assert job.priority == Priority.LOW
+
+    updated_job = queue.update_job(job_id=job_id, priority=Priority.HIGH)
+    assert updated_job.priority == Priority.HIGH
+    assert JobDocument.get(job_id).priority == Priority.HIGH
+    # the other fields are left untouched
+    assert updated_job.dataset == "test_dataset"
+    assert updated_job.status == Status.WAITING
+    assert updated_job.difficulty == test_difficulty
+    # a change of priority does not change the metrics
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.WAITING, total=1)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=1)
+    # the job is still the one that gets started
+    assert queue.start_job()["job_id"] == job_id
+
+
+def test_promote_jobs() -> None:
+    queue = Queue()
+    preview_type, other_type = "preview_type", "other_type"
+    dataset, revision = "dataset", "revision"
+
+    def add_job(job_type: str, dataset: str, priority: Priority, config: str) -> str:
+        job = queue.add_job(
+            job_type=job_type,
+            dataset=dataset,
+            revision=revision,
+            config=config,
+            split=None,
+            difficulty=50,
+            priority=priority,
+        )
+        return job.info()["job_id"]
+
+    older_normal = add_job(preview_type, "other_dataset", Priority.NORMAL, "config")
+    older_other_type = add_job(other_type, dataset, Priority.NORMAL, "config")
+    started = add_job(preview_type, dataset, Priority.NORMAL, "started")
+    JobDocument.objects(pk=started).update(status=Status.STARTED)
+    normal = add_job(preview_type, dataset, Priority.NORMAL, "normal")
+    low = add_job(preview_type, dataset, Priority.LOW, "low")
+    metrics_before = get_metrics_per_worker()
+
+    assert queue.promote_jobs(dataset=dataset, job_types=[preview_type]) == 3
+
+    priorities = {str(job.pk): job.priority for job in JobDocument.objects()}
+    assert priorities == {
+        older_normal: Priority.NORMAL,
+        older_other_type: Priority.NORMAL,
+        started: Priority.HIGH,
+        normal: Priority.HIGH,
+        low: Priority.HIGH,
+    }
+    assert get_metrics_per_worker() == metrics_before
+    # the promoted waiting jobs are started before the older NORMAL jobs
+    assert {queue.start_job()["job_id"], queue.start_job()["job_id"]} == {normal, low}
+    # nothing left to promote
+    assert queue.promote_jobs(dataset=dataset, job_types=[preview_type]) == 0
+
+
+def test_promote_jobs_of_a_config_to_normal() -> None:
+    queue = Queue()
+    job_type, dataset = "job_type", "dataset"
+
+    def add_job(config: str, priority: Priority, split: Optional[str] = None) -> str:
+        job = queue.add_job(
+            job_type=job_type,
+            dataset=dataset,
+            revision="revision",
+            config=config,
+            split=split,
+            difficulty=50,
+            priority=priority,
+        )
+        return job.info()["job_id"]
+
+    low = add_job("config", Priority.LOW)
+    split = add_job("config", Priority.LOW, split="split")
+    other_split = add_job("config", Priority.LOW, split="other_split")
+    other_config = add_job("other_config", Priority.LOW)
+    high = add_job("high", Priority.HIGH)
+
+    assert (
+        queue.promote_jobs(
+            dataset=dataset, job_types=[job_type], config="config", split="split", priority=Priority.NORMAL
+        )
+        == 2
+    )
+    assert queue.promote_jobs(dataset=dataset, job_types=[job_type], config="high", priority=Priority.NORMAL) == 0
+
+    priorities = {str(job.pk): job.priority for job in JobDocument.objects()}
+    assert priorities == {
+        low: Priority.NORMAL,
+        split: Priority.NORMAL,
+        other_split: Priority.LOW,
+        other_config: Priority.LOW,
+        high: Priority.HIGH,
+    }
+
+
+def test_update_job_difficulty() -> None:
+    test_type = "test_type"
+    queue = Queue()
+    job = queue.add_job(job_type=test_type, dataset="test_dataset", revision="test_revision", difficulty=50)
+    job_id = job.info()["job_id"]
+    assert job.difficulty == 50
+    assert job.worker_size == WorkerSize.medium
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=1)
+
+    updated_job = queue.update_job(job_id=job_id, difficulty=80)
+    assert updated_job.difficulty == 80
+    assert updated_job.priority == Priority.LOW
+    # the worker size is derived from the difficulty: it has been updated, in the document and in the metrics
+    assert updated_job.worker_size == WorkerSize.heavy
+    assert JobDocument.get(job_id).worker_size == WorkerSize.heavy
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.heavy, jobs_count=1)
+
+    # the metrics of the worker sizes only count the waiting jobs: a started job does not move anymore
+    queue.start_job()
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.heavy, jobs_count=0)
+    updated_job = queue.update_job(job_id=job_id, difficulty=10)
+    assert updated_job.status == Status.STARTED
+    assert updated_job.difficulty == 10
+    assert updated_job.worker_size == WorkerSize.light
+    assert JobDocument.get(job_id).worker_size == WorkerSize.light
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.heavy, jobs_count=0)
+    assert all(metric.jobs_count >= 0 for metric in WorkerSizeJobsCountDocument.objects())
+
+
+def test_update_job_difficulty_of_blocked_dataset() -> None:
+    # the jobs of the blocked datasets are not counted in the worker size metrics (see increase_metric), so
+    # updating the difficulty of such a job leaves the metrics untouched
+    queue = Queue()
+    block_dataset("blocked_dataset")
+    job = queue.add_job(
+        job_type="test_type",
+        dataset="blocked_dataset",
+        revision="test_revision",
+        config="config",
+        split=None,
+        difficulty=50,
+    )
+    metrics_before = get_metrics_per_worker()
+
+    updated_job = queue.update_job(job_id=job.info()["job_id"], difficulty=80)
+    assert updated_job.status == Status.WAITING
+    assert updated_job.difficulty == 80
+    assert updated_job.worker_size == WorkerSize.heavy
+    assert get_metrics_per_worker() == metrics_before
+
+
+def test_update_job_does_nothing_if_no_change() -> None:
+    test_type = "test_type"
+    test_difficulty = 50
+    queue = Queue()
+    job = queue.add_job(
+        job_type=test_type, dataset="test_dataset", revision="test_revision", difficulty=test_difficulty
+    )
+    updated_job = queue.update_job(job_id=job.info()["job_id"], priority=Priority.LOW, difficulty=test_difficulty)
+    assert updated_job.priority == Priority.LOW
+    assert updated_job.difficulty == test_difficulty
+    assert updated_job.status == Status.WAITING
+    assert JobDocument.objects().count() == 1
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.WAITING, total=1)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=1)
+
+
+def test_update_or_delete_job_that_does_not_exist() -> None:
+    # a valid job id, that does not exist in the queue
+    job_id = "5f9a6b3d71b4c8c0b8e0d123"
+    queue = Queue()
+    with pytest.raises(JobDoesNotExistError):
+        queue.update_job(job_id=job_id, priority=Priority.HIGH)
+    with pytest.raises(JobDoesNotExistError):
+        queue.update_job(job_id=job_id, difficulty=50)
+    with pytest.raises(JobDoesNotExistError):
+        queue.delete_job(job_id=job_id)
+    assert JobDocument.objects().count() == 0
+    assert JobTotalMetricDocument.objects().count() == 0
+
+
+def test_delete_waiting_job() -> None:
+    test_type = "test_type"
+    test_difficulty = 50
+    queue = Queue()
+    job = queue.add_job(
+        job_type=test_type, dataset="test_dataset", revision="test_revision", difficulty=test_difficulty
+    )
+    job_id = job.info()["job_id"]
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.WAITING, total=1)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=1)
+
+    # the job id is part of the dumps, so that the admin UI can act on the job
+    assert queue.get_dataset_pending_jobs_for_type(dataset="test_dataset", job_type=test_type)[0]["job_id"] == job_id
+
+    deleted_job = queue.delete_job(job_id=job_id)
+    assert deleted_job.dataset == "test_dataset"
+    assert JobDocument.objects().count() == 0
+    assert queue.get_dataset_pending_jobs_for_type(dataset="test_dataset", job_type=test_type) == []
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.WAITING, total=0)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+
+    # deleting twice raises: the job does not exist anymore, and the metrics are not decreased twice
+    with pytest.raises(JobDoesNotExistError):
+        queue.delete_job(job_id=job_id)
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.WAITING, total=0)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+
+
+def test_delete_started_job() -> None:
+    test_type = "test_type"
+    test_difficulty = 50
+    queue = Queue()
+    queue.add_job(job_type=test_type, dataset="test_dataset", revision="test_revision", difficulty=test_difficulty)
+    job_id = queue.start_job()["job_id"]
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.STARTED, total=1)
+
+    # a started job can be deleted from the queue: the worker is not interrupted, but it won't be able to
+    # finish the job anymore (finish_job is a no-op, and it does not decrease the metrics twice)
+    deleted_job = queue.delete_job(job_id=job_id)
+    assert deleted_job.status == Status.STARTED
+    assert JobDocument.objects().count() == 0
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.STARTED, total=0)
+    assert queue.finish_job(job_id=job_id) is None
+    assert_metric_jobs_per_type(job_type=test_type, status=Status.STARTED, total=0)
 
 
 def check_job(queue: Queue, expected_dataset: str, expected_split: str, expected_priority: Priority) -> None:
@@ -461,6 +711,150 @@ def test_worker_size_is_set_on_creation(difficulty: int, expected_worker_size: W
         ]
     )
     assert {job.worker_size for job in JobDocument.objects()} == {expected_worker_size}
+
+
+def test_create_jobs_sets_first_job_created_at() -> None:
+    job_info: JobInfo = {
+        "job_id": "unused",
+        "type": "root_type",
+        "params": {"dataset": "test_dataset", "revision": "test_revision", "config": None, "split": None},
+        "priority": Priority.NORMAL,
+        "difficulty": 50,
+        "started_at": None,
+    }
+    # the parent of the child was queued before the field existed
+    Queue().create_jobs([job_info, {**job_info, "type": "child_type", "first_job_created_at": None}])
+    root_job = JobDocument.objects(type="root_type").get()
+    assert root_job.first_job_created_at == root_job.created_at
+    assert JobDocument.objects(type="child_type").get().first_job_created_at is None
+
+
+def test_next_waiting_job_skips_namespaces_with_started_jobs() -> None:
+    # A namespace with a started job and an old backlog must not hide a newer job of another namespace,
+    # and the query must not walk the backlog (it is excluded by the index bounds, not filtered key by key).
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    for i in range(3):
+        queue.add_job(job_type="test_type", dataset=f"busy/dataset{i}", revision="rev", difficulty=50)
+    queue.start_job(**medium)
+    # ^ starts busy/dataset0
+    queue.add_job(job_type="test_type", dataset="other/dataset", revision="rev", difficulty=50)
+    queue.add_job(job_type="test_type", dataset="light/dataset", revision="rev", difficulty=10)
+    job_info = queue.start_job(**medium)
+    assert job_info["params"]["dataset"] == "other/dataset"
+    # only the busy namespace is left: the fallback picks its oldest waiting job
+    job_info = queue.start_job(**medium)
+    assert job_info["params"]["dataset"] == "busy/dataset1"
+
+
+def pick_namespaces_in_order(monkeypatch: pytest.MonkeyPatch, reverse: bool) -> None:
+    monkeypatch.setattr(
+        "libcommon.queue.jobs.random.sample",
+        lambda population, k: sorted(population, reverse=reverse)[:k],
+    )
+
+
+def test_next_waiting_job_is_the_oldest_of_a_random_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    # all the workers of a size must not pick the same job: the namespace is picked at random, not the oldest job
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    for dataset in ["a/dataset", "b/dataset", "c/dataset0", "c/dataset1"]:
+        queue.add_job(job_type="test_type", dataset=dataset, revision="rev", difficulty=50)
+    pick_namespaces_in_order(monkeypatch, reverse=True)
+    assert queue.start_job(**medium)["params"]["dataset"] == "c/dataset0"
+    assert queue.start_job(**medium)["params"]["dataset"] == "b/dataset"
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset"
+    # only the namespace with a started job is left
+    assert queue.start_job(**medium)["params"]["dataset"] == "c/dataset1"
+
+
+def test_next_waiting_job_tries_another_namespace_when_the_picked_one_has_no_job_anymore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = Queue(fairness_cache_ttl_seconds=60)
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    for dataset in ["a/dataset0", "a/dataset1", "b/dataset"]:
+        queue.add_job(job_type="test_type", dataset=dataset, revision="rev", difficulty=50)
+    pick_namespaces_in_order(monkeypatch, reverse=False)
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset0"
+    queue.delete_dataset_waiting_jobs("b/dataset")
+    pick_namespaces_in_order(monkeypatch, reverse=True)
+    # the cached namespaces are still a and b, and a has no started job in the cache: b is tried first, then a
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset1"
+
+
+def test_fairness_cache_avoids_the_database_until_it_expires() -> None:
+    queue = Queue(fairness_cache_ttl_seconds=FAIRNESS_CACHE_TTL_SECONDS)
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="test_type", dataset="dataset", revision="rev", difficulty=50)
+    with patch("libcommon.queue.jobs.time") as time_mock:
+        time_mock.monotonic.return_value = 1000.0
+        assert queue.start_job(**medium)["params"]["dataset"] == "dataset"
+        # ^ fills the cache for the three priorities: HIGH and NORMAL have no waiting job
+        with (
+            patch.object(Collection, "find", side_effect=AssertionError("query")),
+            patch.object(Collection, "distinct", side_effect=AssertionError("distinct")),
+            patch.object(Database, "command", side_effect=AssertionError("command")),
+        ):
+            for priority in [Priority.HIGH, Priority.NORMAL]:
+                with pytest.raises(EmptyQueueError):
+                    queue._get_next_waiting_job_for_priority(priority=priority, **medium)
+            time_mock.monotonic.return_value = 1000.0 + FAIRNESS_CACHE_TTL_SECONDS
+            with pytest.raises(AssertionError):
+                queue._get_next_waiting_job_for_priority(priority=Priority.HIGH, **medium)
+        queue.add_job(job_type="test_type", dataset="dataset2", revision="rev", difficulty=50, priority=Priority.HIGH)
+        assert queue.start_job(**medium)["params"]["dataset"] == "dataset2"
+
+
+def test_next_waiting_job_is_a_preview_job_first() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
+    queue.add_job(job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["type"] == "config-split-names"
+
+
+def test_next_waiting_job_is_a_non_preview_job_when_no_preview_job_waits() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset", revision="rev", difficulty=50)
+    queue.add_job(job_type="split-first-rows", dataset="b/dataset", revision="rev", difficulty=10)
+    # ^ another worker size
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
+
+
+def test_next_waiting_job_is_of_the_highest_priority_before_a_preview_job() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(
+        job_type="config-split-names", dataset="a/dataset", revision="rev", difficulty=50, priority=Priority.NORMAL
+    )
+    queue.add_job(
+        job_type="config-parquet-and-info", dataset="b/dataset", revision="rev", difficulty=50, priority=Priority.HIGH
+    )
+    assert queue.start_job(**medium)["type"] == "config-parquet-and-info"
+    assert queue.start_job(**medium)["type"] == "config-split-names"
+
+
+def test_next_waiting_job_is_a_preview_job_first_without_breaking_the_namespace_fairness() -> None:
+    # a namespace with many preview jobs does not take the workers from a namespace with only other jobs
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    for i in range(5):
+        queue.add_job(job_type="config-split-names", dataset=f"busy/dataset{i}", revision="rev", difficulty=50)
+    queue.add_job(job_type="config-parquet-and-info", dataset="other/dataset", revision="rev", difficulty=50)
+    started_namespaces = {queue.start_job(**medium)["params"]["dataset"].split("/")[0] for _ in range(2)}
+    assert started_namespaces == {"busy", "other"}
+
+
+def test_next_waiting_job_is_a_preview_job_first_among_the_namespaces_with_started_jobs() -> None:
+    queue = Queue()
+    medium = {"difficulty_min": 40, "difficulty_max": 70}
+    queue.add_job(job_type="config-parquet-and-info", dataset="a/dataset0", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["params"]["dataset"] == "a/dataset0"
+    queue.add_job(job_type="config-parquet-metadata", dataset="a/dataset1", revision="rev", difficulty=50)
+    queue.add_job(job_type="split-first-rows", dataset="a/dataset2", revision="rev", difficulty=50)
+    assert queue.start_job(**medium)["type"] == "split-first-rows"
 
 
 def test_backfill_missing_worker_size() -> None:
@@ -786,3 +1180,179 @@ def test_rate_limited_dataset(
     else:
         with pytest.raises(EmptyQueueError):
             queue.start_job()
+
+
+def test_start_job_ignores_a_lock_left_by_a_dead_worker() -> None:
+    queue = Queue()
+    queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    job = JobDocument.objects(dataset="dataset").get()
+    # a worker of the previous version killed while it started this job
+    Lock(key=job.unicity_id, owner="dead-worker", updated_at=get_datetime()).save()
+
+    assert queue.start_job()["params"]["dataset"] == "dataset"
+
+
+def test_start_job_twice_starts_it_once() -> None:
+    queue = Queue()
+    queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    # two workers selected the same job
+    selected_job = queue.get_next_waiting_job()
+
+    started_job = queue._start_newest_job_and_delete_others(job=selected_job)
+    assert started_job.status == Status.STARTED
+    assert started_job.started_at is not None
+    with pytest.raises(NoWaitingJobError):
+        queue._start_newest_job_and_delete_others(job=selected_job)
+
+    assert JobDocument.objects(status=Status.STARTED).count() == 1
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.WAITING, total=0)
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.STARTED, total=1)
+
+
+def test_start_job_concurrently_starts_one_job_per_unicity_id() -> None:
+    queue = Queue()
+    for _ in range(3):
+        queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    selected_job = queue.get_next_waiting_job()
+
+    def start() -> str:
+        try:
+            return str(queue._start_newest_job_and_delete_others(job=selected_job).pk)
+        except (AlreadyStartedJobError, NoWaitingJobError) as err:
+            return type(err).__name__
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(lambda _: start(), range(10)))
+
+    started_job_ids = [result for result in results if result not in {"AlreadyStartedJobError", "NoWaitingJobError"}]
+    assert len(started_job_ids) == 1
+    assert [str(job.pk) for job in JobDocument.objects(status=Status.STARTED)] == started_job_ids
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.STARTED, total=1)
+
+
+def test_start_job_starts_the_newest_job_and_deletes_the_older_ones() -> None:
+    queue = Queue()
+    older_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    newest_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    # the older job is the one selected: created_at can be inherited
+    older_job.update(created_at=get_datetime() - timedelta(days=1))
+
+    job_info = queue.start_job()
+
+    assert job_info["job_id"] == str(newest_job.pk)
+    assert JobDocument.objects(pk=older_job.pk).count() == 0
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.WAITING, total=0)
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.STARTED, total=1)
+    assert_metric_jobs_per_worker(worker_size=WorkerSize.medium, jobs_count=0)
+
+
+def test_start_job_starts_only_a_job_in_the_difficulty_range_of_the_worker() -> None:
+    queue = Queue()
+    light_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=20)
+    # the same artifact queued later for a bigger worker (min_difficulty)
+    medium_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=41)
+
+    # a light worker selected the older job
+    started_job = queue._start_newest_job_and_delete_others(job=light_job, difficulty_min=0, difficulty_max=40)
+
+    assert started_job.pk == light_job.pk
+    assert medium_job.reload().status == Status.WAITING
+
+
+def test_start_job_keeps_a_job_queued_while_it_starts() -> None:
+    queue = Queue()
+    queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    selected_job = queue.get_next_waiting_job()
+    jobs_queued_while_starting: list[JobDocument] = []
+
+    def queue_another_job(**kwargs: object) -> None:
+        jobs_queued_while_starting.append(
+            queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+        )
+
+    with patch("libcommon.queue.jobs.update_metrics_for_type", side_effect=queue_another_job):
+        queue._start_newest_job_and_delete_others(job=selected_job)
+
+    assert jobs_queued_while_starting[0].reload().status == Status.WAITING
+
+
+def test_start_job_with_a_started_job_of_the_same_unicity_id() -> None:
+    queue = Queue()
+    queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    queue.start_job()
+    waiting_job = queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+
+    with pytest.raises(AlreadyStartedJobError):
+        queue._start_newest_job_and_delete_others(job=waiting_job)
+
+    assert waiting_job.reload().status == Status.WAITING
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.WAITING, total=1)
+    assert_metric_jobs_per_type(job_type="test_type", status=Status.STARTED, total=1)
+
+
+def test_start_job_without_the_started_job_unicity_index() -> None:
+    queue = Queue()
+    queue.add_job(job_type="test_type", dataset="dataset", revision="revision", difficulty=50)
+    JobDocument._get_collection().drop_index(QUEUE_STARTED_JOB_UNICITY_INDEX_NAME)
+    selected_job = queue.get_next_waiting_job()
+
+    queue._start_newest_job_and_delete_others(job=selected_job)
+    # the update on the waiting status still starts a job only once
+    with pytest.raises(NoWaitingJobError):
+        queue._start_newest_job_and_delete_others(job=selected_job)
+    assert JobDocument.objects(status=Status.STARTED).count() == 1
+
+
+def test_start_job_of_revision_starts_the_oldest_matching_job() -> None:
+    queue = Queue()
+
+    def add_job(
+        job_type: str,
+        config: str,
+        revision: str = "revision",
+        priority: Priority = Priority.NORMAL,
+        difficulty: int = 50,
+    ) -> JobDocument:
+        return queue.add_job(
+            job_type=job_type,
+            dataset="dataset",
+            revision=revision,
+            difficulty=difficulty,
+            config=config,
+            priority=priority,
+        )
+
+    add_job("other_type", config="other type")
+    add_job("next_type", config="other revision", revision="other_revision")
+    add_job("next_type", config="low priority", priority=Priority.LOW)
+    add_job("next_type", config="heavy", difficulty=80)
+    newer_job = add_job("next_type", config="newer")
+    older_job = add_job("next_type", config="older")
+    older_job.update(created_at=get_datetime() - timedelta(minutes=1))
+
+    def start() -> JobInfo:
+        return queue.start_job_of_revision(
+            job_types=["next_type"],
+            dataset="dataset",
+            revision="revision",
+            priority=Priority.NORMAL,
+            difficulty_min=40,
+            difficulty_max=70,
+        )
+
+    assert start()["job_id"] == str(older_job.pk)
+    assert start()["job_id"] == str(newer_job.pk)
+    with pytest.raises(EmptyQueueError):
+        start()
+    assert_metric_jobs_per_type(job_type="next_type", status=Status.STARTED, total=2)
+
+
+def test_start_job_of_revision_skips_a_blocked_dataset() -> None:
+    queue = Queue()
+    queue.add_job(job_type="next_type", dataset="dataset", revision="revision", difficulty=50)
+    block_dataset("dataset")
+
+    with pytest.raises(EmptyQueueError):
+        queue.start_job_of_revision(
+            job_types=["next_type"], dataset="dataset", revision="revision", priority=Priority.LOW
+        )

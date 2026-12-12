@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from webhook.routes.webhook import MoonWebhookV2Payload, parse_payload, process_payload
+from webhook.routes.webhook import MoonWebhookV2Payload, UpdatedRefDict, parse_payload, process_payload
 
 
 @pytest.mark.parametrize(
@@ -198,3 +198,72 @@ def test_process_payload(
             process_payload(payload, blocked_datasets=[], hf_endpoint="https://huggingface.co")
             assert mock_delete_dataset.call_count == int(does_update)
             assert mock_update_dataset.call_count == int(does_update)
+
+
+@pytest.mark.parametrize("event", ["update", "move"])
+def test_process_payload_keeps_the_ref_branches(event: str) -> None:
+    payload: MoonWebhookV2Payload = {
+        **_update_payload([]),
+        "event": event,  # type: ignore[typeddict-item]
+        "movedTo": "org/new-name" if event == "move" else None,
+    }
+    with (
+        patch("webhook.routes.webhook.get_current_revision", return_value="old-head"),
+        patch("webhook.routes.webhook.delete_dataset") as mock_delete_dataset,
+        patch("webhook.routes.webhook.update_dataset") as mock_update_dataset,
+    ):
+        process_payload(payload, blocked_datasets=[], hf_endpoint="https://huggingface.co", committer_hf_token="token")
+    mock_delete_dataset.assert_called_once_with(dataset="org/dataset", storage_clients=None)
+    assert mock_update_dataset.call_args.kwargs["committer_hf_token"] == "token"
+
+
+def _update_payload(updated_refs: list[UpdatedRefDict]) -> MoonWebhookV2Payload:
+    return {
+        "event": "update",
+        "movedTo": None,
+        "scope": "repo.content",
+        "repo": {"type": "dataset", "name": "org/dataset", "private": False, "headSha": "new-head"},
+        "updatedRefs": updated_refs,
+        "updatedConfig": None,
+    }
+
+
+CONVERT_REFS: list[UpdatedRefDict] = [
+    {"ref": "refs/convert/parquet", "oldSha": "a", "newSha": "b"},
+    {"ref": "refs/convert/duckdb", "oldSha": "c", "newSha": "d"},
+]
+
+
+@pytest.mark.parametrize(
+    "updated_refs,current_revision,does_delete,does_update",
+    [
+        # a worker committed to refs/convert/*: nothing to do
+        (CONVERT_REFS[:1], "new-head", False, False),
+        (CONVERT_REFS, "new-head", False, False),
+        # the webhook of the last commit on main was missed: update the dataset without deleting it
+        (CONVERT_REFS[:1], "old-head", False, True),
+        (CONVERT_REFS, "old-head", False, True),
+        ([{"ref": None, "oldSha": "a", "newSha": "b"}], "new-head", False, False),
+        (
+            [
+                {"ref": "refs/convert/parquet", "oldSha": "a", "newSha": "b"},
+                {"ref": "refs/heads/dev", "oldSha": "c", "newSha": "d"},
+            ],
+            "old-head",
+            True,
+            True,
+        ),
+        ([{"ref": "refs/heads/dev", "oldSha": "c", "newSha": "d"}], "old-head", True, True),
+    ],
+)
+def test_process_payload_convert_refs(
+    updated_refs: list[UpdatedRefDict], current_revision: str, does_delete: bool, does_update: bool
+) -> None:
+    with (
+        patch("webhook.routes.webhook.get_current_revision", return_value=current_revision),
+        patch("webhook.routes.webhook.delete_dataset") as mock_delete_dataset,
+        patch("webhook.routes.webhook.update_dataset") as mock_update_dataset,
+    ):
+        process_payload(_update_payload(updated_refs), blocked_datasets=[], hf_endpoint="https://huggingface.co")
+        assert mock_delete_dataset.call_count == int(does_delete)
+        assert mock_update_dataset.call_count == int(does_update)

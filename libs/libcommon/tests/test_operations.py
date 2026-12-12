@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 import pytest
 from huggingface_hub.hf_api import DatasetInfo, HfApi
 from huggingface_hub.utils import HfHubHTTPError
@@ -20,6 +20,7 @@ from libcommon.exceptions import (
     DatasetInBlockListError,
     NotSupportedDisabledRepositoryError,
     NotSupportedPrivateRepositoryError,
+    NotSupportedRenamedRepositoryError,
     NotSupportedRepositoryNotFoundError,
     NotSupportedTagNFAAError,
 )
@@ -217,6 +218,38 @@ def test_update_disabled_dataset_raises_way_1(
             update_dataset(dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN)
 
 
+def test_update_renamed_dataset_deletes_the_old_name_but_not_its_ref_branches(
+    queue_mongo_resource: QueueMongoResource,
+    cache_mongo_resource: CacheMongoResource,
+) -> None:
+    dataset = "user/old-name"
+    upsert_response(
+        kind="kind_1",
+        dataset=dataset,
+        dataset_git_revision=REVISION_NAME,
+        content={"error": "Unexpected (permanent) at stat"},
+        http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+    )
+    with (
+        patch(
+            "libcommon.operations.get_dataset_info",
+            # the Hub redirects the old name to the new one
+            return_value=DatasetInfo(
+                id="user/new-name", sha="not-important", private=False, downloads=0, likes=0, tags=[]
+            ),
+        ),
+        patch("libcommon.orchestrator._delete_ref_branch") as delete_ref_branch,
+    ):
+        with pytest.raises(NotSupportedRenamedRepositoryError):
+            update_dataset(
+                dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN, committer_hf_token="token"
+            )
+        assert not has_some_cache(dataset=dataset)
+        statistics = backfill_dataset(dataset=dataset, hf_endpoint=CI_HUB_ENDPOINT, hf_token=CI_APP_TOKEN)
+    assert statistics.num_deleted_datasets == 1
+    delete_ref_branch.assert_not_called()
+
+
 def test_update_disabled_dataset_raises_way_2(
     queue_mongo_resource: QueueMongoResource,
     cache_mongo_resource: CacheMongoResource,
@@ -230,7 +263,7 @@ def test_update_disabled_dataset_raises_way_2(
     )
     with patch(
         "libcommon.operations.get_dataset_info",
-        raise_exception=HfHubHTTPError("some message", response=response),
+        side_effect=HfHubHTTPError("some message", response=response),
     ):
         # ^ we have no programmatical way to disable a dataset, so we mock the response of the API
         with pytest.raises(NotSupportedDisabledRepositoryError):
@@ -495,7 +528,8 @@ def test_2767_delete_inexistent_configs(
         # ^ when the config names contain something else than "config_ok", the dataset should have been deleted in the cache,
         # and the first job should have been created again
         if should_be_recreated:
-            assert Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
+            # the job of dataset-config-names waits for the job of its parent dataset-init
+            assert Queue().has_pending_jobs(dataset=dataset, job_types=["dataset-init"])
             assert get_cache_entries_df(dataset=dataset).empty
         else:
             assert not Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
@@ -553,7 +587,8 @@ def test_2767_delete_inexistent_splits(
         # ^ when the split names contain something else than "split_ok", the dataset should have been deleted in the cache,
         # and the first job should have been created again
         if should_be_recreated:
-            assert Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])
+            # the job of dataset-config-names waits for the job of its parent dataset-init
+            assert Queue().has_pending_jobs(dataset=dataset, job_types=["dataset-init"])
             assert get_cache_entries_df(dataset=dataset).empty
         else:
             assert not Queue().has_pending_jobs(dataset=dataset, job_types=[DATASET_CONFIG_NAMES_KIND])

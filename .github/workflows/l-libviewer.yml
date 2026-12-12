@@ -26,7 +26,7 @@ jobs:
   quality-libviewer:
     permissions:
       contents: read
-    runs-on: "ubuntu-latest"
+    runs-on: "ubuntu-24.04"
     defaults:
       run:
         shell: bash
@@ -36,7 +36,7 @@ jobs:
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }}
       - name: Use Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.python-version }}
       - name: Install dependencies
@@ -50,6 +50,8 @@ jobs:
         run: cargo check --all --all-targets
       - name: Cargo Clippy
         run: cargo clippy --all --all-targets -- -D warnings
+      - name: Cargo Test
+        run: cargo test --all
       - name: Ruff Check
         run: poetry run ruff check .
       - name: Ruff Format
@@ -58,7 +60,7 @@ jobs:
   unit-tests-libviewer:
     permissions:
       contents: read
-    runs-on: "ubuntu-latest"
+    runs-on: "ubuntu-24.04"
     defaults:
       run:
         shell: bash
@@ -68,7 +70,7 @@ jobs:
       - name: Install poetry
         run: pipx install poetry==${{ env.poetry-version }} maturin
       - name: Use Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.python-version }}
       - name: Install dependencies
@@ -79,4 +81,4 @@ jobs:
       - name: Build libviewer
         run: poetry run maturin develop
       - name: Run unit tests
-        run: poetry run python -m pytest -sv libviewer/tests
+        run: poetry run python -m pytest -sv libviewer/tests tests/test_scan_size_limit.py

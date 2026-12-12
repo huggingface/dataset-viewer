@@ -268,6 +268,9 @@ worker:
   # Max system (node) memory (%) relative to total node RAM - if reached, refuses new jobs
   # to prevent system-wide pressure that triggers K8s SIGTERM eviction of ALL pods.
   maxSystemMemoryPct: 0
+  # Run each job in a child process, killed when the pod memory reaches this share (%) of the pod limit, before the
+  # kernel kills the whole pod. Set to 0 to run the jobs in the worker loop process.
+  killJobMemoryPct: 0
   # the number of heartbeats a job must have missed to be considered a zombie job.
   maxMissingHeartbeats: 5
   # Number of seconds a worker will sleep before trying to process a new job
@@ -358,6 +361,13 @@ duckDBIndex:
 rowsIndex:
   # Maximum number of bytes to load in memory from parquet row groups to avoid OOM
   maxArrowDataInMemory: "300_000_000"
+  # Bytes of Arrow data that the queries of a uvicorn worker of rows hold at once, the others wait. A response takes 5
+  # to 7 times the size of its Arrow table while it is built: keep maxArrowDataPerWorker x 7 x rows.uvicornNumWorkers
+  # under the pod memory.
+  maxArrowDataPerWorker: "500_000_000"
+  # Queries that each uvicorn worker of rows runs at once, when their tables are small: each one holds at least
+  # maxArrowDataPerWorker / maxConcurrentQueries of the budget.
+  maxConcurrentQueries: 8
 
 descriptiveStatistics:
   # Directory used temporarily to download dataset locally in .parquet to compute statistics
@@ -400,6 +410,9 @@ backfill:
   action: "backfill"
   schedule: "0 */3 * * *"
   # every 3 hours
+  # a stuck run is stopped, else concurrencyPolicy Forbid skips all the next runs. A full run lasts about 30 hours.
+  activeDeadlineSeconds: 172800
+  # 2 days
   nodeSelector: {}
   resources:
     requests:
@@ -415,6 +428,9 @@ backfillRetryableErrors:
   action: "backfill-retryable-errors"
   schedule: "*/10 * * * *"
   # every 10 minutes
+  # a stuck run is stopped, else concurrencyPolicy Forbid skips all the next runs
+  activeDeadlineSeconds: 43200
+  # 12 hours
   nodeSelector: {}
   resources:
     requests:
@@ -442,6 +458,20 @@ queueMetricsCollector:
   enabled: true
   action: "collect-queue-metrics"
   schedule: "14 00 * * *"
+  nodeSelector: {}
+  resources:
+    requests:
+      cpu: 0
+    limits:
+      cpu: 0
+  tolerations: []
+
+# Deletes from the bucket of search.sharedIndexCache the indexes no search pod served for expiredTimeIntervalSeconds
+# (the next search pod that needs one builds it again), and the copies interrupted more than an hour ago.
+cleanSharedIndexCache:
+  enabled: true
+  schedule: "17 * * * *"
+  expiredTimeIntervalSeconds: 172_800 # 48 hours
   nodeSelector: {}
   resources:
     requests:
@@ -522,8 +552,20 @@ hf:
   jwtPublicKeyUrl: "https://huggingface.co/api/keys/jwt"
   # the algorithm used to encode the JWT.
   jwtAlgorithm: "EdDSA"
+  # comma-separated list of the accepted values of the JWT 'iss' claim. Only list the issuers that this deployment
+  # serves: trusting a key in API_HF_JWT_ADDITIONAL_PUBLIC_KEYS does not make its issuer appropriate here.
+  jwtIssuers: "https://huggingface.co"
   # the timeout in seconds for the requests to the Hugging Face Hub.
   timeoutSeconds: "0.2"
+  # comma-separated list of "Origin" header values identifying the Hugging Face Hub UI in the browser.
+  # It's only used to label the logs of the data endpoints (source=hub-browser), and it's spoofable:
+  # see get_request_source in libs/libapi. Leave it alone unless the Hub UI moves to another origin.
+  hubOrigins: "https://huggingface.co"
+  # comma-separated list of the IP addresses and networks of the Hugging Face Hub servers, as CIDRs
+  # ("10.0.0.0/16") or bare addresses ("10.0.0.1"). It's only used to label the logs of the data endpoints
+  # (source=hub-server): the compared address is the one the service accepted the connection from, so it cannot be
+  # forged by the caller. See get_request_source in libs/libapi.
+  hubNetworks: "10.0.0.0/16"
 
 api:
   # Number of seconds to set in the `max-age` header on data endpoints
@@ -605,10 +647,29 @@ search:
   uvicornNumWorkers: "1"
   # Application endpoint port
   uvicornPort: 8080
-  # Probability of cleaning the downloads folder at each request.
-  cleanCacheProba: 0.05
   # Retention period for downloads.
   expiredTimeIntervalSeconds: 43_200 # 12 hours
+  # Disk space the local index cache (duckDBIndex.cacheDirectory) can take: above it, the least recently used files are
+  # deleted every minute. 0 for no limit.
+  indexCacheMaxBytes: "0"
+  # Seconds the kubelet waits for /healthcheck before counting a liveness failure
+  livenessProbeTimeoutSeconds: 1
+  # HF bucket shared by the search pods through hf-csi-driver (hf-mount): an index built by one pod is copied there, the
+  # other pods copy it from there instead of building it again. Disabled when bucket is empty.
+  sharedIndexCache:
+    bucket: ""
+    mountPath: "/mnt/duckdb-index-shared"
+    # Kubernetes Secret holding the HF token that can write to the bucket, and its key
+    secretName: ""
+    tokenKey: "token"
+    # Infisical secret holding that token. When set (with secrets.infisical.csi), the chart has the Secrets
+    # Store CSI driver create secretName from it, which needs syncSecret enabled on the driver.
+    infisicalSecretKey: ""
+    memoryRequest: "2Gi"
+    memoryLimit: "4Gi"
+    # Inodes hf-mount keeps in memory before it evicts the least recently used ones. Without a limit, the table grows
+    # with every file of the bucket the pod sees (indexes and .used markers of all the pods) until the OOM kill.
+    inodeSoftLimit: "200000"
 
   nodeSelector: {}
   replicas: 1

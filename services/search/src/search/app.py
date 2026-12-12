@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from libapi.config import UvicornConfig
@@ -23,6 +24,7 @@ from starlette.routing import Route
 from starlette_prometheus import PrometheusMiddleware
 
 from search.config import AppConfig
+from search.index_cache import clean_index_cache_regularly
 from search.routes.filter import create_filter_endpoint
 from search.routes.search import create_search_endpoint
 
@@ -107,14 +109,14 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 blocked_datasets=app_config.common.blocked_datasets,
                 hf_jwt_public_keys=hf_jwt_public_keys,
                 hf_jwt_algorithm=app_config.api.hf_jwt_algorithm,
+                hf_jwt_issuers=app_config.api.hf_jwt_issuers,
                 external_auth_url=app_config.api.external_auth_url,
                 hf_timeout_seconds=app_config.api.hf_timeout_seconds,
                 max_age_long=app_config.api.max_age_long,
                 max_age_short=app_config.api.max_age_short,
                 storage_clients=storage_clients,
                 extensions_directory=app_config.duckdb_index.extensions_directory,
-                clean_cache_proba=app_config.duckdb_index.clean_cache_proba,
-                expiredTimeIntervalSeconds=app_config.duckdb_index.expired_time_interval_seconds,
+                shared_index_directory=app_config.duckdb_index.shared_cache_directory,
             ),
         ),
         Route(
@@ -128,14 +130,14 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 blocked_datasets=app_config.common.blocked_datasets,
                 hf_jwt_public_keys=hf_jwt_public_keys,
                 hf_jwt_algorithm=app_config.api.hf_jwt_algorithm,
+                hf_jwt_issuers=app_config.api.hf_jwt_issuers,
                 external_auth_url=app_config.api.external_auth_url,
                 hf_timeout_seconds=app_config.api.hf_timeout_seconds,
                 max_age_long=app_config.api.max_age_long,
                 max_age_short=app_config.api.max_age_short,
                 storage_clients=storage_clients,
                 extensions_directory=app_config.duckdb_index.extensions_directory,
-                clean_cache_proba=app_config.duckdb_index.clean_cache_proba,
-                expiredTimeIntervalSeconds=app_config.duckdb_index.expired_time_interval_seconds,
+                shared_index_directory=app_config.duckdb_index.shared_cache_directory,
             ),
         ),
     ]
@@ -143,9 +145,18 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     @asynccontextmanager
     async def lifespan(_app: Starlette):  # type: ignore[no-untyped-def]
         # Starlette 1.0 removed on_shutdown in favor of the ASGI lifespan protocol.
+        cleaning = asyncio.create_task(
+            clean_index_cache_regularly(
+                duckdb_index_cache_directory,
+                # 0 for no limit
+                app_config.duckdb_index.cache_max_bytes or None,
+                app_config.duckdb_index.expired_time_interval_seconds,
+            )
+        )
         try:
             yield
         finally:
+            cleaning.cancel()
             for resource in resources:
                 resource.release()
 
@@ -159,4 +170,5 @@ def start() -> None:
         host=uvicorn_config.hostname,
         port=uvicorn_config.port,
         workers=uvicorn_config.num_workers,
+        replace_fat_workers=True,
     )

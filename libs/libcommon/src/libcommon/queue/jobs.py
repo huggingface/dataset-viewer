@@ -3,14 +3,15 @@
 
 import contextlib
 import logging
+import random
+import time
 import types
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from itertools import groupby
 from operator import itemgetter
-from typing import Any, Generic, Optional, TypedDict, TypeVar
-from uuid import uuid4
+from typing import Any, Generic, Optional, TypedDict, TypeVar, cast
 
 import bson
 import pandas as pd
@@ -20,24 +21,34 @@ from mongoengine import Document
 from mongoengine.errors import DoesNotExist
 from mongoengine.fields import DateTimeField, EnumField, IntField, StringField
 from mongoengine.queryset.queryset import QuerySet
+from pymongo import DESCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from pymongo.read_preferences import ReadPreference
+from pymongo.write_concern import WriteConcern
 from pymongoarrow.api import Schema, find_pandas_all
 
 from libcommon.constants import (
     DEFAULT_DIFFICULTY_MAX,
     DEFAULT_DIFFICULTY_MIN,
+    PREVIEW_JOB_TYPES,
     QUEUE_COLLECTION_JOBS,
     QUEUE_MONGOENGINE_ALIAS,
+    QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS,
+    QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME,
+    QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS,
+    QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER,
+    QUEUE_STARTED_JOB_UNICITY_INDEX_NAME,
 )
 from libcommon.dtos import FlatJobInfo, JobInfo, Priority, Status, WorkerSize
+from libcommon.prometheus import StepProfiler
 from libcommon.queue.dataset_blockages import DATASET_STATUS_BLOCKED, DATASET_STATUS_NORMAL, get_blocked_datasets
-from libcommon.queue.lock import lock, release_lock
 from libcommon.queue.metrics import (
     WorkerSizeJobsCountDocument,
     decrease_metric,
     decrease_worker_size_metrics,
     increase_metric,
     update_metrics_for_type,
+    update_worker_size_metrics,
 )
 from libcommon.queue.past_jobs import create_past_job
 from libcommon.utils import get_datetime, inputs_to_string
@@ -45,6 +56,15 @@ from libcommon.utils import get_datetime, inputs_to_string
 # START monkey patching ### hack ###
 # see https://github.com/sbdchd/mongo-types#install
 U = TypeVar("U", bound=Document)
+T = TypeVar("T")
+
+NEXT_WAITING_JOB_BY_NAMESPACE_INDEX = "priority_1_status_1_worker_size_1_namespace_1_created_at_1_dataset_1"
+PROMOTE_JOBS_INDEX = "type_1_dataset_1_status_1"
+# For this long, a namespace that got a started job is still a candidate, and a new namespace is not one yet: the start
+# itself is atomic, and the started job unicity index rejects a second one.
+FAIRNESS_CACHE_TTL_SECONDS = 5.0
+# the namespaces tried one by one before querying the oldest waiting job among all of them
+NAMESPACE_RANDOM_PICKS = 3
 
 
 def no_op(self, _):  # type: ignore
@@ -68,6 +88,7 @@ JobsCountByWorkerSize = Mapping[str, int]
 
 
 class JobDict(TypedDict):
+    job_id: str
     type: str
     dataset: str
     revision: str
@@ -97,10 +118,6 @@ class JobDoesNotExistError(DoesNotExist):
 
 
 class AlreadyStartedJobError(Exception):
-    pass
-
-
-class LockTimeoutError(Exception):
     pass
 
 
@@ -161,6 +178,8 @@ class JobDocument(Document):
           Use pytz.UTC.localize() to make it timezone-aware.
         last_heartbeat (`datetime`, *optional*): Last time the running job got a heartbeat from the worker.
           When read, it's an offset-naive datetime. Use pytz.UTC.localize() to make it timezone-aware.
+        first_job_created_at (`datetime`, *optional*): When the first job for this dataset revision was queued
+          (not the git commit time), inherited from the parent job. Missing on jobs created before the field existed.
     """
 
     meta = {
@@ -169,15 +188,29 @@ class JobDocument(Document):
         "indexes": [
             ("dataset", "status"),
             ("type", "dataset", "status"),
-            # Index for the next-waiting-job query; hinted by name in _get_next_waiting_job_for_priority.
-            # worker_size (equality) comes before created_at (sort), so a light worker never walks past the
-            # medium/heavy jobs that sit at the head of the queue. The difficulty variant below is kept until
-            # every worker runs with the worker_size filter; it is removed in a follow-up.
+            # Former index of the next-waiting-job query with a worker size, replaced by the namespace variant
+            # below. Kept until every worker runs the new query; it is removed in a follow-up. The difficulty
+            # variant further below is kept until every worker runs with the worker_size filter.
             ("priority", "status", "worker_size", "created_at", "dataset", "namespace"),
+            # Index for the next-waiting-job query with a worker size; hinted by name (see
+            # NEXT_WAITING_JOB_BY_NAMESPACE_INDEX). namespace comes before created_at, so the namespaces that
+            # already have a started job are skipped by the index bounds instead of being walked key by key.
+            # It also serves the distinct() on namespace with a DISTINCT_SCAN.
+            ("priority", "status", "worker_size", "namespace", "created_at", "dataset"),
+            # The same with type before namespace, for the jobs of the preview path (see
+            # _get_oldest_waiting_job_of_random_namespace); hinted by name.
+            {"fields": QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_FIELDS, "name": QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME},
             ("priority", "status", "created_at", "difficulty", "dataset", "namespace"),
             ("priority", "status", "type", "namespace", "unicity_id", "created_at", "-difficulty"),
             ("status", "type"),
             ("unicity_id", "status", "-created_at"),
+            # At most one started job per unicity_id: start_job relies on it instead of a lock.
+            {
+                "fields": QUEUE_STARTED_JOB_UNICITY_INDEX_FIELDS,
+                "name": QUEUE_STARTED_JOB_UNICITY_INDEX_NAME,
+                "unique": True,
+                "partialFilterExpression": QUEUE_STARTED_JOB_UNICITY_INDEX_FILTER,
+            },
         ],
     }
     type = StringField(required=True)
@@ -195,6 +228,7 @@ class JobDocument(Document):
     worker_size = EnumField(WorkerSize)
     created_at = DateTimeField(required=True)
     started_at = DateTimeField()
+    first_job_created_at = DateTimeField()
     last_heartbeat = DateTimeField()
     # Time at which the worker process received SIGTERM for this job (set by the executor signal handler)
     # If set and the job is still running, it means SIGKILL arrived before the job could finish
@@ -202,6 +236,7 @@ class JobDocument(Document):
 
     def to_dict(self) -> JobDict:
         return {
+            "job_id": str(self.pk),  # job.pk is the id. job.id is not recognized by mypy
             "type": self.type,
             "dataset": self.dataset,
             "revision": self.revision,
@@ -242,6 +277,8 @@ class JobDocument(Document):
                 "priority": self.priority,
                 "difficulty": self.difficulty,
                 "started_at": self.started_at,
+                "created_at": self.created_at,
+                "first_job_created_at": self.first_job_created_at,
             }
         )
 
@@ -288,6 +325,15 @@ def _worker_size_for_difficulty_range(
     return None
 
 
+def _get_difficulty_filters(difficulty_min: Optional[int], difficulty_max: Optional[int]) -> JobQueryFilters:
+    filters: JobQueryFilters = {}
+    if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
+        filters["difficulty__gt"] = difficulty_min
+    if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
+        filters["difficulty__lte"] = difficulty_max
+    return filters
+
+
 class Queue:
     """A queue manages jobs.
 
@@ -303,7 +349,28 @@ class Queue:
     - a job has a difficulty (from 0: easy to 100: hard, as a convention)
     - the queue is ordered by priority then by the creation date of the jobs
     - datasets and users that already have started jobs are de-prioritized (using namespace)
+    - for a worker size, the next job is the oldest waiting job of a namespace picked at random, so that the workers
+      don't all pick the same job
+
+    Args:
+        fairness_cache_ttl_seconds (`float`, *optional*): if positive, the blocked datasets, and the namespaces and
+          unicity ids used to select the next job, are read from the database at most once in this interval by this
+          object. Defaults to 0 (no cache).
     """
+
+    def __init__(self, fairness_cache_ttl_seconds: float = 0.0) -> None:
+        self.fairness_cache_ttl_seconds = fairness_cache_ttl_seconds
+        self._fairness_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def _cached(self, key: tuple[Any, ...], compute: Callable[[], T]) -> T:
+        if self.fairness_cache_ttl_seconds <= 0:
+            return compute()
+        entry = self._fairness_cache.get(key)
+        if entry is not None and time.monotonic() - entry[0] < self.fairness_cache_ttl_seconds:
+            return cast(T, entry[1])
+        value = compute()
+        self._fairness_cache[key] = (time.monotonic(), value)
+        return value
 
     def add_job(
         self,
@@ -333,6 +400,7 @@ class Queue:
             `JobDocument`: the new job added to the queue
         """
         increase_metric(dataset=dataset, job_type=job_type, status=Status.WAITING, difficulty=difficulty)
+        created_at = get_datetime()
         return JobDocument(
             type=job_type,
             dataset=dataset,
@@ -344,7 +412,8 @@ class Queue:
             ),
             namespace=dataset.split("/")[0],
             priority=priority,
-            created_at=get_datetime(),
+            created_at=created_at,
+            first_job_created_at=created_at,
             status=Status.WAITING,
             difficulty=difficulty,
             worker_size=WorkerSizeJobsCountDocument.get_worker_size(difficulty),
@@ -362,6 +431,7 @@ class Queue:
             `int`: The number of created jobs. 0 if we had an exception.
         """
         try:
+            created_at = get_datetime()
             jobs = [
                 JobDocument(
                     type=job_info["type"],
@@ -378,7 +448,9 @@ class Queue:
                     ),
                     namespace=job_info["params"]["dataset"].split("/")[0],
                     priority=job_info["priority"],
-                    created_at=get_datetime(),
+                    created_at=job_info.get("created_at") or created_at,
+                    # only jobs planned without a parent start the clock: a child keeps its parent's None (unknown)
+                    first_job_created_at=job_info.get("first_job_created_at", created_at),
                     status=Status.WAITING,
                     difficulty=job_info["difficulty"],
                     worker_size=WorkerSizeJobsCountDocument.get_worker_size(job_info["difficulty"]),
@@ -414,6 +486,202 @@ class Queue:
         except Exception:
             return 0
 
+    def update_job(
+        self,
+        job_id: str,
+        priority: Optional[Priority] = None,
+        difficulty: Optional[int] = None,
+    ) -> JobDocument:
+        """Update the priority and/or the difficulty of a job of the queue.
+
+        Only the provided fields are updated. The worker size is derived from the difficulty, so it's updated as
+        well: the job is then picked by a worker of the new size. The metrics are updated accordingly.
+
+        A job can be updated whatever its status. Beware that updating the difficulty of a started job does not
+        change the worker that is already processing it.
+
+        Args:
+            job_id (`str`): id of the job
+            priority (`Priority`, *optional*): the new priority of the job. If None, the priority is not changed.
+            difficulty (`int`, *optional*): the new difficulty of the job. If None, the difficulty is not changed.
+
+        Raises:
+            [`JobDoesNotExistError`]: if the job does not exist
+
+        Returns:
+            `JobDocument`: the updated job
+        """
+        job = JobDocument.get(job_id=job_id)
+        # ^ raises JobDoesNotExistError
+        previous_difficulty = job.difficulty
+        new_difficulty: Optional[int] = None
+        updates: dict[str, Any] = {}
+        if priority is not None and job.priority != priority:
+            updates["priority"] = priority
+        if difficulty is not None and job.difficulty != difficulty:
+            updates["difficulty"] = difficulty
+            updates["worker_size"] = WorkerSizeJobsCountDocument.get_worker_size(difficulty=difficulty)
+            new_difficulty = difficulty
+        if updates:
+            logging.info(f"Updating job {job_id} ({job.unicity_id}): {updates}")
+            JobDocument.objects(pk=job.pk).update(
+                write_concern={"w": "majority", "fsync": True},
+                read_concern={"level": "majority"},
+                **updates,
+            )
+            job.reload()
+            if new_difficulty is not None and job.status == Status.WAITING:
+                # ^ only the waiting jobs are counted in the worker size metrics
+                update_worker_size_metrics(
+                    dataset=job.dataset,
+                    previous_difficulty=previous_difficulty,
+                    new_difficulty=new_difficulty,
+                )
+        return job
+
+    def promote_jobs(
+        self,
+        dataset: str,
+        job_types: list[str],
+        config: Optional[str] = None,
+        split: Optional[str] = None,
+        priority: Priority = Priority.HIGH,
+    ) -> int:
+        """Raise to a priority the lower priority waiting and started jobs of a dataset, for the given job types.
+
+        A new revision deletes the waiting jobs of the other revisions, so the waiting jobs are the ones of the current
+        revision. A started job is promoted too: finish_job reads its priority again, so its children are created with
+        it. The metrics do not depend on the priority, so they are left untouched.
+
+        Args:
+            dataset (`str`): the dataset name
+            job_types (`list[str]`): the job types to promote
+            config (`str`, *optional*): if not None, only the jobs of this config are promoted
+            split (`str`, *optional*): if not None, only the config-level jobs and the jobs of this split are promoted
+            priority (`Priority`, *optional*): the priority to set, HIGH by default
+
+        Returns:
+            `int`: the number of promoted jobs
+        """
+        priorities = list(Priority)
+        lower_priorities = priorities[priorities.index(priority) + 1 :]
+        query: dict[str, Any] = {
+            "type": {"$in": job_types},
+            "dataset": dataset,
+            "status": {"$in": [Status.WAITING.value, Status.STARTED.value]},
+            "priority": {"$in": [lower_priority.value for lower_priority in lower_priorities]},
+        }
+        if config is not None:
+            query["config"] = config
+        if split is not None:
+            query["split"] = {"$in": [None, split]}
+        # mongoengine's update() drops the hint, so the update goes through pymongo
+        result = JobDocument._get_collection().update_many(
+            query, {"$set": {"priority": priority.value}}, hint=PROMOTE_JOBS_INDEX
+        )
+        if result.modified_count:
+            logging.info(
+                f"Promoted {result.modified_count} jobs of {dataset} {config=} {split=} to the {priority.value} priority"
+            )
+        return result.modified_count
+
+    def delete_job(self, job_id: str) -> JobDocument:
+        """Delete a job of the queue, whatever its status.
+
+        The metrics are updated. Once a started job is deleted, another job with the same unicity_id can be started.
+
+        Beware that a started job is only deleted from the queue: the worker that processes it is not interrupted,
+        it can even save its result in the cache. But its call to finish_job() will be a no-op, as the job does not
+        exist anymore.
+
+        Args:
+            job_id (`str`): id of the job
+
+        Raises:
+            [`JobDoesNotExistError`]: if the job does not exist
+
+        Returns:
+            `JobDocument`: the deleted job. The document is stale: it does not exist in the database anymore.
+        """
+        job = JobDocument.get(job_id=job_id)
+        # ^ raises JobDoesNotExistError
+        logging.info(f"Deleting job {job_id} ({job.unicity_id}), status: {job.status.value}")
+        decrease_metric(job_type=job.type, status=job.status, difficulty=job.difficulty)
+        job.delete()
+        return job
+
+    def _get_oldest_waiting_job_of_random_namespace(
+        self,
+        namespaces: list[str],
+        priority: Priority,
+        filters: JobQueryFilters,
+        preview_namespaces: set[str],
+        excluded_unicity_ids: Optional[set[str]] = None,
+    ) -> Optional[JobDocument]:
+        """Get the oldest waiting job of a namespace picked at random, for a worker size, a preview job first.
+
+        First, a few of the namespaces that have a waiting job of the preview path (PREVIEW_JOB_TYPES) are tried,
+        with the type restriction. Only these picked namespaces are queried: the planner merges the created_at ordered
+        scans of at most 200 (namespace, type) ranges, and beyond it sorts all the waiting preview jobs in memory.
+        Then, without the type restriction, a few namespaces are tried, then the oldest waiting job among all the other
+        ones is returned. The namespaces are the same in both passes: a namespace with many preview jobs gets no more
+        workers, only the order of the jobs of the candidate namespaces changes.
+
+        The namespaces come from lists that can be a few seconds old: a picked namespace can have no waiting job
+        anymore.
+        """
+        unicity_filter: dict[str, Any] = {"unicity_id__nin": excluded_unicity_ids} if excluded_unicity_ids else {}
+        preview_candidates = [namespace for namespace in namespaces if namespace in preview_namespaces]
+        preview_picks = min(NAMESPACE_RANDOM_PICKS, len(preview_candidates))
+        picked_preview_namespaces = random.sample(preview_candidates, k=preview_picks)  # nosec
+        picked_namespaces = random.sample(namespaces, k=min(NAMESPACE_RANDOM_PICKS, len(namespaces)))  # nosec
+        other_namespaces = list(set(namespaces).difference(picked_namespaces))
+        queries: list[tuple[dict[str, Any], str]] = [
+            ({"namespace": namespace, "type__in": PREVIEW_JOB_TYPES}, QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME)
+            for namespace in picked_preview_namespaces
+        ] + [({"namespace": namespace}, NEXT_WAITING_JOB_BY_NAMESPACE_INDEX) for namespace in picked_namespaces]
+        if other_namespaces:
+            queries.append(({"namespace__in": other_namespaces}, NEXT_WAITING_JOB_BY_NAMESPACE_INDEX))
+        for query, index_hint in queries:
+            with StepProfiler("queue.start_job", "next_waiting_job"):
+                next_waiting_job = (
+                    JobDocument.objects(status=Status.WAITING, priority=priority, **query, **unicity_filter, **filters)
+                    .order_by("+created_at")
+                    .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                    .hint(index_hint)
+                    .no_cache()
+                    .first()
+                )
+            if next_waiting_job is not None:
+                return next_waiting_job
+        return None
+
+    def _get_waiting_namespaces(
+        self, priority: Priority, worker_size: WorkerSize, preview_only: bool = False
+    ) -> set[str]:
+        """List the namespaces with waiting jobs (of the preview path if preview_only), with a DISTINCT_SCAN.
+
+        The distinct command is used directly: the pymongo type stubs do not expose its hint option.
+        """
+        jobs_collection = JobDocument._get_collection()
+        query: dict[str, Any] = {
+            "priority": priority.value,
+            "status": Status.WAITING.value,
+            "worker_size": worker_size.value,
+        }
+        index_hint = NEXT_WAITING_JOB_BY_NAMESPACE_INDEX
+        if preview_only:
+            query["type"] = {"$in": PREVIEW_JOB_TYPES}
+            index_hint = QUEUE_NEXT_WAITING_PREVIEW_JOB_INDEX_NAME
+        return self._cached(
+            ("waiting_namespaces", priority, worker_size, preview_only),
+            lambda: set(
+                jobs_collection.database.command(
+                    {"distinct": jobs_collection.name, "key": "namespace", "query": query, "hint": index_hint}
+                )["values"]
+            ),
+        )
+
     def _get_next_waiting_job_for_priority(
         self,
         priority: Priority,
@@ -428,6 +696,10 @@ class Queue:
         - if none, among the datasets that have the least started jobs:
           - ensuring that the unicity_id field is unique among the started jobs.
 
+        For a worker size, the job is the oldest one of a namespace picked at random among these namespaces, not the
+        oldest one of all of them: else all the workers of the size pick the same job, and all but one fail to start it.
+        And among these namespaces, a job of the preview path (PREVIEW_JOB_TYPES) is picked before the other jobs.
+
         Args:
             priority (`Priority`): The priority of the job.
             difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater or equal to this value are considered.
@@ -440,7 +712,8 @@ class Queue:
             `JobDocument`: the next waiting job for priority
         """
         logging.debug(f"Getting next waiting job for priority {priority}")
-        blocked_datasets = get_blocked_datasets()
+        with StepProfiler("queue.start_job", "blocked_datasets"):
+            blocked_datasets = self._cached(("blocked_datasets",), get_blocked_datasets)
         logging.debug(f"Blocked datasets: {blocked_datasets}")
 
         filters: JobQueryFilters = {}
@@ -449,35 +722,60 @@ class Queue:
             # Equality on worker_size is served by the index prefix; a range on difficulty is a residual filter
             # applied after the created_at sort, which made every poll scan all the older jobs of the other sizes.
             filters["worker_size"] = worker_size
-            index_hint = "priority_1_status_1_worker_size_1_created_at_1_dataset_1_namespace_1"
+            index_hint = NEXT_WAITING_JOB_BY_NAMESPACE_INDEX
         else:
-            if difficulty_min is not None and difficulty_min > DEFAULT_DIFFICULTY_MIN:
-                filters["difficulty__gt"] = difficulty_min
-            if difficulty_max is not None and difficulty_max < DEFAULT_DIFFICULTY_MAX:
-                filters["difficulty__lte"] = difficulty_max
+            filters.update(_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max))
             index_hint = "priority_1_status_1_created_at_1_difficulty_1_dataset_1_namespace_1"
         if blocked_datasets:
             filters["dataset__nin"] = blocked_datasets
         started_jobs = JobDocument.objects(status=Status.STARTED, **filters)
-        logging.debug(f"Number of started jobs: {started_jobs.count()}")
-        started_job_namespaces = [job.namespace for job in started_jobs.only("namespace")]
+        with StepProfiler("queue.start_job", "started_jobs"):
+            started_job_namespaces = self._cached(
+                ("started_job_namespaces", difficulty_min, difficulty_max),
+                lambda: [job.namespace for job in started_jobs.only("namespace")],
+            )
         logging.debug(f"Started job namespaces: {started_job_namespaces}")
 
-        next_waiting_job = (
-            JobDocument.objects(
-                status=Status.WAITING,
-                namespace__nin=set(started_job_namespaces),
+        next_waiting_job: Optional[JobDocument] = None
+        waiting_namespaces: set[str] = set()
+        preview_namespaces: set[str] = set()
+        if worker_size is not None:
+            # With namespace__nin, the index is walked in created_at order and every key of an excluded namespace
+            # is examined and discarded. A namespace with a huge backlog and one started job (e.g. 680k waiting
+            # jobs) made each poll examine all its keys. Instead, list the namespaces that have waiting jobs
+            # (a DISTINCT_SCAN: one key per namespace), keep those without started jobs, and query them with $in:
+            # the index bounds then skip the excluded namespaces entirely.
+            with StepProfiler("queue.start_job", "waiting_namespaces"):
+                waiting_namespaces = self._get_waiting_namespaces(priority=priority, worker_size=worker_size)
+            if not waiting_namespaces:
+                raise EmptyQueueError("no job available with the priority")
+            with StepProfiler("queue.start_job", "waiting_preview_namespaces"):
+                preview_namespaces = self._get_waiting_namespaces(
+                    priority=priority, worker_size=worker_size, preview_only=True
+                )
+            excluded_namespaces = set(started_job_namespaces)
+            next_waiting_job = self._get_oldest_waiting_job_of_random_namespace(
+                namespaces=[namespace for namespace in waiting_namespaces if namespace not in excluded_namespaces],
+                preview_namespaces=preview_namespaces,
                 priority=priority,
-                **filters,
+                filters=filters,
             )
-            .order_by("+created_at")
-            .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
-            # Pin the index: another index shares the (priority, status) prefix and the planner kept
-            # trialing both on every plan-cache miss, replanning constantly and saturating the primary CPU.
-            .hint(index_hint)
-            .no_cache()
-            .first()
-        )
+        else:
+            next_waiting_job = (
+                JobDocument.objects(
+                    status=Status.WAITING,
+                    namespace__nin=set(started_job_namespaces),
+                    priority=priority,
+                    **filters,
+                )
+                .order_by("+created_at")
+                .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                # Pin the index: another index shares the (priority, status) prefix and the planner kept
+                # trialing both on every plan-cache miss, replanning constantly and saturating the primary CPU.
+                .hint(index_hint)
+                .no_cache()
+                .first()
+            )
 
         # ^ no_cache should generate a query on every iteration, which should solve concurrency issues between workers
         if next_waiting_job is not None:
@@ -491,7 +789,10 @@ class Queue:
         # - exclude the waiting jobs which unicity_id is already in a started job
         # and, among the remaining waiting jobs, let's:
         # - select the oldest waiting job for the namespace with the least number of started jobs
-        started_unicity_ids = {job.unicity_id for job in started_jobs.only("unicity_id")}
+        started_unicity_ids = self._cached(
+            ("started_unicity_ids", difficulty_min, difficulty_max),
+            lambda: {job.unicity_id for job in started_jobs.only("unicity_id")},
+        )
         descending_frequency_namespace_counts = [
             [namespace, count] for namespace, count in Counter(started_job_namespaces).most_common()
         ]
@@ -503,19 +804,30 @@ class Queue:
         while descending_frequency_namespace_groups:
             least_common_namespaces_group = descending_frequency_namespace_groups.pop()
             logging.debug(f"Least common namespaces group: {least_common_namespaces_group}")
-            next_waiting_job = (
-                JobDocument.objects(
-                    status=Status.WAITING,
-                    namespace__in=least_common_namespaces_group,
-                    unicity_id__nin=started_unicity_ids,
+            if worker_size is not None:
+                next_waiting_job = self._get_oldest_waiting_job_of_random_namespace(
+                    namespaces=[
+                        namespace for namespace in least_common_namespaces_group if namespace in waiting_namespaces
+                    ],
+                    preview_namespaces=preview_namespaces,
                     priority=priority,
-                    **filters,
+                    filters=filters,
+                    excluded_unicity_ids=started_unicity_ids,
                 )
-                .order_by("+created_at")
-                .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
-                .no_cache()
-                .first()
-            )
+            else:
+                next_waiting_job = (
+                    JobDocument.objects(
+                        status=Status.WAITING,
+                        namespace__in=least_common_namespaces_group,
+                        unicity_id__nin=started_unicity_ids,
+                        priority=priority,
+                        **filters,
+                    )
+                    .order_by("+created_at")
+                    .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                    .no_cache()
+                    .first()
+                )
             if next_waiting_job is not None:
                 return next_waiting_job
         raise EmptyQueueError("no job available with the priority")
@@ -533,6 +845,8 @@ class Queue:
         - among the datasets that still have no started job.
         - if none, among the datasets that have the least started jobs:
           - ensuring that the unicity_id field is unique among the started jobs.
+        For a worker size, it's the oldest one of a namespace picked at random, a job of the preview path first (see
+        _get_next_waiting_job_for_priority).
 
         Args:
             difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater or equal to this value are considered.
@@ -553,69 +867,65 @@ class Queue:
                 )
         raise EmptyQueueError("no job available")
 
-    def _start_newest_job_and_delete_others(self, job: JobDocument) -> JobDocument:
-        """Start a job (the newest one for unicity_id) and delete the other ones.
+    def _start_newest_job_and_delete_others(
+        self, job: JobDocument, difficulty_min: Optional[int] = None, difficulty_max: Optional[int] = None
+    ) -> JobDocument:
+        """Start a job (the newest one for unicity_id in the difficulty range) and delete the older ones.
 
-        A lock is used to ensure that the job is not started by another worker.
+        The job is started with one conditional update: only a waiting job can be started, and the unique index on
+        the started jobs rejects a second started job for the same unicity_id.
 
         Args:
             job (`JobDocument`): the job to start
+            difficulty_min (`int`, *optional*): if not None, only jobs with a difficulty greater than this value are started.
+            difficulty_max (`int`, *optional*): if not None, only jobs with a difficulty lower or equal to this value are started.
 
         Raises:
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id.
-            [`LockTimeoutError`]: if the lock could not be acquired after 20 retries.
+            [`NoWaitingJobError`]: if no waiting job is left for the same unicity_id (another worker started it).
 
         Returns:
             `JobDocument`: the started job
         """
-        # could be a method of Job
-        RETRIES = 20
-        # uuid is used to differentiate between workers
-        # otherwise another worker might acquire the lock
-        lock_owner = str(uuid4())
-        try:
-            # retry for 2 seconds
-            with lock(
-                key=job.unicity_id,
-                owner=lock_owner,
-                sleeps=[0.1] * RETRIES,
-                ttl=lock.TTL.LOCK_TTL_SECONDS_TO_START_JOB,
-            ):
-                # get all the pending jobs for the same unicity_id
-                waiting_jobs = JobDocument.objects(unicity_id=job.unicity_id).order_by("-created_at")
-                datetime = get_datetime()
-                # raise if any job has already been started for unicity_id
-                num_started_jobs = waiting_jobs(status=Status.STARTED).count()
-                if num_started_jobs > 0:
-                    if num_started_jobs > 1:
-                        logging.critical(f"job {job.unicity_id} has been started {num_started_jobs} times. Max is 1.")
-                    raise AlreadyStartedJobError(f"job {job.unicity_id} has been started by another worker")
-                # get the most recent one
-                first_job = waiting_jobs.first()
-                if not first_job:
-                    raise NoWaitingJobError(f"no waiting job could be found for {job.unicity_id}")
-                # start it
-                if not JobDocument.objects(pk=str(first_job.pk), status=Status.WAITING).update(
-                    started_at=datetime,
-                    status=Status.STARTED,
-                    write_concern={"w": "majority", "fsync": True},
-                    read_concern={"level": "majority"},
-                ):
-                    raise AlreadyStartedJobError(f"job {job.unicity_id} has been started by another worker")
-                update_metrics_for_type(
-                    dataset=first_job.dataset,
-                    job_type=first_job.type,
-                    previous_status=Status.WAITING,
-                    new_status=Status.STARTED,
-                    difficulty=first_job.difficulty,
+        with StepProfiler("queue.start_job", "start_newest_job"):
+            # the mongo-types stubs miss the WriteConcern arguments and type ReturnDocument.AFTER as a bool
+            collection = JobDocument._get_collection().with_options(
+                write_concern=WriteConcern(w="majority", fsync=True)  # type: ignore[call-arg]
+            )
+            try:
+                # most recently queued first: created_at can be inherited (PREVIEW_PATH)
+                started_job_son = collection.find_one_and_update(
+                    JobDocument.objects(
+                        unicity_id=job.unicity_id,
+                        status=Status.WAITING,
+                        **_get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max),
+                    )._query,
+                    {"$set": {"status": Status.STARTED.value, "started_at": get_datetime()}},
+                    sort=[("_id", DESCENDING)],
+                    return_document=ReturnDocument.AFTER,  # type: ignore[arg-type]
                 )
-                # and delete the other waiting jobs, if any
-                self.delete_waiting_jobs_by_job_id(job_ids=[job.pk for job in waiting_jobs if job.pk != first_job.pk])
-                return first_job.reload()
-        except TimeoutError as err:
-            raise LockTimeoutError(
-                f"could not acquire the lock for job {job.unicity_id} after {RETRIES} retries."
-            ) from err
+            except DuplicateKeyError as err:
+                raise AlreadyStartedJobError(f"job {job.unicity_id} has been started by another worker") from err
+            if started_job_son is None:
+                raise NoWaitingJobError(f"no waiting job could be found for {job.unicity_id}")
+            started_job = JobDocument._from_son(started_job_son)
+            update_metrics_for_type(
+                dataset=started_job.dataset,
+                job_type=started_job.type,
+                previous_status=Status.WAITING,
+                new_status=Status.STARTED,
+                difficulty=started_job.difficulty,
+            )
+            # and delete the older waiting jobs, if any: a job queued after the start must run after this one
+            other_waiting_job_ids = [
+                other_job.pk
+                for other_job in JobDocument.objects(
+                    unicity_id=job.unicity_id, status=Status.WAITING, pk__lt=started_job.pk
+                ).only("id")
+            ]
+            if other_waiting_job_ids:
+                self.delete_waiting_jobs_by_job_id(job_ids=other_waiting_job_ids)
+            return started_job
 
     def start_job(
         self,
@@ -624,8 +934,7 @@ class Queue:
     ) -> JobInfo:
         """Start the next job in the queue.
 
-        The job is moved from the waiting state to the started state. A lock is used to ensure that only one worker
-        can start a job at a time.
+        The job is moved from the waiting state to the started state. Only one job per unicity_id can be started.
 
         Args:
             difficulty_min: if not None, only jobs with a difficulty greater or equal to this value are considered.
@@ -635,7 +944,7 @@ class Queue:
             [`EmptyQueueError`]: if there is no job in the queue, within the limit of the maximum number of started jobs
                 for a dataset
             [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id
-            [`LockTimeoutError`]: if the lock cannot be acquired
+            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime
 
         Returns:
             `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
@@ -648,8 +957,65 @@ class Queue:
         )
         logging.debug(f"job found: {next_waiting_job}")
         # ^ can raise EmptyQueueError
-        started_job = self._start_newest_job_and_delete_others(job=next_waiting_job)
+        started_job = self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        )
         return started_job.info()
+
+    def start_job_of_revision(
+        self,
+        job_types: list[str],
+        dataset: str,
+        revision: str,
+        priority: Priority,
+        difficulty_min: Optional[int] = None,
+        difficulty_max: Optional[int] = None,
+    ) -> JobInfo:
+        """Start the oldest waiting job of these types for a dataset revision, outside of the namespace fairness.
+
+        The worker that finished a job on the path to a first preview starts the next step itself: else the next step
+        waits for a worker that picks its namespace at random, which takes ~10s when all the workers are busy.
+
+        Args:
+            job_types (`list[str]`): the types of the job to start.
+            dataset (`str`): the dataset.
+            revision (`str`): the revision of the dataset.
+            priority (`Priority`): the priority of the job to start.
+            difficulty_min: if not None, only jobs with a difficulty greater than this value are considered.
+            difficulty_max: if not None, only jobs with a difficulty lower or equal to this value are considered.
+
+        Raises:
+            [`EmptyQueueError`]: if there is no such waiting job, or if the dataset is blocked
+            [`AlreadyStartedJobError`]: if a started job already exist for the same unicity_id
+            [`NoWaitingJobError`]: if the job has been started by another worker in the meantime
+
+        Returns:
+            `JobInfo`: the job id, the type, the input arguments: dataset, revision, config and split
+        """
+        if dataset in self._cached(("blocked_datasets",), get_blocked_datasets):
+            raise EmptyQueueError(f"the dataset {dataset} is blocked")
+        filters = _get_difficulty_filters(difficulty_min=difficulty_min, difficulty_max=difficulty_max)
+        with StepProfiler("queue.start_job_of_revision", "next_waiting_job"):
+            next_waiting_job = (
+                JobDocument.objects(
+                    type__in=job_types,
+                    dataset=dataset,
+                    status=Status.WAITING,
+                    revision=revision,
+                    priority=priority,
+                    **filters,
+                )
+                .order_by("+created_at")
+                .only("type", "dataset", "revision", "config", "split", "priority", "unicity_id")
+                .hint("type_1_dataset_1_status_1")
+                .no_cache()
+                .first()
+            )
+        if next_waiting_job is None:
+            raise EmptyQueueError(f"no waiting job of types {job_types} for {dataset} at {revision}")
+        return self._start_newest_job_and_delete_others(
+            job=next_waiting_job, difficulty_min=difficulty_min, difficulty_max=difficulty_max
+        ).info()
 
     def get_job_with_id(self, job_id: str) -> JobDocument:
         """Get the job for a given job id.
@@ -697,30 +1063,28 @@ class Queue:
             raise StartedJobError(f"job {job.unicity_id} has an empty started_at field.")
         return job
 
-    def is_job_started(self, job_id: str) -> bool:
-        """Check if a job is started, with the correct values for started_at.
+    def get_started_job_priority(self, job_id: str) -> Optional[Priority]:
+        """Get the priority of a started job, which can change while the job runs.
 
         Args:
             job_id (`str`): id of the job
 
         Returns:
-            `bool`: whether the job exists, is started, and had the expected format (STARTED status, non-empty
-              started_at)
+            `Priority`, *optional*: the priority of the job, or None if the job does not exist, is not started, or had
+              not the expected format (STARTED status, non-empty started_at)
         """
         try:
-            self._get_started_job(job_id=job_id)
+            return self._get_started_job(job_id=job_id).priority
         except DoesNotExist:
             logging.error(f"job {job_id} does not exist.")
-            return False
         except StartedJobError as e:
             logging.debug(f"job {job_id} has not the expected format for a started job: {e}")
-            return False
-        return True
+        return None
 
     def finish_job(self, job_id: str) -> Optional[Priority]:
         """Finish a job in the queue.
 
-        The job is deleted. The existing locks are released. The duration is saved in pastJobs.
+        The job is deleted. The duration is saved in pastJobs.
 
         Args:
             job_id (`str`): id of the job
@@ -746,7 +1110,6 @@ class Queue:
             )
         job_priority = job.priority
         job.delete()
-        release_lock(key=job.unicity_id)
         if was_blocked:
             # The dataset is now rate-limited. Its waiting jobs must leave the queue: the next-waiting-job
             # query excludes blocked datasets with a residual `$nin` filter, so every worker would skip
@@ -793,7 +1156,6 @@ class Queue:
         existing_waiting_jobs = JobDocument.objects(dataset=dataset, status=Status.WAITING)
         for job in existing_waiting_jobs.no_cache():
             decrease_metric(job_type=job.type, status=job.status, difficulty=job.difficulty)
-            release_lock(key=job.unicity_id)
         num_deleted_jobs = existing_waiting_jobs.delete()
         return 0 if num_deleted_jobs is None else num_deleted_jobs
 
@@ -871,10 +1233,14 @@ class Queue:
         )
         return df
 
-    def has_pending_jobs(self, dataset: str, job_types: Optional[list[str]] = None) -> bool:
-        filters = {}
+    def has_pending_jobs(
+        self, dataset: str, job_types: Optional[list[str]] = None, status: Optional[Status] = None
+    ) -> bool:
+        filters: dict[str, Any] = {}
         if job_types:
             filters["type__in"] = job_types
+        if status:
+            filters["status"] = status
         return JobDocument.objects(**filters, dataset=dataset).count() > 0
 
     # special reports

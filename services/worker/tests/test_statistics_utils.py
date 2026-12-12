@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 The HuggingFace Authors.
 import datetime
+import io
 from collections.abc import Mapping
 from typing import Any, Optional, Union
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -237,6 +239,7 @@ def test_float_statistics(
         "int__large_values_column",
         "int__only_one_value_column",
         "int__only_one_value_null_column",
+        "int__two_adjacent_values_column",
     ],
 )
 def test_int_statistics(
@@ -291,6 +294,21 @@ def test_string_statistics(
         assert expected == computed
 
 
+def test_string_statistics_with_null_byte_labels() -> None:
+    data = pl.DataFrame({"col": ["a\x00b"] * 3 + ["a\ufffdb"] * 2 + ["c"] * 5 + [None] * 2})
+    computed = StringColumn(feature_name="col").compute_statistics(data=data)
+    assert computed["frequencies"] == {"a\ufffdb": 5, "c": 5}
+    assert computed["nan_count"] == 2
+
+
+def test_class_label_statistics_with_null_byte_names() -> None:
+    data = pl.DataFrame({"col": [0, 0, 1, NO_LABEL_VALUE]})
+    computed = ClassLabelColumn(
+        feature_name="col", feature_dict={"_type": "ClassLabel", "names": ["a\x00b", "c"]}
+    ).compute_statistics(data=data)
+    assert computed["frequencies"] == {"a\ufffdb": 2, "c": 1}
+
+
 @pytest.mark.parametrize(
     "column_name",
     [
@@ -322,6 +340,7 @@ def test_class_label_statistics(
         "list__int_column",
         "list__int_null_column",
         "list__int_all_null_column",
+        "list__int_two_adjacent_lengths_column",
         "list__string_column",
         "list__string_null_column",
         "list__string_all_null_column",
@@ -398,7 +417,7 @@ def test_audio_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["audio_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store audio as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = AudioColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -409,7 +428,7 @@ def test_audio_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(audio["path"], "rb").read() if audio else None for audio in audios]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = AudioColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -437,7 +456,7 @@ def test_video_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["video_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store audio as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = VideoColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -448,11 +467,28 @@ def test_video_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(video["path"], "rb").read() if video else None for video in videos]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = VideoColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
     assert computed == expected
+
+
+DASH_MANIFEST = b'<?xml version="1.0"?>\n<MPD profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"></MPD>\n'
+HLS_PLAYLIST = b"#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n"
+
+
+@pytest.mark.parametrize("column_class", [AudioColumn, VideoColumn])
+@pytest.mark.parametrize("manifest", [DASH_MANIFEST, HLS_PLAYLIST])
+def test_media_statistics_refuse_streaming_manifests(column_class: type[AudioColumn], manifest: bytes) -> None:
+    column = column_class(feature_name="media", hf_token=None, repo_id="dummy/repo", hash="hash")
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        column.get_duration(manifest)
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        column.get_duration({"bytes": manifest, "path": None})
+    with patch("libcommon.statistics_utils.HfFileSystem.open", return_value=io.BytesIO(manifest)):
+        with pytest.raises(ValueError, match="Streaming manifests"):
+            column.get_duration({"bytes": None, "path": "hf://datasets/dummy/repo@hash/media.m4a"})
 
 
 @pytest.mark.parametrize(
@@ -474,7 +510,7 @@ def test_image_statistics(
     parquet_filename = parquet_directory / "data.parquet"
     dataset_table = datasets["image_statistics"].data
     dataset_table_embedded = embed_table_storage(dataset_table)  # store image as bytes instead of paths to files
-    pq.write_table(dataset_table_embedded, parquet_filename)  # type: ignore
+    pq.write_table(dataset_table_embedded, parquet_filename)
     computed = ImageColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])
@@ -485,7 +521,7 @@ def test_image_statistics(
     pa_table_bytes = pa.Table.from_pydict(
         {column_name: [open(image["path"], "rb").read() if image else None for image in images]}
     )
-    pq.write_table(pa_table_bytes, parquet_filename)  # type: ignore
+    pq.write_table(pa_table_bytes, parquet_filename)
     computed = ImageColumn(
         feature_name=column_name, hf_token=None, repo_id="dummy/repo", hash="hash"
     ).compute_statistics(parquet_paths=[parquet_filename])

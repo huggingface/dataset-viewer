@@ -15,12 +15,19 @@ import polars as pl
 import pyarrow.parquet as pq
 from datasets import Features
 from huggingface_hub import HfFileSystem
-from tqdm.contrib.concurrent import thread_map
 
 from libcommon.exceptions import (
     StatisticsComputationError,
 )
-from libcommon.utils import datetime_to_string, get_timezone, identify_datetime_format, is_datetime
+from libcommon.utils import (
+    STREAMING_MANIFEST_PROBE_SIZE,
+    datetime_to_string,
+    get_timezone,
+    identify_datetime_format,
+    is_datetime,
+    raise_if_streaming_manifest,
+    thread_map,
+)
 
 DECIMALS = 5
 NUM_BINS = 10
@@ -176,12 +183,8 @@ def compute_histogram(
     bin_edges = generate_bins(
         min_value=min_value, max_value=max_value, column_name=column_name, column_type=column_type, n_bins=n_bins
     )
-    if len(bin_edges) == 2:  # possible if min == max (=data has only one value)
-        if bin_edges[0] != bin_edges[1]:
-            raise StatisticsComputationError(
-                f"Got unexpected result during histogram computation for {column_name=}, {column_type=}: "
-                f" len({bin_edges=}) is 2 but {bin_edges[0]=} != {bin_edges[1]=}. "
-            )
+    if len(bin_edges) == 2:
+        # one bin: possible if min == max (=data has only one value), or for int data if max == min + 1
         hist = [int(df[column_name].is_not_null().sum())]
     elif len(bin_edges) > 2:
         reversed_bins = [-1 * edge for edge in bin_edges[::-1]]
@@ -255,6 +258,15 @@ def value_counts(data: pl.DataFrame, column_name: str) -> dict[Any, Any]:
     """Compute counts of distinct values in a column of a dataframe."""
 
     return dict(data[column_name].value_counts().rows())
+
+
+def frequencies_with_storable_keys(labels2counts: dict[str, int]) -> dict[str, int]:
+    """Replace the NULL byte, refused in the keys of a Mongo document, and sum the counts of the labels that merge."""
+    frequencies: dict[str, int] = {}
+    for label, count in labels2counts.items():
+        key = label.replace("\x00", "\ufffd")
+        frequencies[key] = frequencies.get(key, 0) + count
+    return frequencies
 
 
 def nan_count_proportion(data: pl.DataFrame, column_name: str, n_samples: int) -> tuple[int, float]:
@@ -365,7 +377,7 @@ class ClassLabelColumn(Column):
             no_label_count=no_label_count,
             no_label_proportion=no_label_proportion,
             n_unique=num_classes,
-            frequencies=labels2counts,
+            frequencies=frequencies_with_storable_keys(labels2counts),
         )
 
     def compute_and_prepare_response(self, data: pl.DataFrame) -> StatisticsPerColumnItem:
@@ -520,7 +532,7 @@ class StringColumn(Column):
                 no_label_count=0,
                 no_label_proportion=0.0,
                 n_unique=len(labels2counts),
-                frequencies=labels2counts,
+                frequencies=frequencies_with_storable_keys(labels2counts),
             )
 
         lengths_df = self.compute_transformed_data(data)
@@ -637,13 +649,8 @@ class MediaColumn(Column):
     def compute_transformed_data(self, parquet_paths: list[Path], transform_func: Callable[[Any], Any]) -> list[Any]:
         transformed_values = []
         for filename in parquet_paths:
-            shard_items = pq.read_table(filename, columns=[self.name]).to_pydict()[self.name]  # type: ignore
-            shard_transformed_values = thread_map(
-                transform_func,
-                shard_items,
-                desc=f"Transforming values of {self.__class__.__name__} {self.name} for {filename.name}",
-                leave=False,
-            )
+            shard_items = pq.read_table(filename, columns=[self.name]).to_pydict()[self.name]
+            shard_transformed_values = thread_map(transform_func, shard_items)
             transformed_values.extend(shard_transformed_values)
         return transformed_values
 
@@ -687,6 +694,7 @@ class MediaColumn(Column):
     def open(self, example: Optional[Union[bytes, dict[str, Any]]]) -> Union[io.BytesIO, nullcontext[None]]:
         if isinstance(example, dict):
             if example["bytes"] is not None:
+                raise_if_streaming_manifest(example["bytes"])
                 return io.BytesIO(example["bytes"])
             else:
                 path = example["path"]
@@ -695,8 +703,16 @@ class MediaColumn(Column):
                 path = "hf://" + posixpath.relpath(path, start="hf://")
                 if not path.startswith(self.repo_dir_with_commit_hash + "/"):
                     raise ValueError(f"Data files don't belong to {self.repo_dir}")
-                return HfFileSystem(token=self.hf_token).open(example["path"], "rb")  # type: ignore
+                file = HfFileSystem(token=self.hf_token).open(example["path"], "rb")
+                try:
+                    raise_if_streaming_manifest(file.read(STREAMING_MANIFEST_PROBE_SIZE))
+                except ValueError:
+                    file.close()
+                    raise
+                file.seek(0)
+                return file  # type: ignore
         elif isinstance(example, bytes):
+            raise_if_streaming_manifest(example)
             return io.BytesIO(example)
         else:
             return nullcontext()

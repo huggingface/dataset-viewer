@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
+import errno
 import io
 import os
 import zipfile
@@ -12,9 +13,12 @@ from unittest.mock import patch
 
 import datasets.builder
 import datasets.config
+import datasets.exceptions
 import datasets.info
 import fsspec
+import httpx2
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import requests
@@ -23,9 +27,20 @@ from datasets.packaged_modules.generator.generator import (
     Generator as ParametrizedGeneratorBasedBuilder,
 )
 from datasets.utils.py_utils import asdict
+from huggingface_hub import hf_file_system
 from huggingface_hub._commit_api import CommitOperation, CommitOperationAdd
+from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import HfApi
 from libcommon.dtos import JobInfo, JobParams, Priority
+from libcommon.exceptions import (
+    CreateCommitError,
+    DatasetGenerationError,
+    FileSystemError,
+    HfHubError,
+    ParquetBrotliCompressionNotSupportedError,
+    StorageQuotaExceededError,
+    UnreadableParquetFileError,
+)
 from libcommon.queue.jobs import Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import upsert_response
@@ -44,6 +59,7 @@ from worker.job_runners.config.parquet_and_info import (
     get_delete_operations,
     get_urlpaths_in_gen_kwargs,
     get_writer_batch_size_from_info,
+    hf_file_system_reads_with_timeout,
     limit_parquet_writes,
     list_generated_parquet_files,
     parse_repo_filename,
@@ -156,6 +172,83 @@ def test_compute(
     assert_content_is_equal(content, hub_responses_public["parquet_and_info_response"])
 
 
+def generation_error_from(cause: Exception) -> datasets.exceptions.DatasetGenerationError:
+    try:
+        raise datasets.exceptions.DatasetGenerationError("An error occurred while generating the dataset") from cause
+    except datasets.exceptions.DatasetGenerationError as err:
+        return err
+
+
+@pytest.mark.parametrize(
+    "error,expected_error",
+    [
+        # the worker errors are not cached as a DatasetGenerationError (501, a dataset problem)
+        (generation_error_from(OSError(errno.ENOSPC, "No space left on device")), OSError),
+        (generation_error_from(MemoryError()), MemoryError),
+        (generation_error_from(ValueError("bad row")), DatasetGenerationError),
+        (generation_error_from(requests.exceptions.ReadTimeout("Read timed out")), HfHubError),
+        # the builders of the data files formats raise plain errors before the generation of the examples
+        (ValueError("The TAR archives of the dataset should be in WebDataset format"), DatasetGenerationError),
+        # the job manager caches the other network errors as HfHubError
+        (
+            requests.exceptions.ConnectionError("Failed to resolve 'huggingface.co'"),
+            requests.exceptions.ConnectionError,
+        ),
+    ],
+)
+def test_compute_classifies_the_conversion_errors(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_responses_public: HubDatasetTest,
+    error: Exception,
+    expected_error: type[Exception],
+) -> None:
+    dataset = hub_responses_public["name"]
+    config = hub_responses_public["config_names_response"]["config_names"][0]["config"]
+    job_runner = get_job_runner(dataset, config, app_config)
+
+    job_runner.pre_compute()
+    with (
+        patch("worker.job_runners.config.parquet_and_info.copy_parquet_files", side_effect=error),
+        patch("worker.job_runners.config.parquet_and_info.stream_convert_to_parquet", side_effect=error),
+        pytest.raises(expected_error),
+    ):
+        list(job_runner.compute())
+    job_runner.post_compute()
+
+
+@pytest.mark.parametrize(
+    "error,expected_error",
+    [
+        (pa.ArrowInvalid("Parquet magic bytes not found in footer"), UnreadableParquetFileError),
+        (ValueError("Feature type 'Foo' not found."), UnreadableParquetFileError),
+        (MemoryError(), FileSystemError),
+        (PermissionError("Permission denied"), FileSystemError),
+    ],
+)
+def test_fill_builder_info_classifies_the_read_errors(
+    app_config: AppConfig,
+    two_parquet_files_paths: list[str],
+    error: Exception,
+    expected_error: type[Exception],
+    tmp_path: Path,
+) -> None:
+    builder = load_dataset_builder(
+        "parquet",
+        data_files={"train": two_parquet_files_paths},
+        cache_dir=str(tmp_path / "test_fill_builder_info_errors"),
+    )
+
+    with (
+        patch(
+            "worker.job_runners.config.parquet_and_info.retry_get_features_num_examples_size_and_num_bytes",
+            side_effect=error,
+        ),
+        pytest.raises(expected_error),
+    ):
+        fill_builder_info(builder, hf_endpoint=app_config.common.hf_endpoint, hf_token=None)
+
+
 @pytest.mark.parametrize(
     "name,expected",
     [("public", False), ("big", True)],
@@ -220,6 +313,21 @@ def test_supported_if_big_parquet(
     assert content
     assert len(content["parquet_files"]) == 1
     assert_content_is_equal(content, hub_responses_big["parquet_and_info_response"])
+
+
+def test_brotli_parquet_is_refused(
+    app_config: AppConfig,
+    get_job_runner: GetJobRunner,
+    hub_public_brotli_parquet: str,
+) -> None:
+    dataset = hub_public_brotli_parquet
+    job_runner = get_job_runner(dataset, "default", app_config)
+    job_runner.pre_compute()
+    with pytest.raises(ParquetBrotliCompressionNotSupportedError):
+        list(job_runner.compute())
+    job_runner.post_compute()
+    hf_api = HfApi(endpoint=CI_HUB_ENDPOINT, token=CI_USER_TOKEN)
+    assert not hf_api.list_repo_refs(dataset, repo_type="dataset").converts
 
 
 def test_partially_converted_if_big_non_parquet(
@@ -417,6 +525,28 @@ def test_create_commits(
     filenames = hf_api.list_repo_files(repo_id=repo_id, repo_type="dataset")
     for i in range(NUM_FILES):
         assert f"{directory}/file{i}.txt" in filenames
+
+
+@pytest.mark.parametrize(
+    "status_code,expected_error",
+    [(HTTPStatus.FORBIDDEN, StorageQuotaExceededError), (HTTPStatus.INTERNAL_SERVER_ERROR, CreateCommitError)],
+)
+def test_create_commits_raises_on_the_storage_quota(status_code: int, expected_error: type[Exception]) -> None:
+    request = httpx2.Request("POST", "https://huggingface.co/datasets/dataset.git/info/lfs/objects/batch")
+    error = HfHubHTTPError(
+        "You have exceeded your public storage space.", response=httpx2.Response(status_code, request=request)
+    )
+    with (
+        patch("worker.job_runners.config.parquet_and_info.HF_HUB_HTTP_ERROR_RETRY_SLEEPS", [0]),
+        patch.object(HfApi, "create_commit", side_effect=error),
+        pytest.raises(expected_error),
+    ):
+        create_commits(
+            hf_api=HfApi(endpoint=CI_HUB_ENDPOINT, token=CI_USER_TOKEN),
+            repo_id="dataset",
+            operations=[CommitOperationAdd(path_in_repo="file.txt", path_or_fileobj=b"content")],
+            commit_message="test",
+        )
 
 
 GetDatasetConfigNamesJobRunner = Callable[[str, AppConfig], DatasetConfigNamesJobRunner]
@@ -640,7 +770,7 @@ def test_stream_convert_to_parquet_arrowbasedbuilder(
         one_sample_max_size = 100
         expected_max_dataset_size_bytes = max_dataset_size_bytes + one_sample_max_size
         assert (
-            sum(pq.ParquetFile(parquet_file.local_file).read().nbytes for parquet_file in parquet_files)  # type: ignore
+            sum(pq.ParquetFile(parquet_file.local_file).read().nbytes for parquet_file in parquet_files)
             < expected_max_dataset_size_bytes
         )
 
@@ -683,7 +813,7 @@ def test_stream_convert_to_parquet_generatorbasedbuilder(
         one_sample_max_size = 100
         expected_max_dataset_size_bytes = max_dataset_size_bytes + one_sample_max_size
         assert (
-            sum(pq.ParquetFile(parquet_file.local_file).read().nbytes for parquet_file in parquet_files)  # type: ignore
+            sum(pq.ParquetFile(parquet_file.local_file).read().nbytes for parquet_file in parquet_files)
             < expected_max_dataset_size_bytes
         )
 
@@ -971,5 +1101,15 @@ def test_disallow_embed_local_files(text_file: str, tmp_path: Path) -> None:
     )
     with disallow_embed_local_files():
         builder.download_and_prepare(file_format="parquet")
-        table = pq.read_table(list(Path(cache_dir).rglob("*.parquet"))[0])  # type: ignore
+        table = pq.read_table(list(Path(cache_dir).rglob("*.parquet"))[0])
         assert table.to_pydict() == {"image": [{"bytes": None, "path": text_file}]}
+
+
+def test_hf_file_system_reads_with_timeout() -> None:
+    # HfFileSystem reads the Xet files with the session that its module-level get_xet_session returns
+    with hf_file_system_reads_with_timeout():
+        session = hf_file_system.get_xet_session()
+        assert session is hf_file_system.get_xet_session()
+    assert hf_file_system.get_xet_session() is not session
+    assert "client.read_timeout=datetime.timedelta(seconds=10)" in repr(session)
+    assert "client.connect_timeout=datetime.timedelta(seconds=10)" in repr(session)

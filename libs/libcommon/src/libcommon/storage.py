@@ -4,6 +4,7 @@
 import logging
 import os
 import shutil
+import time
 from datetime import datetime, timedelta
 from os import PathLike, makedirs
 from pathlib import Path
@@ -122,6 +123,9 @@ def remove_dir(directory: StrPath) -> None:
     logging.debug(f"Directory removed: {directory}")
 
 
+EMPTY_DIRECTORY_GRACE_SECONDS = 60
+
+
 def clean_dir(root_folder: StrPath, expired_time_interval_seconds: int) -> None:
     """
     Delete temporary cache directories under a root folder.
@@ -139,18 +143,28 @@ def clean_dir(root_folder: StrPath, expired_time_interval_seconds: int) -> None:
         try:
             for name in files:
                 path = os.path.join(root, name)
-                last_access_time_value = os.path.getatime(path)
+                try:
+                    last_access_time_value = os.path.getatime(path)
+                except FileNotFoundError:
+                    if not os.path.islink(path):
+                        raise
+                    # a link of the hub cache whose blob was removed
+                    os.remove(path)
+                    total_files += 1
+                    continue
                 last_access_datetime = datetime.fromtimestamp(last_access_time_value).replace(tzinfo=None)
                 if last_access_datetime + timedelta(seconds=expired_time_interval_seconds) <= now:
                     logging.info(f"deleting file {path=} {last_access_datetime=}")
                     os.remove(path)
                     total_files += 1
-            try:
-                os.rmdir(root)
-                logging.info(f"deleting directory {root=} because it was empty")
-                total_dirs += 1
-            except OSError:
-                pass  # Ignore non-empty directories
+            # hf_hub_download creates empty directories before it writes in them: keep the recent ones
+            if time.time() - os.stat(root).st_ctime >= EMPTY_DIRECTORY_GRACE_SECONDS:
+                try:
+                    os.rmdir(root)
+                    logging.info(f"deleting directory {root=} because it was empty")
+                    total_dirs += 1
+                except OSError:
+                    pass  # Ignore non-empty directories
         except FileNotFoundError:
             logging.error(f"failed to delete {path=} because it has disappeared during the loop")
             total_disappeared_paths += 1

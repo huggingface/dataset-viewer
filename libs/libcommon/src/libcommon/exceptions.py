@@ -101,22 +101,27 @@ CacheableErrorCode = Literal[
     "InfoError",
     "JobManagerCrashedError",
     "JobManagerExceededMaximumDurationError",
+    "JobManagerExceededMaximumMemoryError",
+    "JobManagerTerminatedError",
     "LockedDatasetTimeoutError",
     "MissingSpawningTokenError",
     "NoSupportedFeaturesError",
     "NotSupportedDisabledRepositoryError",
     "NotSupportedDisabledViewerError",
     "NotSupportedPrivateRepositoryError",
+    "NotSupportedRenamedRepositoryError",
     "NotSupportedRepositoryNotFoundError",
     "NotSupportedTagNFAAError",
     "NormalRowsError",
     "ParameterMissingError",
+    "ParquetBrotliCompressionNotSupportedError",
     "ParquetResponseEmptyError",
     "PresidioScanNotEnabledForThisDataset",
     "PreviousStepFormatError",
     "PreviousStepStatusError",
     "PreviousStepStillProcessingError",
     "PolarsParquetReadError",
+    "ResponseNotStorableError",
     "RetryableConfigNamesError",
     "RowsPostProcessingError",
     "SplitsNamesError",
@@ -124,11 +129,13 @@ CacheableErrorCode = Literal[
     "SplitNotFoundError",
     "SplitParquetSchemaMismatchError",
     "SplitWithTooBigParquetError",
+    "StorageQuotaExceededError",
     "StreamingRowsError",
     "TooBigContentError",
     "TooLongColumnNameError",
     "TooManyColumnsError",
     "UnexpectedError",
+    "UnreadableParquetFileError",
 ]
 
 
@@ -159,7 +166,7 @@ class ConfigNamesError(CacheableError):
     """The config names could not be fetched."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "ConfigNamesError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "ConfigNamesError", cause, True)
 
 
 class ConfigNotFoundError(CacheableError):
@@ -186,21 +193,21 @@ class DataFilesNotFoundError(CacheableError):
     """No (supported) data files found."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DataFilesNotFoundError", cause, False)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DataFilesNotFoundError", cause, False)
 
 
 class DatasetGenerationError(CacheableError):
     """The dataset generation failed."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DatasetGenerationError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DatasetGenerationError", cause, True)
 
 
 class DatasetGenerationCastError(CacheableError):
     """The dataset generation failed because of a cast error."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "DatasetGenerationCastError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "DatasetGenerationCastError", cause, True)
 
 
 class DatasetNotFoundError(CacheableError):
@@ -261,7 +268,7 @@ class EmptyDatasetError(CacheableError):
     """The dataset has no data."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "EmptyDatasetError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "EmptyDatasetError", cause, True)
 
 
 class ExternalServerError(CacheableError):
@@ -275,7 +282,7 @@ class FeaturesError(CacheableError):
     """The features could not be fetched."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "FeaturesError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "FeaturesError", cause, True)
 
 
 class FeaturesResponseEmptyError(CacheableError):
@@ -289,9 +296,7 @@ class FileFormatMismatchBetweenSplitsError(CacheableError):
     """Couldn't infer the same data file format for all splits."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(
-            message, HTTPStatus.INTERNAL_SERVER_ERROR, "FileFormatMismatchBetweenSplitsError", cause, False
-        )
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "FileFormatMismatchBetweenSplitsError", cause, False)
 
 
 class FileSystemError(CacheableError):
@@ -341,6 +346,32 @@ class JobManagerExceededMaximumDurationError(CacheableError):
         )
 
 
+class JobManagerTerminatedError(CacheableError):
+    """The worker was restarted (SIGTERM, for example on a deploy) while it ran the job."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="JobManagerTerminatedError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class JobManagerExceededMaximumMemoryError(CacheableError):
+    """The job runner was killed because the job used too much memory."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="JobManagerExceededMaximumMemoryError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
 class LockedDatasetTimeoutError(CacheableError):
     """A dataset is locked by another job."""
 
@@ -382,6 +413,15 @@ class ParameterMissingError(CacheableError):
         )
 
 
+class ParquetBrotliCompressionNotSupportedError(CacheableError):
+    """A Parquet file uses the BROTLI compression codec, which is not supported."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message, HTTPStatus.NOT_IMPLEMENTED, "ParquetBrotliCompressionNotSupportedError", cause, False
+        )
+
+
 class ParquetResponseEmptyError(CacheableError):
     """No parquet files were found for split."""
 
@@ -414,7 +454,7 @@ class PreviousStepStillProcessingError(CacheableError):
     """The previous steps are still being processed."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "PreviousStepStillProcessingError", cause, False)
+        super().__init__(message, HTTPStatus.SERVICE_UNAVAILABLE, "PreviousStepStillProcessingError", cause, False)
 
 
 class RetryableConfigNamesError(CacheableError):
@@ -428,7 +468,7 @@ class RowsPostProcessingError(CacheableError):
     """The rows could not be post-processed successfully."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "RowsPostProcessingError", cause, False)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "RowsPostProcessingError", cause, False)
 
 
 class SplitsNamesError(CacheableError):
@@ -478,11 +518,18 @@ class StatisticsComputationError(CacheableError):
         super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "ComputationError", cause, True)
 
 
+class StorageQuotaExceededError(CacheableError):
+    """The Hub refused the parquet files: the owner of the dataset has no storage left."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "StorageQuotaExceededError", cause, True)
+
+
 class StreamingRowsError(CacheableError):
     """The rows could not be fetched in streaming mode."""
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
-        super().__init__(message, HTTPStatus.INTERNAL_SERVER_ERROR, "StreamingRowsError", cause, True)
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "StreamingRowsError", cause, True)
 
 
 class TooBigContentError(CacheableError):
@@ -493,6 +540,19 @@ class TooBigContentError(CacheableError):
             message=message,
             status_code=HTTPStatus.NOT_IMPLEMENTED,
             code="TooBigContentError",
+            cause=cause,
+            disclose_cause=False,
+        )
+
+
+class ResponseNotStorableError(CacheableError):
+    """The response could not be stored in the cache database."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(
+            message=message,
+            status_code=HTTPStatus.NOT_IMPLEMENTED,
+            code="ResponseNotStorableError",
             cause=cause,
             disclose_cause=False,
         )
@@ -526,6 +586,13 @@ class UnexpectedError(CacheableError):
         logging.error(message, exc_info=cause)
 
 
+class UnreadableParquetFileError(CacheableError):
+    """A parquet file is corrupt, or uses a feature that the viewer does not support."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "UnreadableParquetFileError", cause, True)
+
+
 class DatasetWithScriptNotSupportedError(CacheableError):
     """We don't support some datasets because they have a dataset script."""
 
@@ -554,6 +621,13 @@ class NotSupportedRepositoryNotFoundError(NotSupportedError):
 
     def __init__(self, message: str, cause: Optional[BaseException] = None):
         super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "NotSupportedRepositoryNotFoundError", cause, False)
+
+
+class NotSupportedRenamedRepositoryError(NotSupportedError):
+    """The repository has been renamed: its old name redirects to the new one, which has its own cache entries."""
+
+    def __init__(self, message: str, cause: Optional[BaseException] = None):
+        super().__init__(message, HTTPStatus.NOT_IMPLEMENTED, "NotSupportedRenamedRepositoryError", cause, False)
 
 
 class NotSupportedDisabledViewerError(NotSupportedError):

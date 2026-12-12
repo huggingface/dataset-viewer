@@ -31,6 +31,9 @@ from pymongoarrow.api import Schema, find_pandas_all
 from libcommon.constants import (
     CACHE_COLLECTION_RESPONSES,
     CACHE_METRICS_COLLECTION,
+    CACHE_MIN_DIFFICULTY_INDEX_FIELDS,
+    CACHE_MIN_DIFFICULTY_INDEX_FILTER,
+    CACHE_MIN_DIFFICULTY_INDEX_NAME,
     CACHE_MONGOENGINE_ALIAS,
     ERROR_CODES_TO_RETRY,
 )
@@ -114,6 +117,7 @@ PA_SCHEMA = Schema(
         "progress": pa.float64(),
         "updated_at": pa.timestamp("ms"),
         "failed_runs": pa.int32(),
+        "min_difficulty": pa.int32(),
     }
 )
 
@@ -134,10 +138,20 @@ class CachedResponseDocument(Document):
         updated_at (`datetime`): When the cache entry has been last updated.
           When read, it's an offset-naive datetime. Use pytz.UTC.localize() to make it timezone-aware.
         duration (`float`, *optional*): Duration of a corresponding job in seconds.
+        job_created_at (`datetime`, *optional*): When the job that produced this entry joined the queue.
+        job_started_at (`datetime`, *optional*): When a worker started that job (wait = job_started_at - job_created_at).
+        first_job_created_at (`datetime`, *optional*): When the first job for dataset_git_revision was queued (not the
+          git commit time). Kept across recomputes of the same revision.
+        first_success_at (`datetime`, *optional*): When this step first succeeded for dataset_git_revision. Kept
+          across recomputes of the same revision, even failed ones.
+        first_preview_revision (`str`, *optional*): Only on dataset-config-names entries: the last revision whose first
+          successful split-first-rows has been measured (time_to_first_preview_seconds), so that it is measured once.
         job_runner_version (`int`): The version of the job runner that cached the response.
         failed_runs (`int`): The number of failed_runs to get cached result.
         dataset_git_revision (`str`): The commit (of the git dataset repo) used to generate the response.
         progress (`float`): Progress percentage (between 0. and 1.) if the result is not complete yet.
+        min_difficulty (`int`, *optional*): The lowest difficulty for the next jobs of this artifact, whatever the
+          revision: set when a job was killed for memory, so that the next ones run on a bigger worker.
     """
 
     id = ObjectIdField(db_field="_id", primary_key=True, default=ObjectId)
@@ -157,10 +171,18 @@ class CachedResponseDocument(Document):
     details = DictField()
     updated_at = DateTimeField(default=get_datetime)
     duration = FloatField()
+    job_created_at = DateTimeField()
+    job_started_at = DateTimeField()
+    first_job_created_at = DateTimeField()
+    first_success_at = DateTimeField()
+    first_preview_revision = StringField()
+    min_difficulty = IntField()
 
     meta = {
         "collection": CACHE_COLLECTION_RESPONSES,
         "db_alias": CACHE_MONGOENGINE_ALIAS,
+        # the pods of a rollout (or a rollback) load the entries that the pods of the other version wrote
+        "strict": False,
         "indexes": [
             ("kind", "dataset", "config", "split"),
             ("dataset", "kind", "http_status"),
@@ -172,6 +194,11 @@ class CachedResponseDocument(Document):
             ("http_status", "error_code", "kind", "updated_at"),  # < recommended by Atlas
             ("kind", "http_status", "updated_at"),  # optimize updated_at range queries
             {"fields": ["kind", "updated_at", "dataset"], "name": "kind_updated"},
+            {
+                "fields": CACHE_MIN_DIFFICULTY_INDEX_FIELDS,
+                "name": CACHE_MIN_DIFFICULTY_INDEX_NAME,
+                "partialFilterExpression": CACHE_MIN_DIFFICULTY_INDEX_FILTER,
+            },
         ],
     }
     objects = QuerySetManager["CachedResponseDocument"]()
@@ -250,8 +277,9 @@ class CachedArtifactNotFoundError(Exception):
 
 
 def _update_metrics(kind: str, http_status: HTTPStatus, increase_by: int, error_code: Optional[str] = None) -> None:
-    CacheTotalMetricDocument.objects(kind=kind, http_status=http_status, error_code=error_code).upsert_one(
-        inc__total=increase_by
+    # not upsert_one: it reads the document back, and raises if the metrics collector deleted it in between
+    CacheTotalMetricDocument.objects(kind=kind, http_status=http_status, error_code=error_code).update_one(
+        upsert=True, inc__total=increase_by
     )
 
 
@@ -286,22 +314,57 @@ def upsert_response(
     progress: Optional[float] = None,
     updated_at: Optional[datetime] = None,
     duration: Optional[float] = None,
+    job_created_at: Optional[datetime] = None,
+    job_started_at: Optional[datetime] = None,
+    first_job_created_at: Optional[datetime] = None,
     failed_runs: int = 0,
-) -> None:
-    decrease_metric_for_artifact(kind=kind, dataset=dataset, config=config, split=split)
-    CachedResponseDocument.objects(kind=kind, dataset=dataset, config=config, split=split).upsert_one(
+    min_difficulty: Optional[int] = None,
+) -> tuple[Optional[datetime], bool]:
+    """Returns the first_job_created_at stored on the entry, which is kept from earlier computes of the revision, and
+    whether the response is the first success of the step for the revision.
+
+    The min_difficulty only grows, and is kept whatever the revision and the status of the next computes."""
+    updated_at = updated_at or get_datetime()
+    first_success_at = updated_at if http_status == HTTPStatus.OK else None
+    succeeded_before = False
+    previous = (
+        CachedResponseDocument.objects(kind=kind, dataset=dataset, config=config, split=split)
+        .only("http_status", "error_code", "dataset_git_revision", "first_job_created_at", "first_success_at")
+        .first()
+    )
+    if previous is not None:
+        if previous.dataset_git_revision == dataset_git_revision:
+            # a recompute (eg. from parquet after streaming, or a retry) keeps the per-revision timings, and missing
+            # ones stay unknown (entry computed before the fields existed, or moved by a smart update)
+            first_job_created_at = previous.first_job_created_at
+            if previous.first_success_at is not None or previous.http_status == HTTPStatus.OK:
+                first_success_at = previous.first_success_at
+                succeeded_before = True
+    # not upsert_one: it reads the document again after the write, and raises if a deletion of the dataset's cache
+    # removed it in between, which stopped the worker loop
+    CachedResponseDocument.objects(kind=kind, dataset=dataset, config=config, split=split).update_one(
+        upsert=True,
         content=content,
         http_status=http_status,
         error_code=error_code,
         details=details,
         dataset_git_revision=dataset_git_revision,
         progress=progress,
-        updated_at=updated_at or get_datetime(),
+        updated_at=updated_at,
         job_runner_version=job_runner_version,
         failed_runs=failed_runs,
         duration=duration,
+        job_created_at=job_created_at,
+        job_started_at=job_started_at,
+        first_job_created_at=first_job_created_at,
+        first_success_at=first_success_at,
+        # an explicit None would enter the partial index of min_difficulty
+        **({} if min_difficulty is None else {"max__min_difficulty": min_difficulty}),
     )
+    if previous is not None:
+        decrease_metric(kind=kind, http_status=previous.http_status, error_code=previous.error_code)
     increase_metric(kind=kind, http_status=http_status, error_code=error_code)
+    return first_job_created_at, http_status == HTTPStatus.OK and not succeeded_before
 
 
 def upsert_response_params(
@@ -315,15 +378,19 @@ def upsert_response_params(
     progress: Optional[float] = None,
     updated_at: Optional[datetime] = None,
     duration: Optional[float] = None,
+    job_created_at: Optional[datetime] = None,
+    job_started_at: Optional[datetime] = None,
+    first_job_created_at: Optional[datetime] = None,
     failed_runs: int = 0,
-) -> None:
+    min_difficulty: Optional[int] = None,
+) -> tuple[Optional[datetime], bool]:
     dataset, config, split, revision = (
         job_params["dataset"],
         job_params["config"],
         job_params["split"],
         job_params["revision"],
     )
-    upsert_response(
+    return upsert_response(
         kind=kind,
         dataset=dataset,
         config=config,
@@ -337,7 +404,30 @@ def upsert_response_params(
         progress=progress,
         updated_at=updated_at,
         duration=duration,
+        job_created_at=job_created_at,
+        job_started_at=job_started_at,
+        first_job_created_at=first_job_created_at,
         failed_runs=failed_runs,
+        min_difficulty=min_difficulty,
+    )
+
+
+def claim_first_preview(kind: str, dataset: str, revision: str, first_job_created_at: datetime) -> bool:
+    """Returns True for only one call per dataset revision: the first one.
+
+    The claim is an atomic update of the dataset-level entry of the kind for the revision. Its first_job_created_at must
+    be the one of the caller's job, so that a job planned later (eg. by the backfill) for a split without an entry for the
+    revision is not measured."""
+    return bool(
+        CachedResponseDocument.objects(
+            kind=kind,
+            dataset=dataset,
+            config=None,
+            split=None,
+            dataset_git_revision=revision,
+            first_job_created_at=first_job_created_at,
+            first_preview_revision__ne=revision,
+        ).update_one(set__first_preview_revision=revision)
     )
 
 
@@ -378,7 +468,10 @@ def update_revision_of_dataset_responses(dataset: str, old_revision: str, new_re
         `int`: The number of updated documents.
     """
     existing_cache = CachedResponseDocument.objects(dataset=dataset, dataset_git_revision=old_revision)
-    num_updated_cache_responses = existing_cache.update(dataset_git_revision=new_revision)
+    # the entries were computed for the old revision, so their per-revision timings are unknown for the new one
+    num_updated_cache_responses = existing_cache.update(
+        dataset_git_revision=new_revision, unset__first_job_created_at=True, unset__first_success_at=True
+    )
     return 0 if num_updated_cache_responses is None else num_updated_cache_responses
 
 
@@ -441,6 +534,7 @@ def get_response_without_content(
 class CacheEntryMetadata(CacheEntryWithoutContent):
     updated_at: datetime
     failed_runs: int
+    min_difficulty: Optional[int]
 
 
 # Note: we let the exceptions throw: it's the responsibility of the caller to manage them
@@ -458,6 +552,7 @@ def get_response_metadata(
                 "progress",
                 "updated_at",
                 "failed_runs",
+                "min_difficulty",
             )
             .get()
         )
@@ -471,6 +566,7 @@ def get_response_metadata(
         "progress": response.progress,
         "updated_at": response.updated_at,
         "failed_runs": response.failed_runs,
+        "min_difficulty": response.min_difficulty,
     }
 
 
@@ -602,19 +698,27 @@ def get_previous_step_or_raise(
     return response
 
 
+def _get_datasets(queryset: QuerySet[CachedResponseDocument], pipeline: list[dict[str, Any]]) -> set[str]:
+    # distinct returns all the names in one document, capped at 16MB: an aggregation cursor streams them in batches.
+    # Only used to build the backfill candidate list, which is re-checked per dataset against the primary.
+    return {
+        entry["_id"]
+        for entry in queryset.read_preference(ReadPreference.SECONDARY_PREFERRED).aggregate(
+            pipeline, allowDiskUse=True
+        )
+    }
+
+
 def get_all_datasets() -> set[str]:
-    # only used to build the backfill candidate list, which is re-checked per dataset against the primary
-    return set(
-        CachedResponseDocument.objects().read_preference(ReadPreference.SECONDARY_PREFERRED).distinct("dataset")
+    # the $sort lets mongo run a DISTINCT_SCAN on the index that starts with "dataset", without reading the documents
+    return _get_datasets(
+        CachedResponseDocument.objects(), [{"$sort": {"dataset": 1}}, {"$group": {"_id": "$dataset"}}]
     )
 
 
 def get_datasets_with_retryable_errors() -> set[str]:
-    # only used to build the backfill candidate list, which is re-checked per dataset against the primary
-    return set(
-        CachedResponseDocument.objects(error_code__in=ERROR_CODES_TO_RETRY)
-        .read_preference(ReadPreference.SECONDARY_PREFERRED)
-        .distinct("dataset")
+    return _get_datasets(
+        CachedResponseDocument.objects(error_code__in=ERROR_CODES_TO_RETRY), [{"$group": {"_id": "$dataset"}}]
     )
 
 
@@ -909,6 +1013,17 @@ def get_cache_entries_df(dataset: str, cache_kinds: Optional[list[str]] = None) 
     if cache_kinds:
         filters["kind"] = {"$in": cache_kinds}  # type: ignore
     return CachedResponseDocument.fetch_as_df(query=filters)
+
+
+def get_min_difficulties(dataset: str, kinds: list[str]) -> dict[tuple[str, Optional[str], Optional[str]], int]:
+    """The min_difficulty of the cache entries of the dataset that have one, by (kind, config, split)."""
+    return {
+        (response.kind, response.config, response.split): response.min_difficulty
+        for response in CachedResponseDocument.objects(
+            dataset=dataset, kind__in=kinds, min_difficulty__exists=True
+        ).only("kind", "config", "split", "min_difficulty")
+        if response.min_difficulty is not None
+    }
 
 
 def get_cache_count_for_dataset(dataset: str) -> int:

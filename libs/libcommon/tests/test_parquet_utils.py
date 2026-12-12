@@ -6,21 +6,28 @@ import shutil
 from collections.abc import Generator
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 import libviewer as lv
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset, Image, concatenate_datasets
+from datasets import Dataset, Features, Image, List, Value, concatenate_datasets
 from datasets.table import embed_table_storage
 from fsspec import AbstractFileSystem
 
+from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_utils import (
+    EmptyParquetMetadataError,
+    ParquetFileMetadataItem,
     RowsIndex,
     SchemaMismatchError,
     TooBigRows,
+    UnreadableParquetError,
     extract_split_directory_from_parquet_url,
+    features_from_arrow_schema,
     get_num_parquet_files_to_process,
+    get_split_parquet_files,
     parquet_export_is_partial,
 )
 from libcommon.resources import CacheMongoResource
@@ -114,7 +121,7 @@ def ds_parquet_metadata_dir(
         parquet_file_metadata_path.parent.mkdir(parents=True, exist_ok=True)
         with ds_fs.open(parquet_shard_path) as parquet_shard_f:
             with open(parquet_file_metadata_path, "wb") as parquet_file_metadata_f:
-                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)  # type: ignore
+                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)
     yield parquet_metadata_directory
     shutil.rmtree(Path(parquet_metadata_directory) / "ds")
 
@@ -158,7 +165,7 @@ def dataset_with_config_parquet_metadata(
                 "url": "https://fake.huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",  # noqa: E501
                 "filename": "0000.parquet",
                 "size": ds_fs.info("default/train/0000.parquet")["size"],
-                "num_rows": pq.read_metadata(ds_fs.open("default/train/0000.parquet")).num_rows,  # type: ignore
+                "num_rows": pq.read_metadata(ds_fs.open("default/train/0000.parquet")).num_rows,
                 "parquet_metadata_subpath": "ds/--/default/train/0000.parquet",
             }
         ]
@@ -185,7 +192,7 @@ def ds_empty_parquet_metadata_dir(
         parquet_file_metadata_path.parent.mkdir(parents=True, exist_ok=True)
         with ds_empty_fs.open(parquet_shard_path) as parquet_shard_f:
             with open(parquet_file_metadata_path, "wb") as parquet_file_metadata_f:
-                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)  # type: ignore
+                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)
     yield parquet_metadata_directory
     shutil.rmtree(Path(parquet_metadata_directory) / "ds_empty")
 
@@ -229,7 +236,7 @@ def dataset_empty_with_config_parquet_metadata(
                 "url": "https://fake.huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",  # noqa: E501
                 "filename": "0000.parquet",
                 "size": ds_empty_fs.info("default/train/0000.parquet")["size"],
-                "num_rows": pq.read_metadata(ds_empty_fs.open("default/train/0000.parquet")).num_rows,  # type: ignore
+                "num_rows": pq.read_metadata(ds_empty_fs.open("default/train/0000.parquet")).num_rows,
                 "parquet_metadata_subpath": "ds_empty/--/default/train/0000.parquet",
             }
         ]
@@ -256,7 +263,7 @@ def ds_sharded_parquet_metadata_dir(
         parquet_file_metadata_path.parent.mkdir(parents=True, exist_ok=True)
         with ds_sharded_fs.open(parquet_shard_path) as parquet_shard_f:
             with open(parquet_file_metadata_path, "wb") as parquet_file_metadata_f:
-                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)  # type: ignore
+                pq.read_metadata(parquet_shard_f).write_metadata_file(parquet_file_metadata_f)
     yield parquet_metadata_directory
     shutil.rmtree(Path(parquet_metadata_directory) / "ds_sharded")
 
@@ -302,7 +309,7 @@ def dataset_sharded_with_config_parquet_metadata(
                 "url": f"https://fake.huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/{parquet_file_path}",  # noqa: E501
                 "filename": os.path.basename(parquet_file_path),
                 "size": ds_sharded_fs.info(parquet_file_path)["size"],
-                "num_rows": pq.read_metadata(ds_sharded_fs.open(parquet_file_path)).num_rows,  # type: ignore
+                "num_rows": pq.read_metadata(ds_sharded_fs.open(parquet_file_path)).num_rows,
                 "parquet_metadata_subpath": f"ds_sharded/--/{parquet_file_path}",
             }
             for parquet_file_path in ds_sharded_fs.glob("default/**/*.parquet")
@@ -469,6 +476,8 @@ async def test_rows_index_query_with_too_big_rows(
     # test the same with page pruning API
     with pytest.raises(TooBigRows):
         await index.query_libviewer_index(offset=0, length=2)
+    with pytest.raises(TooBigRows):
+        await index.scan_size(offset=0, length=2)
 
 
 @pytest.mark.anyio
@@ -516,6 +525,31 @@ async def test_indexer_schema_mismatch_error_libviewer(
         await index.query_libviewer_index(offset=0, length=3)
 
 
+@pytest.mark.anyio
+async def test_rows_index_query_with_a_corrupt_parquet_file(
+    ds_sharded_fs: AbstractFileSystem,
+    dataset_sharded_with_config_parquet_metadata: dict[str, Any],
+    parquet_metadata_directory: StrPath,
+) -> None:
+    index = RowsIndex(
+        dataset="ds_sharded",
+        config="default",
+        split="train",
+        parquet_metadata_directory=parquet_metadata_directory,
+        hf_token="token",
+        max_scan_size=9999999999,
+        data_store=f"file://{ds_sharded_fs.local_root_dir}",
+    )
+    path = Path(ds_sharded_fs.local_root_dir) / "default/train/0000.parquet"
+    data = bytearray(path.read_bytes())
+    # the page header of the first column chunk follows the 4 bytes of the "PAR1" magic
+    data[4:20] = b"\xff" * 16
+    path.write_bytes(data)
+
+    with pytest.raises(UnreadableParquetError):
+        await index.query_libviewer_index(offset=0, length=2)
+
+
 @pytest.mark.parametrize(
     "parquet_url,expected",
     [
@@ -558,3 +592,105 @@ def test_get_num_parquet_files_to_index(
         max_size_bytes=max_size_bytes,
     )
     assert (num_files, num_bytes, num_rows) == expected
+
+
+@pytest.mark.parametrize(
+    "compression,refused",
+    [
+        ("brotli", True),
+        ({"text": "snappy", "label": "brotli"}, True),
+        ("snappy", False),
+        ("none", False),
+    ],
+)
+def test_get_num_parquet_files_to_process_refuses_brotli(
+    tmp_path: Path, compression: Union[str, dict[str, str]], refused: bool
+) -> None:
+    parquet_file_path = tmp_path / "0000.parquet"
+    pq.write_table(
+        pa.table({"text": ["Hello there", "General Kenobi"], "label": [0, 1]}),
+        parquet_file_path,
+        compression=compression,
+    )
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    parquet_metadata_directory.mkdir()
+    pq.read_metadata(parquet_file_path).write_metadata_file(parquet_metadata_directory / "0000.parquet")
+    parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds_brotli",
+            "config": "default",
+            "split": "train",
+            "url": "https://fake.huggingface.co/datasets/ds_brotli/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",  # noqa: E501
+            "filename": "0000.parquet",
+            "size": parquet_file_path.stat().st_size,
+            "num_rows": 2,
+            "parquet_metadata_subpath": "0000.parquet",
+        }
+    ]
+
+    if refused:
+        with pytest.raises(ParquetBrotliCompressionNotSupportedError):
+            get_num_parquet_files_to_process(
+                parquet_files=parquet_files,
+                parquet_metadata_directory=parquet_metadata_directory,
+                max_size_bytes=1_000_000,
+            )
+    else:
+        num_files, _, num_rows = get_num_parquet_files_to_process(
+            parquet_files=parquet_files,
+            parquet_metadata_directory=parquet_metadata_directory,
+            max_size_bytes=1_000_000,
+        )
+        assert (num_files, num_rows) == (1, 2)
+
+
+def test_get_split_parquet_files() -> None:
+    def item(config: str, split: str, filename: str) -> ParquetFileMetadataItem:
+        return ParquetFileMetadataItem(
+            dataset="ds",
+            config=config,
+            split=split,
+            url=f"https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/{config}/{split}/{filename}",
+            filename=filename,
+            size=1,
+            num_rows=1,
+            parquet_metadata_subpath=f"ds/{config}/{split}/{filename}",
+        )
+
+    parquet_files = [
+        item("default", "train", "0001.parquet"),
+        item("default", "test", "0000.parquet"),
+        item("default", "train", "0000.parquet"),
+    ]
+    assert [f["filename"] for f in get_split_parquet_files(parquet_files, config="default", split="train")] == [
+        "0000.parquet",
+        "0001.parquet",
+    ]
+    # a split the dataset does not have, like split=train on a dataset with only test
+    with pytest.raises(EmptyParquetMetadataError):
+        get_split_parquet_files([item("default", "test", "0000.parquet")], config="default", split="train")
+
+
+def test_features_from_arrow_schema_with_uuid(tmp_path: Path) -> None:
+    path = tmp_path / "0000.parquet"
+    # files written by other tools than datasets, like DuckDB or Spark, do not store the arrow schema
+    uuids = pa.array([b"0" * 16], type=pa.uuid())
+    table = pa.table(
+        {
+            "id": uuids,
+            "text": ["a"],
+            "row": pa.StructArray.from_arrays([uuids], names=["id"]),
+            "ids": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), uuids),
+        }
+    )
+    pq.write_table(table, path, store_schema=False)
+    features = features_from_arrow_schema(pq.read_schema(path))
+    assert features == Features(
+        {
+            "id": Value("fixed_size_binary[16]"),
+            "text": Value("string"),
+            "row": {"id": Value("fixed_size_binary[16]")},
+            "ids": List(Value("fixed_size_binary[16]")),
+        }
+    )
+    assert pq.read_table(path).cast(features.arrow_schema)["id"].to_pylist() == [b"0" * 16]

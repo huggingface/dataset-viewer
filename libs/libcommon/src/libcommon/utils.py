@@ -6,13 +6,14 @@ import functools
 import logging
 import mimetypes
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Optional, TypeVar, cast
 
-import orjson
+import meteorjson
 import pandas as pd
 import pytz
 from dateutil import parser
@@ -23,8 +24,8 @@ from libcommon.exceptions import DatasetInBlockListError
 from libcommon.storage import StrPath
 
 
-# orjson is used to get rid of errors with datetime (see allenai/c4)
-def orjson_default(obj: Any) -> Any:
+# meteorjson (the maintained fork of orjson) is used to get rid of errors with datetime (see allenai/c4)
+def json_default(obj: Any) -> Any:
     if isinstance(obj, bytes):
         # see https://stackoverflow.com/a/40000564/7351594 for example
         # the bytes are encoded with base64, and then decoded as utf-8
@@ -35,14 +36,16 @@ def orjson_default(obj: Any) -> Any:
     return str(obj)
 
 
-def orjson_dumps(content: Any) -> bytes:
-    return orjson.dumps(
-        content, option=orjson.OPT_UTC_Z | orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS, default=orjson_default
+def json_dumps(content: Any) -> bytes:
+    return meteorjson.dumps(
+        content,
+        option=meteorjson.OPT_UTC_Z | meteorjson.OPT_SERIALIZE_NUMPY | meteorjson.OPT_NON_STR_KEYS,
+        default=json_default,
     )
 
 
 def get_json_size(obj: Any) -> int:
-    """Returns the size of an object in bytes once serialized as JSON
+    """Returns the size of an object in bytes once serialized as JSON with json_dumps()
 
     Args:
         obj (`Any`): the Python object
@@ -50,7 +53,7 @@ def get_json_size(obj: Any) -> int:
     Returns:
         `int`: the size of the serialized object in bytes
     """
-    return len(orjson_dumps(obj))
+    return len(json_dumps(obj))
 
 
 # from https://stackoverflow.com/a/43848928/7351594
@@ -77,7 +80,7 @@ def serialize_and_truncate(obj: Any, max_bytes: int) -> str:
     Returns:
         `str`: the serialized object, truncated to max_bytes.
     """
-    serialized_bytes = orjson_dumps(obj)
+    serialized_bytes = json_dumps(obj)
     if len(serialized_bytes) <= max_bytes:
         raise SmallerThanMaxBytesError()
     # If text[max_bytes] is not a lead byte, back up until a lead byte is
@@ -247,6 +250,7 @@ def raise_if_blocked(
 
 
 FuncT = TypeVar("FuncT", bound=Callable[..., Any])
+T = TypeVar("T")
 RETRY_SLEEPS = (1, 1, 1, 10, 10, 10, 60, 60, 60, 10 * 60)
 RETRY_ON: tuple[type[Exception]] = (Exception,)
 
@@ -304,3 +308,27 @@ def download_file_from_hub(
         force_download=force_download,
         cache_dir=Path(cache_dir) if cache_dir is not None else None,
     )
+
+
+def thread_map(fn: Callable[..., T], *iterables: Iterable[Any], max_workers: Optional[int] = None) -> list[T]:
+    """Like `list(map(fn, *iterables))` in a thread pool, without the global lock of tqdm's `thread_map`."""
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        return list(executor.map(fn, *iterables))
+
+
+# Streaming manifests are not media files: FFmpeg's DASH and HLS demuxers would open the segment URLs they list. The
+# markers are those that FFmpeg's dash_probe and hls_probe look for, in the largest buffer FFmpeg probes (PROBE_BUF_MAX).
+# dash_probe accepts an MPD with any of its profile URNs, one of which does not contain the "dash:profile" substring.
+# hls_probe only matches "#EXTM3U" at the very start of the stream (strncmp at offset 0).
+STREAMING_MANIFEST_PROBE_SIZE = 1 << 20
+
+
+def is_streaming_manifest(data: bytes) -> bool:
+    head = data[:STREAMING_MANIFEST_PROBE_SIZE].lower()
+    is_dash = b"<mpd" in head and (b"dash:profile" in head or b"3gpp:pss:profile:dash1" in head)
+    return is_dash or head.startswith(b"#extm3u")
+
+
+def raise_if_streaming_manifest(data: bytes) -> None:
+    if is_streaming_manifest(data):
+        raise ValueError("Streaming manifests (DASH, HLS) are not supported")

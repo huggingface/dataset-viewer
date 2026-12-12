@@ -75,6 +75,9 @@ secrets:
   infisical:
     enabled: true
     env: "prod-us-east-1"
+    csi:
+      workloads:
+        clean-shared-index-cache: [MONGO_URL, SHARED_INDEX_CACHE_HF_TOKEN]
   mongoUrl:
     fromSecret: true
     secretName: ""
@@ -181,7 +184,7 @@ mongodbMigration:
 backfill:
   enabled: true
   log:
-    level: "debug"
+    level: "info"
   action: "backfill"
   schedule: "05 12 * * *"
   # every day
@@ -202,10 +205,10 @@ backfill:
 backfillRetryableErrors:
   enabled: true
   log:
-    level: "debug"
+    level: "info"
   action: "backfill-retryable-errors"
   schedule: "0 */2 * * *"
-  # every 30 minutes
+  # every 2 hours
   nodeSelector:
     role-datasets-server: "true"
   tolerations:
@@ -232,6 +235,20 @@ queueMetricsCollector:
   action: "collect-queue-metrics"
   schedule: "*/10 * * * *"
   # every ten minutes
+  nodeSelector:
+    role-datasets-server: "true"
+  tolerations:
+    - key: "huggingface.co/datasets-server"
+      operator: "Exists"
+      effect: "NoSchedule"
+  resources:
+    requests:
+      cpu: 1
+    limits:
+      cpu: 1
+      memory: "512Mi"
+
+cleanSharedIndexCache:
   nodeSelector:
     role-datasets-server: "true"
   tolerations:
@@ -314,6 +331,7 @@ admin:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
   resources:
     requests:
       cpu: 1
@@ -351,6 +369,7 @@ api:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
   resources:
     requests:
       cpu: "900m"
@@ -386,13 +405,14 @@ rows:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
   resources:
     requests:
       cpu: 1
-      memory: "8192Mi"
+      memory: "12288Mi"
     limits:
       cpu: 4
-      memory: "8192Mi"
+      memory: "12288Mi"
 
 search:
   # Number of uvicorn workers for running the application
@@ -400,13 +420,28 @@ search:
   # https://docs.gunicorn.org/en/stable/design.html#how-many-workers
   # but we only set to 2 to avoid OOM
   uvicornNumWorkers: "2"
+  # /healthcheck shares the 2 uvicorn workers with search queries; at the 1s default the kubelet
+  # killed the pods ~100 times a day under load. Same reason as the ALB health check timeout below.
+  livenessProbeTimeoutSeconds: 10
   nodeSelector:
     role-datasets-server-search: "true"
   tolerations:
     - key: "huggingface.co/datasets-server-search"
       operator: "Exists"
       effect: "NoSchedule"
-  replicas: 3
+  replicas: 5
+  # The pod has the node disk to itself (3.8 TB on r6id.16xlarge, evicted below 380 GB free) and filled it with indexes
+  # in about 2 hours. The cleaning keeps the files used in the last 10 minutes and the indexes being built (up to 1.1 TB
+  # at peak): the 1.4 TB left are for them and the query temporary files in /tmp (35 GB).
+  indexCacheMaxBytes: "2_000_000_000_000"
+  sharedIndexCache:
+    bucket: "huggingface/dataset-viewer-duckdb-index-cache"
+    secretName: "search-shared-index-cache"
+    infisicalSecretKey: "SHARED_INDEX_CACHE_HF_TOKEN"
+    # The hf-mount sidecar reaches 2-2.5 GiB within an hour and 4 GiB within 6 to 8 hours. An OOM kill leaves a dead
+    # mount in the search container (ENOTCONN) until the pod is recreated, and every pod then builds every index.
+    memoryRequest: "4Gi"
+    memoryLimit: "16Gi"
   service:
     type: NodePort
   ingress:
@@ -425,6 +460,7 @@ search:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
       # /healthcheck shares the 2 uvicorn workers with search queries, so it blocks under load
       alb.ingress.kubernetes.io/healthcheck-timeout-seconds: "10"
       alb.ingress.kubernetes.io/unhealthy-threshold-count: "5"
@@ -462,6 +498,7 @@ sseApi:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
   resources:
     requests:
       cpu: 1
@@ -480,7 +517,15 @@ workers:
     workerDifficultyMax: 100
     workerDifficultyMin: 70
     maxMemoryPct: 60
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 80
+    # Heavy jobs are long: a deploy must not kill the whole pool at once. maxSurge 0 creates no pod above the replica
+    # count (only the stopping pods overlap with their replacements).
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 25%
     nodeSelector:
       role-datasets-server-worker: "true"
     tolerations:
@@ -512,7 +557,15 @@ workers:
     workerDifficultyMax: 70
     workerDifficultyMin: 40
     maxMemoryPct: 70
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 80
+    # The preview jobs must not wait for the whole pool to restart on a deploy. maxSurge 0 creates no pod above the
+    # replica count (only the stopping pods overlap with their replacements).
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 25%
     nodeSelector:
       role-datasets-server-worker: "true"
     tolerations:
@@ -523,15 +576,18 @@ workers:
     autoscaling:
       enabled: true
       minReplicas: 10
-      maxReplicas: 80
+      maxReplicas: 130
       targets:
         - targetQueueName: "worker_size_jobs_count"
           targetQueueLength: 150
           targetWorkerSize: "medium"
+    # The medium jobs wait on I/O: a pod uses ~0.5 CPU and ~3Gi on average (6Gi before the jobs ran in a child
+    # process). The requests follow that usage, so 130 pods request less than 80 pods did with 1200m/10Gi. Keep the
+    # limits: the memory guards (maxMemoryPct, killJobMemoryPct, the job child size) are shares of the limit.
     resources:
       requests:
-        cpu: "1200m"
-        memory: "10Gi"
+        cpu: "600m"
+        memory: "6Gi"
       limits:
         cpu: 2
         memory: "14Gi"
@@ -544,6 +600,7 @@ workers:
     workerDifficultyMax: 40
     workerDifficultyMin: 0
     maxMemoryPct: 0
+    killJobMemoryPct: 90
     maxSystemMemoryPct: 0
     # The small CPU request packs a dozen light workers per node, so recreating them all at
     # once starves their cold start. Roll gradually instead, and keep maxSurge at 0 so the
@@ -581,13 +638,17 @@ workers:
         - targetQueueName: "worker_size_jobs_count"
           targetQueueLength: 150
           targetWorkerSize: "light"
+    # The executor, the worker loop and the web app use ~975Mi together before any job, so a
+    # 1Gi limit OOM-killed the pod on almost every job (~2,900 restarts a day). The request
+    # matches that idle usage; the CPU request already caps a node at ~17 light workers, and
+    # 17 x 1536Mi (25.5Gi) stays under the ~30Gi allocatable of an r6id.xlarge.
     resources:
       requests:
         cpu: 200m
-        memory: "100Mi"
+        memory: "1Gi"
       limits:
         cpu: 2
-        memory: "1Gi"
+        memory: "1536Mi"
 
 webhook:
   # Number of uvicorn workers for running the application
@@ -615,10 +676,12 @@ webhook:
       alb.ingress.kubernetes.io/scheme: "internal"
       alb.ingress.kubernetes.io/load-balancer-name: "datasets-server-prod-int"
       alb.ingress.kubernetes.io/group.name: "datasets-server-internal"
+      alb.ingress.kubernetes.io/load-balancer-attributes: "idle_timeout.timeout_seconds=600"
+  # 9 uvicorn workers of about 500 MiB each: at 4Gi the pods were OOM killed 50 to 130 times a day
   resources:
     requests:
       cpu: 4
-      memory: "4Gi"
+      memory: "8Gi"
     limits:
       cpu: 4
-      memory: "4Gi"
+      memory: "8Gi"
