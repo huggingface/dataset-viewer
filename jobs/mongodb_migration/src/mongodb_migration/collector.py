@@ -114,6 +114,9 @@ from mongodb_migration.migrations._20261206150000_cache_retry_network_errors_of_
 from mongodb_migration.migrations._20261207090000_cache_reclassify_quota_and_transient_errors import (
     MigrationCacheReclassifyQuotaAndTransientErrors,
 )
+from mongodb_migration.migrations._20261212100000_cache_align_config_names_with_dataset_init import (
+    MigrationCacheAlignConfigNamesWithDatasetInit,
+)
 from mongodb_migration.renaming_migrations import (
     CacheRenamingMigration,
     QueueRenamingMigration,
@@ -454,5 +457,9 @@ class MigrationsCollector:
             MigrationCacheReclassifyQuotaAndTransientErrors(
                 version="20261207090000",
                 description="set the storage quota errors as not retried, and retry the transient errors",
+            ),
+            MigrationCacheAlignConfigNamesWithDatasetInit(
+                version="20261212100000",
+                description="give the dataset-config-names shortcut entries the update time of their dataset-init entry",
             ),
         ]

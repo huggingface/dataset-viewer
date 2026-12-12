@@ -130,10 +130,17 @@ class JobManager:
 
     def run_job(self) -> Iterator[JobResult]:
         job_result: Optional[JobResult] = None
+        # the shortcut entries are children of the job's entry: saved before it, they would be older than their parent,
+        # and the backfill would compute them again
+        shortcut_job_results: list[JobResult] = []
         try:
             self.runner.validate()
             for job_result in self.process():
-                yield job_result
+                if job_result["job_info"]["job_id"] == self.job_id:
+                    yield job_result
+                else:
+                    shortcut_job_results.append(job_result)
+            yield from shortcut_job_results
         except Exception:
             if job_result is None:
                 yield {
