@@ -481,6 +481,65 @@ async def test_rows_index_query_with_too_big_rows(
 
 
 @pytest.mark.anyio
+async def test_rows_index_fit_scan_returns_everything_that_fits(
+    ds_sharded: Dataset,
+    ds_sharded_fs: AbstractFileSystem,
+    dataset_sharded_with_config_parquet_metadata: dict[str, Any],
+    parquet_metadata_directory: StrPath,
+) -> None:
+    index = RowsIndex(
+        dataset="ds_sharded",
+        config="default",
+        split="train",
+        parquet_metadata_directory=parquet_metadata_directory,
+        hf_token="token",
+        max_scan_size=9999999999,
+        data_store=f"file://{ds_sharded_fs.local_root_dir}",
+    )
+
+    # every row fits: the requested length is returned, with the size of its scan
+    length, size = await index.fit_scan(offset=0, length=8)
+    assert length == 8
+    assert size == await index.scan_size(offset=0, length=8)
+    # an empty range is not big, whatever the limit
+    assert await index.fit_scan(offset=0, length=0) == (0, 0)
+
+    # half of the rows of the split: only the first half of them is read, but it is read for sure
+    index.max_scan_size = size // 2
+    fitted_length, fitted_size = await index.fit_scan(offset=0, length=8)
+    assert 1 <= fitted_length < 8
+    assert fitted_size <= index.max_scan_size
+    # the size is the one of the returned rows, not of the requested ones
+    assert fitted_size == await index.viewer_index.scan_size(offset=0, limit=fitted_length)
+    # and the rows that fit can be read: it's the first rows of the page
+    table, _truncated_cols = await index.query_libviewer_index(offset=0, length=fitted_length)
+    assert table.to_pydict() == ds_sharded[:fitted_length]
+
+
+@pytest.mark.anyio
+async def test_rows_index_fit_scan_with_rows_bigger_than_the_limit(
+    ds_sharded: Dataset,
+    ds_sharded_fs: AbstractFileSystem,
+    dataset_sharded_with_config_parquet_metadata: dict[str, Any],
+    parquet_metadata_directory: StrPath,
+) -> None:
+    index = RowsIndex(
+        dataset="ds_sharded",
+        config="default",
+        split="train",
+        parquet_metadata_directory=parquet_metadata_directory,
+        hf_token="token",
+        max_scan_size=1,
+        data_store=f"file://{ds_sharded_fs.local_root_dir}",
+    )
+
+    # one row alone is over the limit: no number of rows fits
+    with pytest.raises(TooBigRows) as exc_info:
+        await index.fit_scan(offset=0, length=2)
+    assert "one row alone" in str(exc_info.value)
+
+
+@pytest.mark.anyio
 async def test_rows_index_query_with_empty_dataset(
     ds_empty: Dataset,
     ds_empty_fs: AbstractFileSystem,
