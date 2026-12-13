@@ -6,6 +6,7 @@ import pytest
 import requests
 from libcommon.dtos import JobInfo, Priority, Status
 from libcommon.exceptions import SplitNamesFromStreamingError, StreamingRowsError
+from libcommon.orchestrator import DatasetBackfillPlan
 from libcommon.processing_graph import processing_graph
 from libcommon.queue.jobs import JobDocument, Queue
 from libcommon.resources import CacheMongoResource, QueueMongoResource
@@ -237,6 +238,13 @@ def test_run_job_and_finish_with_shortcuts(app_config: AppConfig) -> None:
     )
     assert cached_entry_metadata is not None
     assert cached_entry_metadata["failed_runs"] == 0
+
+    # the backfill doesn't see the shortcut entry as outdated by its parent
+    plan = DatasetBackfillPlan(dataset="dataset", revision="revision")
+    assert not any(
+        artifact_state.processing_step.name == JOB_TYPE
+        for artifact_state in plan.cache_status.cache_is_outdated_by_parent.values()
+    )
 
     # check children jobs
     children = processing_graph.get_children(JOB_WITH_SHORTCUTS_TYPE)
