@@ -117,6 +117,9 @@ from mongodb_migration.migrations._20261207090000_cache_reclassify_quota_and_tra
 from mongodb_migration.migrations._20261212100000_cache_align_config_names_with_dataset_init import (
     MigrationCacheAlignConfigNamesWithDatasetInit,
 )
+from mongodb_migration.migrations._20261214090000_cache_move_back_recomputed_root_entries import (
+    MigrationCacheMoveBackRecomputedRootEntries,
+)
 from mongodb_migration.renaming_migrations import (
     CacheRenamingMigration,
     QueueRenamingMigration,
@@ -461,5 +464,9 @@ class MigrationsCollector:
             MigrationCacheAlignConfigNamesWithDatasetInit(
                 version="20261212100000",
                 description="give the dataset-config-names shortcut entries the update time of their dataset-init entry",
+            ),
+            MigrationCacheMoveBackRecomputedRootEntries(
+                version="20261214090000",
+                description="move back the update time of the recomputed dataset-init and dataset-config-names entries",
             ),
         ]
