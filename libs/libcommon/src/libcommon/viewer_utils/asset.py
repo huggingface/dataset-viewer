@@ -935,6 +935,7 @@ def _render_trimesh_scene_to_png(
                     geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 mesh = pyrender.Mesh.from_trimesh(geom)
                 if isinstance(visual, trimesh.visual.TextureVisuals):
+                    # Read from the original material because trimesh drops our normal_scale attribute on copy.
                     _apply_normal_scale(mesh.primitives[0].material, getattr(visual.material, "normal_scale", 1))
                 geometries[name] = mesh
         except Exception:
