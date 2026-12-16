@@ -857,6 +857,22 @@ def _shrink_textures(mesh: "trimesh.Trimesh") -> None:
             texture.thumbnail((MESH_THUMBNAIL_MAX_TEXTURE_SIZE, MESH_THUMBNAIL_MAX_TEXTURE_SIZE), reducing_gap=None)
 
 
+def _apply_normal_scale(material: Any, scale: float) -> None:
+    """Bake glTF's normal scale into pyrender's RGB copy, since materials can share the original image."""
+    if scale == 1 or material.normalTexture is None:
+        return
+    if scale == 0:
+        material.normalTexture = None
+        return
+
+    # pyrender normalizes the decoded vector. Scale X and Y around the encoded zero, dividing
+    # all three axes equally for strengths above one to avoid clipping.
+    factors = np.array([scale, scale, 1.0]) / max(1, abs(scale))
+    table = np.rint((np.arange(256)[:, None] - 127.5) * factors + 127.5).astype(np.uint8)
+    rgb = material.normalTexture.source
+    rgb[:] = table[rgb, np.arange(3)]
+
+
 def _render_trimesh_scene_to_png(
     trimesh_scene: "trimesh.Scene",
     output_buffer: BytesIO,
@@ -917,7 +933,10 @@ def _render_trimesh_scene_to_png(
                 if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
                     # the shader reads the textures at the texture coordinates: it doesn't compile without them
                     geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
-                geometries[name] = pyrender.Mesh.from_trimesh(geom)
+                mesh = pyrender.Mesh.from_trimesh(geom)
+                if isinstance(visual, trimesh.visual.TextureVisuals):
+                    _apply_normal_scale(mesh.primitives[0].material, getattr(visual.material, "normal_scale", 1))
+                geometries[name] = mesh
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
             logger.warning(f"Skipping the geometry {name} while rendering a 3D thumbnail.", exc_info=True)

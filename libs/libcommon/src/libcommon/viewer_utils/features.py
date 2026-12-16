@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import zipfile
+from functools import cache
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional, Union
 from zlib import adler32
@@ -539,10 +540,30 @@ def _load_sog(file: Any) -> "trimesh.PointCloud":
     return point_cloud
 
 
+@cache
+def _patch_trimesh_normal_scale() -> None:
+    """Keep the per-material scale that trimesh discards when it resolves a normal texture to an image."""
+    from trimesh.exchange import gltf
+
+    parse_materials = gltf._parse_materials
+
+    def parse_with_scale(header: dict[str, Any], views: list[bytes], resolver: Any = None) -> list[Any]:
+        materials: list[Any] = parse_materials(header, views, resolver)  # type: ignore[no-untyped-call]
+        for material, spec in zip(materials, header.get("materials", [])):
+            normal = spec.get("normalTexture")
+            if isinstance(normal, dict) and isinstance(scale := normal.get("scale"), (int, float)):
+                material.normal_scale = scale
+        return materials
+
+    gltf._parse_materials = parse_with_scale
+
+
 def _load_mesh_scene(file: Any, file_type: str) -> "trimesh.Scene":
     """Load the 3D scene of a mesh file of one of the supported types."""
     import trimesh
 
+    if file_type == "glb":
+        _patch_trimesh_normal_scale()
     return _as_mesh_scene(_load_sog(file) if file_type == "sog" else trimesh.load(file, file_type=file_type))
 
 

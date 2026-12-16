@@ -363,6 +363,36 @@ def test_get_mesh_cell_value_with_bytes(storage_client_with_url_preparator: Stor
         assert file.read() == mesh_bytes
 
 
+def test_mesh_thumbnail_respects_normal_texture_scale(storage_client_with_url_preparator: StorageClient) -> None:
+    """A scaled GLB normal map should render like the same slope baked into its red and green channels."""
+    ensure_mesh_rendering()
+
+    def render(color: tuple[int, int, int], scale: float) -> np.ndarray:
+        plane = trimesh.Trimesh(
+            vertices=[[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+            faces=[[0, 1, 2], [0, 2, 3]],
+        )
+        plane.visual = trimesh.visual.TextureVisuals(  # type: ignore[no-untyped-call]
+            uv=plane.vertices[:, :2],
+            material=trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+                normalTexture=Image.new("RGB", (2, 2), color), doubleSided=True
+            ),
+        )
+
+        def set_scale(tree: dict[str, Any]) -> None:
+            tree["materials"][0]["normalTexture"]["scale"] = scale
+
+        glb = trimesh.exchange.gltf.export_glb(plane.scene(), tree_postprocessor=set_scale)  # type: ignore[no-untyped-call]
+        get_mesh_cell_value({"path": "mesh.glb", "bytes": glb}, storage_client_with_url_preparator)
+        path = storage_client_with_url_preparator.get_full_path(f"{mesh_asset_path(DEFAULT_ROW_IDX)}/mesh.glb.png")
+        return np.array(Image.open(path))
+
+    scaled = render((227, 28, 206), 0.2)
+    np.testing.assert_array_equal(scaled, render((147, 108, 206), 1.0))
+    assert not np.array_equal(scaled, render((227, 28, 206), 1.0))
+    np.testing.assert_array_equal(render((255, 128, 128), 0), render((128, 128, 255), 0))
+
+
 @pytest.mark.parametrize("path", [None, "mesh", "mesh.txt", "mesh.obj.bak"])
 def test_get_mesh_cell_value_without_known_file_type(
     path: Optional[str], storage_client_with_url_preparator: StorageClient
