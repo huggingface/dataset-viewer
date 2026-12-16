@@ -3,9 +3,12 @@
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 from libcommon.dtos import Priority
@@ -20,7 +23,7 @@ from worker.config import AppConfig
 from worker.job_runners.config.parquet import ConfigParquetJobRunner
 from worker.job_runners.config.parquet_and_info import ConfigParquetAndInfoJobRunner
 from worker.job_runners.config.parquet_metadata import ConfigParquetMetadataJobRunner
-from worker.job_runners.split.descriptive_statistics import SplitDescriptiveStatisticsJobRunner
+from worker.job_runners.split.descriptive_statistics import SplitDescriptiveStatisticsJobRunner, read_column
 from worker.resources import LibrariesResource
 
 from ...fixtures.hub import HubDatasetTest
@@ -336,6 +339,7 @@ def datetime_statistics_expected(datasets: Mapping[str, Dataset]) -> dict[str, A
         ("descriptive_statistics", None),
         ("descriptive_statistics_string_text", None),
         ("descriptive_statistics_not_supported", "NoSupportedFeaturesError"),
+        ("descriptive_statistics_first_columns", None),
         ("audio_statistics", None),
         ("image_statistics", None),
         ("datetime_statistics", None),
@@ -367,6 +371,7 @@ def test_compute(
         "descriptive_statistics": hub_responses_descriptive_statistics,
         "descriptive_statistics_string_text": hub_responses_descriptive_statistics_string_text,
         "descriptive_statistics_not_supported": hub_responses_descriptive_statistics_not_supported,
+        "descriptive_statistics_first_columns": hub_responses_descriptive_statistics,
         "gated": hub_responses_gated_descriptive_statistics,
         "audio_statistics": hub_responses_audio_statistics,
         "image_statistics": hub_responses_image_statistics,
@@ -375,6 +380,7 @@ def test_compute(
     expected = {
         "descriptive_statistics": descriptive_statistics_expected,
         "descriptive_statistics_partial": descriptive_statistics_expected,
+        "descriptive_statistics_first_columns": descriptive_statistics_expected,
         "gated": descriptive_statistics_expected,
         "descriptive_statistics_string_text": descriptive_statistics_string_text_expected,
         "audio_statistics": audio_statistics_expected,
@@ -450,6 +456,11 @@ def test_compute(
         http_status=HTTPStatus.OK,
         content=config_parquet_metadata,
     )
+    first_columns = hub_dataset_name.endswith("_first_columns")
+    if first_columns:
+        app_config = replace(
+            app_config, descriptive_statistics=replace(app_config.descriptive_statistics, columns_max_number=2)
+        )
     job_runner = get_job_runner(dataset, config, split, app_config)
     job_runner.pre_compute()
     if expected_error_code:
@@ -460,9 +471,14 @@ def test_compute(
         response = list(job_runner.compute())[0]
         assert sorted(response.content.keys()) == ["num_examples", "partial", "statistics"]
         assert response.content["num_examples"] == expected_response["num_examples"]  # type: ignore
+        assert response.content["partial"] is first_columns
 
         response = response.content["statistics"]
         expected = expected_response["statistics"]  # type: ignore
+        if first_columns:
+            # the statistics of the first 2 columns only
+            assert len(response) == 2
+            expected = {res["column_name"]: expected[res["column_name"]] for res in response}
         assert len(response) == len(expected), set(expected) - set([res["column_name"] for res in response])
         assert set([column_response["column_name"] for column_response in response]) == set(
             expected
@@ -516,3 +532,21 @@ def test_compute(
             else:
                 raise ValueError("Incorrect data type")
     job_runner.post_compute()
+
+
+def test_read_column(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"score": [7], "a.b": [1], "a": [{"b": 2}]}), tmp_path / "0000.parquet")
+    pq.write_table(pa.table({"a.b": [3, 4]}), tmp_path / "0001.parquet")
+    parquet_files = [pq.ParquetFile(tmp_path / f"{shard:04d}.parquet") for shard in range(2)]
+
+    def read(column_name: str) -> list[Any]:
+        schema = pa.schema([(column_name, pa.int64())])
+        values: list[Any] = pa.concat_tables(
+            read_column(parquet_file, set(parquet_file.schema_arrow.names), schema) for parquet_file in parquet_files
+        )[column_name].to_pylist()
+        return values
+
+    # a shard without the column gives nulls
+    assert read("score") == [7, None, None]
+    # the struct "a" with a child "b" is not the column "a.b"
+    assert read("a.b") == [1, 3, 4]

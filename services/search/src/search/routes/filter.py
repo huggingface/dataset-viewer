@@ -2,9 +2,10 @@
 # Copyright 2023 The HuggingFace Authors.
 
 import logging
-import random
 import re
+import tempfile
 from http import HTTPStatus
+from pathlib import Path
 from typing import Literal, Optional
 
 import anyio
@@ -17,7 +18,6 @@ from libapi.duckdb import (
     get_index_file_location_and_build_if_missing,
 )
 from libapi.exceptions import (
-    ApiError,
     InvalidParameterError,
     ResponseNotFoundError,
     UnexpectedApiError,
@@ -36,10 +36,11 @@ from libapi.utils import (
     get_json_ok_response,
 )
 from libcommon.constants import ROW_IDX_COLUMN
-from libcommon.duckdb_utils import duckdb_connect, key_sql
+from libcommon.duckdb_utils import DUCKDB_QUERY_CONFIG, duckdb_connect, key_sql
+from libcommon.exceptions import CustomError
 from libcommon.parquet_utils import EmptyParquetMetadataError, get_split_parquet_files
 from libcommon.prometheus import StepProfiler
-from libcommon.storage import StrPath, clean_dir
+from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
 from starlette.requests import Request
 from starlette.responses import Response
@@ -102,8 +103,6 @@ def create_filter_endpoint(
     storage_clients: Optional[list[StorageClient]] = None,
     extensions_directory: Optional[str] = None,
     shared_index_directory: Optional[str] = None,
-    clean_cache_proba: float = 0.0,
-    expiredTimeIntervalSeconds: int = 60,
     max_split_size_bytes: int = 5_000_000_000,
 ) -> Endpoint:
     async def filter_endpoint(request: Request) -> Response:
@@ -219,14 +218,6 @@ def create_filter_endpoint(
                         raise UnprocessableIndexError(
                             f"The dataset index is corrupted and being rebuilt: {err}"
                         ) from err
-                    # no need to do it every time
-                    # TODO: Will be moved to another process in parallel
-                    if random.random() < clean_cache_proba:  # nosec
-                        with StepProfiler(method="filter_endpoint", step="clean old indexes"):
-                            clean_dir(
-                                duckdb_index_file_directory,
-                                expiredTimeIntervalSeconds,
-                            )
                 with StepProfiler(method="filter_endpoint", step="create response"):
                     response = await create_response(
                         dataset=dataset,
@@ -246,7 +237,7 @@ def create_filter_endpoint(
                 with StepProfiler(method="filter_endpoint", step="generate the OK response"):
                     return get_json_ok_response(content=response, max_age=max_age_long, revision=revision)
             except Exception as e:
-                error = e if isinstance(e, ApiError) else UnexpectedApiError("Unexpected error.", e)
+                error = e if isinstance(e, CustomError) else UnexpectedApiError("Unexpected error.", e)
                 with StepProfiler(method="filter_endpoint", step="generate API error response"):
                     return get_json_api_error_response(error=error, max_age=max_age_short, revision=revision)
 
@@ -262,9 +253,16 @@ def execute_filter_query(
     offset: int,
     extensions_directory: Optional[str] = None,
 ) -> tuple[int, pa.Table]:
-    with duckdb_connect(
-        database=index_file_location, extensions_directory=extensions_directory, read_only=True
-    ) as con:
+    # DuckDB spills to .tmp in the working directory by default, which is read-only in the container
+    with (
+        tempfile.TemporaryDirectory(prefix=".spill-", dir=Path(index_file_location).parent) as spill_directory,
+        duckdb_connect(
+            database=index_file_location,
+            extensions_directory=extensions_directory,
+            read_only=True,
+            config={**DUCKDB_QUERY_CONFIG, "temp_directory": spill_directory},
+        ) as con,
+    ):
         filter_query = FILTER_QUERY.format(
             columns=",".join([key_sql(column) for column in columns]),
             where=f"WHERE {where}" if where else "",

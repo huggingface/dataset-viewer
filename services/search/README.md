@@ -13,6 +13,7 @@ The service can be configured using environment variables. They are grouped by s
 ### Duckdb index
 
 - `DUCKDB_INDEX_CACHE_DIRECTORY`: directory where the temporal duckdb index files are downloaded. Defaults to empty.
+- `DUCKDB_INDEX_CACHE_MAX_BYTES`: disk space the files of `DUCKDB_INDEX_CACHE_DIRECTORY` can take. Every minute, the least recently used files above it are deleted, except the ones used in the last 10 minutes and the indexes being built. Defaults to `0` (no limit).
 - `DUCKDB_INDEX_TARGET_REVISION`: the git revision of the dataset where the index file is stored in the dataset repository.
 - `DUCKDB_INDEX_EXTENSIONS_DIRECTORY`: directory where the duckdb extensions will be downloaded. Defaults to empty.
 

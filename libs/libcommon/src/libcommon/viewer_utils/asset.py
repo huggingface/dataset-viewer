@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import ctypes
+import ctypes.util
+import gc
 import logging
 import os
 import threading
+import traceback
 from collections import Counter
 from collections.abc import Callable, Hashable
 from io import BufferedReader, BytesIO
@@ -13,6 +17,8 @@ from typing import TYPE_CHECKING, Any, Optional, TypedDict, Union
 import fitz
 import numpy as np
 from datasets import Audio
+
+from libcommon.utils import is_streaming_manifest
 
 if TYPE_CHECKING:
     import trimesh
@@ -38,6 +44,8 @@ DATASET_GIT_REVISION_PLACEHOLDER = "{dataset_git_revision}"
 # A 3D file of a few tens of MB takes more than 1GB to load and render, and a page of rows renders its cells in
 # parallel: one render at a time per process keeps a page of large meshes within the memory of the pod.
 MESH_RENDER_LOCK = threading.Lock()
+# glibc keeps freed memory in its arenas until asked to return it to the OS; malloc_trim is glibc-only.
+_MALLOC_TRIM = getattr(ctypes.CDLL(ctypes.util.find_library("c")), "malloc_trim", None)
 # the size of the rendered 3D thumbnails, in pixels
 MESH_THUMBNAIL_WIDTH = 800
 MESH_THUMBNAIL_HEIGHT = 600
@@ -106,9 +114,7 @@ def create_image_file(
     if storage_client.overwrite or not storage_client.exists(path):
         buffer = BytesIO()
         image.save(fp=buffer, format=format)
-        buffer.seek(0)
-        with storage_client._fs.open(storage_client.get_full_path(path), "wb") as f:
-            f.write(buffer.read())
+        storage_client.write_file(path, buffer.getvalue())
     return ImageSource(
         src=storage_client.get_url(object_path, revision=revision), height=image.height, width=image.width
     )
@@ -149,11 +155,11 @@ def create_audio_file(
 
     path = replace_dataset_git_revision_placeholder(object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(path):
-        audio_path = storage_client.get_full_path(path)
         if audio_file_extension == suffix:
-            with storage_client._fs.open(audio_path, "wb") as f:
-                f.write(audio_file_bytes)
+            storage_client.write_file(path, audio_file_bytes)
         else:  # we need to convert
+            if is_streaming_manifest(audio_file_bytes):
+                raise ValueError("Streaming manifests (DASH, HLS) are not supported for conversion to WAV.")
             # might spawn a process to convert the audio file using ffmpeg
             from torchcodec.decoders import AudioDecoder  # type: ignore[attr-defined]
             from torchcodec.encoders import AudioEncoder  # type: ignore[attr-defined]
@@ -174,8 +180,7 @@ def create_audio_file(
                 AudioEncoder(samples.data.cpu(), sample_rate=samples.sample_rate).to_file_like(
                     buffer, format="wav", num_channels=num_channels
                 )
-                with storage_client._fs.open(audio_path, "wb") as f:
-                    f.write(buffer.getvalue())
+                storage_client.write_file(path, buffer.getvalue())
     return [AudioSource(src=storage_client.get_url(object_path, revision=revision), type=media_type)]
 
 
@@ -208,8 +213,7 @@ def create_pdf_file(
     thumbnail_buffer.seek(0)
 
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(thumbnail_storage_path), "wb") as thumbnail_file:
-            thumbnail_file.write(thumbnail_buffer.read())
+        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
 
     pdf_object_path = storage_client.generate_object_path(
         dataset=dataset,
@@ -235,9 +239,8 @@ def create_pdf_file(
         raise ValueError("The provided data is not a valid PDF.")
 
     if storage_client.overwrite or not storage_client.exists(pdf_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(pdf_storage_path), "wb") as pdf_file:
-            pdf_data.seek(0)
-            pdf_file.write(pdf_data.read())
+        pdf_data.seek(0)
+        storage_client.write_file(pdf_storage_path, pdf_data.read())
 
     # Get the size of the PDF file, probably not needed
     pdf_data.seek(0, 2)
@@ -292,8 +295,7 @@ def create_video_file(
         )
         path = replace_dataset_git_revision_placeholder(object_path, revision=revision)
         if storage_client.overwrite or not storage_client.exists(path):
-            with storage_client._fs.open(storage_client.get_full_path(path), "wb") as f:
-                f.write(encoded_video["bytes"])
+            storage_client.write_file(path, encoded_video["bytes"])
     elif (
         encoded_video.get("bytes") is None
         and "path" in encoded_video
@@ -909,8 +911,12 @@ def _render_trimesh_scene_to_png(
         try:
             if isinstance(geom, trimesh.PointCloud):
                 geometries[name] = _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
-            else:
+            elif isinstance(geom, trimesh.Trimesh):  # pyrender doesn't draw the paths (lines and curves)
                 _shrink_textures(geom)
+                visual = geom.visual
+                if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
+                    # the shader reads the textures at the texture coordinates: it doesn't compile without them
+                    geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 geometries[name] = pyrender.Mesh.from_trimesh(geom)
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
@@ -947,8 +953,7 @@ def _render_trimesh_scene_to_png(
 
     # 5. Initialize the offscreen renderer: an OpenGL context, and the pyrender renderer which uses
     # it. They are not managed by pyrender's OffscreenRenderer, as deleting it would terminate the
-    # EGL display shared by the whole process (see _delete_pyrender_platform), and would run a full
-    # garbage collection for every rendered row.
+    # EGL display shared by the whole process (see _delete_pyrender_platform).
     viewport_width = width * MESH_THUMBNAIL_SUPERSAMPLING
     viewport_height = height * MESH_THUMBNAIL_SUPERSAMPLING
     platform = _create_pyrender_platform(viewport_width, viewport_height)
@@ -1020,11 +1025,23 @@ def create_mesh_thumbnail(
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
         thumbnail_buffer = BytesIO()
         with MESH_RENDER_LOCK:
-            _render_trimesh_scene_to_png(
-                load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
-            )
-        with storage_client._fs.open(storage_client.get_full_path(thumbnail_storage_path), "wb") as thumbnail_file:
-            thumbnail_file.write(thumbnail_buffer.getvalue())
+            try:
+                _render_trimesh_scene_to_png(
+                    load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
+                )
+            except BaseException as err:
+                # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
+                traceback.clear_frames(err.__traceback__)
+                raise
+            finally:
+                # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
+                # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
+                # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
+                # request of 100 meshes, until the worker is killed for memory.
+                gc.collect()
+                if _MALLOC_TRIM is not None:
+                    _MALLOC_TRIM(0)
+        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
 
     return ImageSource(
         src=storage_client.get_url(thumbnail_object_path, revision=revision),
@@ -1062,8 +1079,7 @@ def create_mesh_file(
     )
     mesh_storage_path = replace_dataset_git_revision_placeholder(mesh_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(mesh_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(mesh_storage_path), "wb") as mesh_file:
-            mesh_file.write(mesh_bytes)
+        storage_client.write_file(mesh_storage_path, mesh_bytes)
     thumbnail = create_mesh_thumbnail(
         dataset=dataset,
         revision=revision,

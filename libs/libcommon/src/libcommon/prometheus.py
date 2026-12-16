@@ -9,6 +9,7 @@ from typing import Any, Optional, TypeVar
 from prometheus_client import (
     REGISTRY,
     CollectorRegistry,
+    Counter,
     Gauge,
     Histogram,
     generate_latest,
@@ -16,7 +17,10 @@ from prometheus_client import (
 from prometheus_client.multiprocess import MultiProcessCollector
 from psutil import disk_usage
 
-from libcommon.constants import LONG_DURATION_PROMETHEUS_HISTOGRAM_BUCKETS
+from libcommon.constants import (
+    LONG_DURATION_PROMETHEUS_HISTOGRAM_BUCKETS,
+    TIME_TO_FIRST_PREVIEW_PROMETHEUS_HISTOGRAM_BUCKETS,
+)
 from libcommon.queue.metrics import JobTotalMetricDocument, WorkerSizeJobsCountDocument
 from libcommon.simple_cache import CacheTotalMetricDocument
 from libcommon.storage import StrPath
@@ -70,11 +74,21 @@ METHOD_STEPS_PROCESSING_TIME = Histogram(
     "Histogram of the processing time of specific steps in methods for a given context (in seconds)",
     ["method", "step"],
 )
+START_JOB_NO_JOB_TOTAL = Counter(
+    "start_job_no_job_total",
+    "Number of times a worker loop asked for a job and got none, by reason",
+    ["reason"],
+)
 METHOD_LONG_STEPS_PROCESSING_TIME = Histogram(
     "method_long_steps_processing_time_seconds",
     "Histogram of the processing time of specific long steps in methods for a given context (in seconds)",
     ["method", "step"],
     buckets=LONG_DURATION_PROMETHEUS_HISTOGRAM_BUCKETS,
+)
+TIME_TO_FIRST_PREVIEW = Histogram(
+    "time_to_first_preview_seconds",
+    "Time from the first job of a dataset revision to its first successful split-first-rows response (in seconds)",
+    buckets=TIME_TO_FIRST_PREVIEW_PROMETHEUS_HISTOGRAM_BUCKETS,
 )
 
 

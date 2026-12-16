@@ -1,5 +1,6 @@
 import asyncio
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -7,16 +8,18 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 import anyio
+import duckdb as duckdb_lib
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from duckdb import OutOfMemoryException
+from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_utils import ParquetFileMetadataItem
 from pytest import TempPathFactory
 
 from libapi import duckdb
 from libapi.duckdb import check_available_disk_space
-from libapi.exceptions import ResponseNotReadyError
+from libapi.exceptions import ParquetSchemaMismatchError, ResponseNotReadyError, UnreadableParquetFileError
 
 # TODO(QL): test duckdb indexing
 
@@ -27,6 +30,63 @@ def test_check_available_disk_space(tmp_path_factory: TempPathFactory, subpath: 
     if subpath:
         path = path / subpath
     check_available_disk_space(path=path, required_space=1)
+
+
+@pytest.mark.anyio
+async def test_reading_the_parquet_footers_does_not_block_the_event_loop(tmp_path: Path) -> None:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    pq.write_table(pa.table({"a": [1, 2, 3]}), parquet_metadata_directory / "ds/default/train/0000.parquet")
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 3,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    read_metadata = pq.read_metadata
+
+    def slow_read_metadata(*args: Any, **kwargs: Any) -> Any:
+        # a cold read on the NFS volume
+        time.sleep(0.5)
+        return read_metadata(*args, **kwargs)
+
+    ticks = 0
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.05)
+
+    async def build_index_file_once(index_file_location: str, *args: Any) -> None:
+        Path(index_file_location).touch()
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    with (
+        patch("libcommon.parquet_utils.pq.read_metadata", side_effect=slow_read_metadata),
+        patch.object(duckdb, "_build_index_file_once", build_index_file_once),
+    ):
+        await duckdb.get_index_file_location_and_build_if_missing(
+            duckdb_index_file_directory=tmp_path / "duckdb-index",
+            dataset="ds",
+            revision="revision",
+            config="default",
+            split="train",
+            hf_token=None,
+            max_split_size_bytes=10**9,
+            extensions_directory=None,
+            parquet_metadata_directory=parquet_metadata_directory,
+            split_parquet_files=split_parquet_files,
+            features={"a": {"dtype": "int64", "_type": "Value"}},
+        )
+    heartbeat_task.cancel()
+    assert ticks >= 5
 
 
 @pytest.mark.anyio
@@ -172,6 +232,81 @@ async def test_shared_index_cache(tmp_path: Path) -> None:
     assert not list(shared.rglob("*.tmp"))
 
 
+def _mark_as_building(shared: Path, builder: str, idle_seconds: float = 0) -> Path:
+    building = Path(str(shared) + duckdb.SHARED_INDEX_BUILDING_SUFFIX)
+    building.parent.mkdir(parents=True, exist_ok=True)
+    building.write_text(builder)
+    os.utime(building, (time.time() - idle_seconds,) * 2)
+    return building
+
+
+@pytest.mark.anyio
+async def test_index_built_by_another_pod_is_waited_for(tmp_path: Path) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    index.with_suffix(".duckdb.requested").touch()
+    building = _mark_as_building(shared, "other-pod")
+
+    async def share_after_a_while() -> None:
+        await asyncio.sleep(0.1)
+        shared.write_bytes(b"index built by the other pod")
+        building.unlink()
+
+    with (
+        patch.object(duckdb, "build_index_file") as build_index_file,
+        patch.object(duckdb, "SHARED_INDEX_WAIT_SECONDS", 0.01),
+    ):
+        await asyncio.gather(duckdb._build_index_file_once(str(index), str(shared), "ds"), share_after_a_while())
+
+    build_index_file.assert_not_called()
+    assert index.read_bytes() == b"index built by the other pod"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "builder,idle_seconds",
+    [
+        # the pod that was building died
+        ("other-pod", duckdb.SHARED_INDEX_BUILDING_STALE_SECONDS + 1),
+        # a uvicorn worker of this pod that died while building
+        (socket.gethostname(), 0),
+    ],
+)
+async def test_index_left_by_a_dead_builder_is_built(tmp_path: Path, builder: str, idle_seconds: int) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    index.with_suffix(".duckdb.requested").touch()
+    building = _mark_as_building(shared, builder, idle_seconds)
+    marked_while_building: list[str] = []
+
+    def build_index_file(_: str) -> bool:
+        marked_while_building.append(building.read_text())
+        index.write_bytes(b"index built here")
+        return True
+
+    with patch.object(duckdb, "build_index_file", build_index_file):
+        await duckdb._build_index_file_once(str(index), str(shared), "ds")
+        await asyncio.gather(*duckdb._all_tasks)
+
+    assert marked_while_building == [socket.gethostname()]
+    assert shared.read_bytes() == b"index built here"
+    # the other pods do not wait anymore once the index is shared
+    assert not building.exists()
+
+
+@pytest.mark.anyio
+async def test_index_built_by_another_pod_is_not_waited_for_once_not_requested(tmp_path: Path) -> None:
+    index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
+    index.parent.mkdir(parents=True)
+    _mark_as_building(shared, "other-pod")
+
+    with patch.object(duckdb, "build_index_file") as build_index_file:
+        await duckdb._build_index_file_once(str(index), str(shared), "ds")
+
+    build_index_file.assert_not_called()
+    assert not index.exists()
+
+
 @pytest.mark.anyio
 async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
     index, shared = tmp_path / "local" / "index.duckdb", tmp_path / "shared" / "index.duckdb"
@@ -191,7 +326,15 @@ async def test_incomplete_index_is_not_shared(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("error,builds", [(OutOfMemoryException("Out of Memory Error"), 1), (RuntimeError("Hub"), 2)])
+@pytest.mark.parametrize(
+    "error,builds",
+    [
+        (OutOfMemoryException("Out of Memory Error"), 1),
+        (UnreadableParquetFileError("Malformed JSON"), 1),
+        (ParquetBrotliCompressionNotSupportedError("Brotli"), 1),
+        (RuntimeError("Hub"), 2),
+    ],
+)
 async def test_failed_index_builds_are_not_retried_right_away(tmp_path: Path, error: Exception, builds: int) -> None:
     parquet_metadata_directory = tmp_path / "parquet-metadata"
     (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
@@ -315,3 +458,171 @@ async def test_markers_do_not_delay_the_copies_from_the_shared_cache(tmp_path: P
         await asyncio.gather(*markers)
 
     assert not scope.cancelled_caught  # a copy got a slot while the markers waited
+
+
+def test_index_build_starts_over_after_a_killed_build(tmp_path: Path) -> None:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    parquet_file = parquet_metadata_directory / "ds/default/train/0000.parquet"
+    pq.write_table(pa.table({"a": [[1], [2, 3]]}), parquet_file)
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": 2,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    index_folder = tmp_path / "index"
+    index_file = index_folder / "default/train/index.duckdb"
+    # a uvicorn worker killed during the build leaves its temporary file, with the tables it had created
+    index_file.parent.mkdir(parents=True)
+    duckdb_lib.execute("INSTALL 'fts';")
+    with duckdb_lib.connect(f"{index_file}.tmp") as con:
+        con.sql("CREATE TABLE transformed_df_table AS SELECT 1 AS a;")
+
+    with patch.object(duckdb, "download_file_from_hub", lambda **_: str(parquet_file)):
+        complete = duckdb.build_index_file(
+            tmp_path / "cache",
+            index_folder,
+            "ds",
+            "revision",
+            "default",
+            "train",
+            "default/train/index.duckdb",
+            None,
+            10**9,
+            None,
+            parquet_metadata_directory,
+            split_parquet_files,
+            {"a": {"feature": {"dtype": "int64", "_type": "Value"}, "_type": "List"}},
+        )
+
+    assert complete
+    with duckdb_lib.connect(str(index_file), read_only=True) as con:
+        assert con.sql('SELECT "a.length" FROM data ORDER BY __hf_index_id').fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.anyio
+async def test_a_held_index_lock_is_marked_as_used(tmp_path: Path) -> None:
+    index_file_location = str(tmp_path / "index.duckdb")
+    lock_file = Path(index_file_location + ".lock")
+    lock_file.touch()
+    os.utime(lock_file, (0, 0))
+    last_used_during_build = None
+
+    def build_index_file_unless_stale(*_: Any) -> bool:
+        nonlocal last_used_during_build
+        last_used_during_build = os.path.getatime(lock_file)
+        return False
+
+    with patch.object(duckdb, "_build_index_file_unless_stale", build_index_file_unless_stale):
+        await duckdb._build_index_file_once(index_file_location, None)
+
+    assert last_used_during_build is not None
+    assert last_used_during_build > time.time() - 60
+
+
+def _build_index_file(tmp_path: Path, table: pa.Table, features: dict[str, Any]) -> bool:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    (parquet_metadata_directory / "ds/default/train").mkdir(parents=True)
+    pq.write_table(table, parquet_metadata_directory / "ds/default/train/0000.parquet")
+    split_parquet_files: list[ParquetFileMetadataItem] = [
+        {
+            "dataset": "ds",
+            "config": "default",
+            "split": "train",
+            "url": "https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+            "filename": "0000.parquet",
+            "size": 1,
+            "num_rows": table.num_rows,
+            "parquet_metadata_subpath": "ds/default/train/0000.parquet",
+        }
+    ]
+    return duckdb.build_index_file(
+        tmp_path / "cache",
+        tmp_path / "index",
+        "ds",
+        "revision",
+        "default",
+        "train",
+        "default/train/index.duckdb",
+        None,
+        10**9,
+        None,
+        parquet_metadata_directory,
+        split_parquet_files,
+        features,
+    )
+
+
+def test_index_build_refuses_a_downloaded_brotli_file(tmp_path: Path) -> None:
+    # the cached footer says snappy, but the head of the parquet branch now holds a brotli file
+    table = pa.table({"text": ["a"]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file, compression="brotli")
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        patch.object(duckdb, "duckdb_connect") as duckdb_connect,
+        pytest.raises(ParquetBrotliCompressionNotSupportedError),
+    ):
+        _build_index_file(tmp_path, table, {"text": {"dtype": "string", "_type": "Value"}})
+    duckdb_connect.assert_not_called()
+
+
+def test_index_build_marks_the_downloaded_files_as_used(tmp_path: Path) -> None:
+    table = pa.table({"a": [1]})
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file)
+    # a file already in the hub cache keeps the time of its first download
+    os.utime(downloaded_file, (0, 0))
+    last_used_at_build = None
+
+    def duckdb_connect(**_: Any) -> None:
+        nonlocal last_used_at_build
+        last_used_at_build = downloaded_file.stat().st_mtime
+        raise RuntimeError("stop the build")
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        patch.object(duckdb, "duckdb_connect", duckdb_connect),
+        pytest.raises(RuntimeError),
+    ):
+        _build_index_file(tmp_path, table, {"a": {"dtype": "int64", "_type": "Value"}})
+
+    assert last_used_at_build is not None
+    assert last_used_at_build > time.time() - 60
+
+
+@pytest.mark.parametrize(
+    "table,features,error",
+    [
+        (
+            pa.table({"a": [1]}),
+            {"b": {"dtype": "int64", "_type": "Value"}},
+            ParquetSchemaMismatchError,
+        ),
+        (
+            pa.table({"j": pa.array(['{"a": 1}', "{malformed"], type=pa.json_())}),
+            {"j": {"dtype": "string", "_type": "Value"}},
+            UnreadableParquetFileError,
+        ),
+    ],
+)
+def test_index_build_of_unreadable_parquet_files_is_not_an_unexpected_error(
+    tmp_path: Path, table: pa.Table, features: dict[str, Any], error: type[Exception]
+) -> None:
+    downloaded_file = tmp_path / "downloaded.parquet"
+    pq.write_table(table, downloaded_file)
+
+    with (
+        patch.object(duckdb, "download_file_from_hub", lambda **_: str(downloaded_file)),
+        pytest.raises(error),
+    ):
+        _build_index_file(tmp_path, table, features)
+    assert not list((tmp_path / "index").rglob("*.duckdb*"))

@@ -10,6 +10,7 @@ from mongoengine.fields import DateTimeField, EnumField, IntField, ObjectIdField
 from mongoengine.queryset.queryset import QuerySet
 
 from libcommon.constants import (
+    DEFAULT_DIFFICULTY_MAX,
     QUEUE_MONGOENGINE_ALIAS,
     TYPE_STATUS_AND_DATASET_STATUS_JOB_COUNTS_COLLECTION,
     WORKER_TYPE_JOB_COUNTS_COLLECTION,
@@ -101,6 +102,18 @@ class WorkerSizeJobsCountDocument(Document):
             return WorkerSize.medium
         return WorkerSize.heavy
 
+    @staticmethod
+    def get_worker_size_max_difficulty(difficulty: int) -> int:
+        """The highest difficulty of the worker size of this difficulty."""
+        return {WorkerSize.light: 40, WorkerSize.medium: 70}.get(
+            WorkerSizeJobsCountDocument.get_worker_size(difficulty), DEFAULT_DIFFICULTY_MAX
+        )
+
+    @staticmethod
+    def get_next_worker_size_difficulty(difficulty: int) -> int:
+        """The lowest difficulty of the next bigger worker size, or the max difficulty for the biggest one."""
+        return min(WorkerSizeJobsCountDocument.get_worker_size_max_difficulty(difficulty) + 1, DEFAULT_DIFFICULTY_MAX)
+
     meta = {
         "collection": WORKER_TYPE_JOB_COUNTS_COLLECTION,
         "db_alias": QUEUE_MONGOENGINE_ALIAS,
@@ -109,8 +122,10 @@ class WorkerSizeJobsCountDocument(Document):
     objects = QuerySetManager["WorkerSizeJobsCountDocument"]()
 
 
+# update_one, not update: when two workers create the same metric, MongoDB retries the upsert that hits the unique
+# index only if it updates one document
 def _update_metrics(job_type: str, status: str, increase_by: int, dataset_status: str = DATASET_STATUS_NORMAL) -> None:
-    JobTotalMetricDocument.objects(job_type=job_type, status=status, dataset_status=dataset_status).update(
+    JobTotalMetricDocument.objects(job_type=job_type, status=status, dataset_status=dataset_status).update_one(
         upsert=True,
         write_concern={"w": "majority", "fsync": True},
         read_concern={"level": "majority"},
@@ -120,7 +135,7 @@ def _update_metrics(job_type: str, status: str, increase_by: int, dataset_status
 
 def _update_worker_size_metrics(increase_by: int, difficulty: int) -> None:
     worker_size = WorkerSizeJobsCountDocument.get_worker_size(difficulty=difficulty)
-    WorkerSizeJobsCountDocument.objects(worker_size=worker_size).update(
+    WorkerSizeJobsCountDocument.objects(worker_size=worker_size).update_one(
         upsert=True,
         write_concern={"w": "majority", "fsync": True},
         read_concern={"level": "majority"},

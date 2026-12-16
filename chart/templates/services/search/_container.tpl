@@ -40,10 +40,10 @@
     value: {{ .Values.duckDBIndex.targetRevision | quote }}
   - name: DUCKDB_INDEX_CACHE_DIRECTORY
     value: {{ .Values.duckDBIndex.cacheDirectory | quote }}
-  - name: DUCKDB_INDEX_CACHE_CLEAN_CACHE_PROBA
-    value: {{ .Values.search.cleanCacheProba | quote }}
   - name: DUCKDB_INDEX_CACHE_EXPIRED_TIME_INTERVAL_SECONDS
     value: {{ .Values.search.expiredTimeIntervalSeconds | quote }}
+  - name: DUCKDB_INDEX_CACHE_MAX_BYTES
+    value: {{ .Values.search.indexCacheMaxBytes | quote }}
   - name: DUCKDB_INDEX_EXTENSIONS_DIRECTORY
     value: "/tmp/duckdb-extensions"
   {{- if .Values.search.sharedIndexCache.bucket }}
@@ -78,6 +78,13 @@
     failureThreshold: 30
     periodSeconds: 5
     timeoutSeconds: {{ .Values.search.livenessProbeTimeoutSeconds }}
+    httpGet:
+      path: /healthcheck
+      port: {{ .Values.search.uvicornPort }}
+  # the S3 storage clients can take more than the 150 s of the liveness probe to initialize at startup
+  startupProbe:
+    failureThreshold: 60
+    periodSeconds: 5
     httpGet:
       path: /healthcheck
       port: {{ .Values.search.uvicornPort }}

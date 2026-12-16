@@ -27,6 +27,7 @@ Set environment variables to configure the worker.
 - `WORKER_DIFFICULTY_MIN`: the minimum difficulty (excluded) of the jobs to process. Difficulty will always be a strictly positive integer, and its max value is 100. Defaults to None.
 - `WORKER_HEARTBEAT_INTERVAL_SECONDS`: the time interval between two heartbeats. Each heartbeat updates the job "last_heartbeat" field in the queue. Defaults to `60` (1 minute).
 - `WORKER_KILL_LONG_JOB_INTERVAL_SECONDS`: the time interval at which the worker looks for long jobs to kill them. Defaults to `60` (1 minute).
+- `WORKER_KILL_JOB_MEMORY_PCT`: the jobs run in a child process, which is killed when the pod memory reaches this share (in percentage) of the pod limit. The job is then saved with the `JobManagerExceededMaximumMemoryError` error, and its next jobs go to the next bigger worker. The same child runs the next jobs, with its connections open, until it holds more than 25% of the pod limit in private memory, or ran 200 jobs: then a new child replaces it. Set to 0 to run the jobs in the worker loop process, without the check. Defaults to 0.
 - `WORKER_KILL_ZOMBIES_INTERVAL_SECONDS`: the time interval at which the worker looks for zombie jobs to kill them. Defaults to `600` (10 minutes).
 - `WORKER_MAX_JOB_DURATION_SECONDS`: the maximum duration allowed for a job to run. If the job runs longer, it is killed (see `WORKER_KILL_LONG_JOB_INTERVAL_SECONDS`). Defaults to `1200` (20 minutes).
 - `WORKER_MAX_LOAD_PCT`: maximum load of the machine (in percentage: the max between the 1m load and the 5m load divided by the number of CPUs \*100) allowed to start a job. Set to 0 to disable the test. Defaults to 70.
@@ -86,7 +87,8 @@ Set environment variables to configure the `descriptive-statistics` worker (`DES
 
 - `DESCRIPTIVE_STATISTICS_CACHE_DIRECTORY`: directory to which a dataset in parquet format is downloaded. Defaults to empty.
 - `DESCRIPTIVE_STATISTICS_MAX_SPLIT_SIZE_BYTES`: if size in bytes of raw uncompressed split data is larger than this value, only first `n` parquet files are used so that their sum of uncompressed content in bytes is not greater than approximately `DESCRIPTIVE_STATISTICS_MAX_SPLIT_SIZE_BYTES`. Defaults to `100_000_000`.
-- 
+- `DESCRIPTIVE_STATISTICS_COLUMNS_MAX_NUMBER`: the max number of columns to compute the statistics for. If the split has more columns, the statistics are computed for the first `n` columns, and `partial` is set to `True`. Defaults to `1_000`.
+
 #### How descriptive statistics are computed 
 
 Descriptive statistics are currently computed for the following data types: strings, floats, and ints (including `ClassLabel` int). 

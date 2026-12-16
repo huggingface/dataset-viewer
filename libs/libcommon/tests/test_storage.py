@@ -114,3 +114,20 @@ def test_clean_dir_keeps_new_empty_directories(tmp_path_factory: TempPathFactory
     clean_dir(root_folder, expired_time_interval_seconds=0)
 
     assert new_snapshot.is_dir()
+
+
+def test_clean_dir_removes_the_links_to_removed_files(tmp_path: Path) -> None:
+    snapshot = tmp_path / "datasets--ds/snapshots/sha/default/train"
+    snapshot.mkdir(parents=True)
+    blob = tmp_path / "datasets--ds/blobs/kept"
+    blob.parent.mkdir()
+    blob.write_text("kept")
+    kept_link = snapshot / "0000.parquet"
+    kept_link.symlink_to(blob)
+    broken_link = snapshot / "0001.parquet"
+    broken_link.symlink_to(tmp_path / "datasets--ds/blobs/removed")
+
+    clean_dir(tmp_path, expired_time_interval_seconds=3_600)
+
+    assert kept_link.is_file()
+    assert not broken_link.is_symlink()

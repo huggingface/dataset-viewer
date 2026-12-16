@@ -1,5 +1,7 @@
+import gc
 import os.path
 import threading
+import weakref
 from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
@@ -15,6 +17,7 @@ from pdfplumber import open
 from PIL import Image as PILImage
 
 from libcommon.storage_client import StorageClient
+from libcommon.viewer_utils import asset as asset_module
 from libcommon.viewer_utils.asset import (
     DATASET_GIT_REVISION_PLACEHOLDER,
     MESH_THUMBNAIL_HEIGHT,
@@ -37,11 +40,13 @@ from libcommon.viewer_utils.asset import (
 from ..constants import (
     ASSETS_BASE_URL,
     CI_HUB_ENDPOINT,
+    DASH_MANIFEST,
     DEFAULT_COLUMN_NAME,
     DEFAULT_CONFIG,
     DEFAULT_REVISION,
     DEFAULT_ROW_IDX,
     DEFAULT_SPLIT,
+    HLS_PLAYLIST,
 )
 from ..mesh_rendering import ensure_mesh_rendering
 from ..types import DatasetFixture
@@ -107,6 +112,30 @@ def test_create_audio_file(
         },
     ]
     assert storage_client_with_url_preparator.exists(audio_key)
+
+
+@pytest.mark.parametrize(
+    "audio_file_bytes,audio_file_extension",
+    [(DASH_MANIFEST, ".m4a"), (DASH_MANIFEST, ".mpd"), (HLS_PLAYLIST, ".m3u8"), (HLS_PLAYLIST, ".ogg")],
+    ids=["dash-m4a", "dash-mpd", "hls-m3u8", "hls-ogg"],
+)
+def test_create_audio_file_refuses_streaming_manifests(
+    audio_file_bytes: bytes, audio_file_extension: str, storage_client_with_url_preparator: StorageClient
+) -> None:
+    with pytest.raises(ValueError, match="Streaming manifests"):
+        create_audio_file(
+            dataset="dataset",
+            revision="revision",
+            config="config",
+            split="split",
+            row_idx=7,
+            audio_file_extension=audio_file_extension,
+            audio_file_bytes=audio_file_bytes,
+            column="col",
+            filename="manifest.wav",
+            storage_client=storage_client_with_url_preparator,
+        )
+    assert not storage_client_with_url_preparator.exists("dataset/--/revision/--/config/split/7/col/manifest.wav")
 
 
 @pytest.mark.parametrize(
@@ -329,6 +358,80 @@ def test_create_mesh_thumbnail_scene(storage_client_with_url_preparator: Storage
     assert len(np.unique(opaque_pixels.reshape(-1, 3), axis=0)) > 1, "the geometries are lit and textured"
 
 
+def test_create_mesh_thumbnail_frees_the_render_memory(
+    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The memory of a render goes back to the OS: else a /rows request of 100 meshes keeps 6.7 GiB in the worker."""
+    ensure_mesh_rendering()
+    mesh = trimesh.load(PATH_TO_MESH_GLB)
+    assert isinstance(mesh, trimesh.Scene)
+    calls: list[str] = []
+
+    def collect() -> int:
+        calls.append("gc.collect")
+        return 0
+
+    def malloc_trim(pad: int) -> int:
+        calls.append("malloc_trim")
+        return 1
+
+    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(asset_module, "_MALLOC_TRIM", malloc_trim)
+    create_mesh_thumbnail(
+        dataset=MESH_DATASET,
+        revision=DEFAULT_REVISION,
+        config=MESH_CONFIG,
+        split=MESH_SPLIT,
+        row_idx=MESH_ROW_IDX,
+        column=DEFAULT_COLUMN_NAME,
+        filename="mesh.glb",
+        load_mesh=lambda: mesh,
+        storage_client=storage_client_with_url_preparator,
+    )
+    assert calls[-2:] == ["gc.collect", "malloc_trim"]
+
+
+def test_create_mesh_thumbnail_frees_the_memory_of_a_failed_render(
+    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scene of a render that fails is freed before the trim, and not only when the exception is dropped."""
+
+    class Scene:
+        pass
+
+    scene = Scene()
+    scene_ref = weakref.ref(scene)
+    alive_at_collect: list[bool] = []
+
+    def failing_render(trimesh_scene: Scene, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("the render failed")
+
+    def collect() -> int:
+        alive_at_collect.append(scene_ref() is not None)
+        return 0
+
+    def load_mesh() -> Scene:
+        nonlocal scene
+        loaded, scene = scene, None  # type: ignore[assignment]
+        return loaded
+
+    monkeypatch.setattr(asset_module, "_render_trimesh_scene_to_png", failing_render)
+    monkeypatch.setattr(gc, "collect", collect)
+    with pytest.raises(RuntimeError, match="the render failed"):
+        create_mesh_thumbnail(
+            dataset=MESH_DATASET,
+            revision=DEFAULT_REVISION,
+            config=MESH_CONFIG,
+            split=MESH_SPLIT,
+            row_idx=MESH_ROW_IDX,
+            column=DEFAULT_COLUMN_NAME,
+            filename="mesh.glb",
+            load_mesh=load_mesh,  # type: ignore[arg-type]
+            storage_client=storage_client_with_url_preparator,
+        )
+    assert alive_at_collect == [False]
+
+
 def test_create_mesh_thumbnail_skips_unsupported_geometry(
     storage_client_with_url_preparator: StorageClient,
 ) -> None:
@@ -425,6 +528,21 @@ def test_render_trimesh_scene_to_png_shrinks_large_textures() -> None:
     pixels = np.array(PILImage.open(output_buffer))
     red, green, blue = pixels[pixels[:, :, 3] > 0][:, :3].astype(int).mean(axis=0)
     assert red > 2 * max(green, blue), "the box is red, the color of its texture"
+
+
+def test_render_trimesh_scene_to_png_texture_without_texture_coordinates() -> None:
+    """A mesh with a texture but no texture coordinates is drawn with the color of its material."""
+    ensure_mesh_rendering()
+    box = trimesh.creation.box()
+    material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+        baseColorTexture=PILImage.new("RGB", (8, 8), (255, 0, 0)), baseColorFactor=[0, 255, 0, 255]
+    )
+    box.visual = trimesh.visual.TextureVisuals(uv=None, material=material)  # type: ignore[no-untyped-call]
+    output_buffer = BytesIO()
+    _render_trimesh_scene_to_png(trimesh.Scene([box]), output_buffer)
+    pixels = np.array(PILImage.open(output_buffer))
+    red, green, blue = pixels[pixels[:, :, 3] > 0][:, :3].astype(int).mean(axis=0)
+    assert green > 2 * max(red, blue), "the box is green, the color of its material"
 
 
 def test_render_trimesh_scene_to_png_without_alpha_channel() -> None:

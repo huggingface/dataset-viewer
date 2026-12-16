@@ -1,4 +1,5 @@
 import logging
+import os
 import tempfile
 from pathlib import Path
 from textwrap import dedent
@@ -6,6 +7,7 @@ from typing import Any, Literal, Optional
 
 import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 from datasets.features.features import (
     Features,
     FeatureType,
@@ -49,9 +51,14 @@ SET_ALLOWED_PATHS_COMMAND = "SET allowed_paths={allowed_paths};"
 LOCK_CONFIG_COMMAND = "SET lock_configuration=true;"
 # By default each DuckDB connection takes one thread per CPU and 80% of the memory, and the search service opens many at
 # once: cap them, and let DuckDB spill to disk past the memory cap (the tokenize jobs already run in parallel)
-DUCKDB_BUILD_CONFIG = {"threads": 8, "memory_limit": "16GB"}
-DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "memory_limit": "2GB"}
+# async_threads (the I/O threads) is 4 per CPU by default, whatever the threads setting: 256 per connection on a search pod
+DUCKDB_BUILD_CONFIG = {"threads": 8, "async_threads": 8, "memory_limit": "16GB"}
+DUCKDB_TOKENIZE_CONFIG = {"threads": 1, "async_threads": 1, "memory_limit": "2GB"}
 DUCKDB_TOKENIZE_JOBS = 8  # tokenize jobs run at once: 8 x 2GB keeps a build within its 16GB, like the other phases
+# the queries run in the threads of the request limiter, 40 per worker: with 64 threads each, 8 of them took 1,000 threads
+# and were slower than with 4. The memory cap only stops the outliers: a search that returns big rows cannot spill, and
+# needs about 6 GB on some datasets
+DUCKDB_QUERY_CONFIG = {"threads": 4, "async_threads": 4, "memory_limit": "16GB"}
 SET_EXTENSIONS_DIRECTORY_COMMAND = "SET extension_directory={directory};"
 
 CREATE_INDEX_COMMAND = (
@@ -221,12 +228,12 @@ def compute_transformed_data(
     hash: str,
 ) -> Optional[pl.DataFrame]:
     transformed_df = None
+    first_parquet_schema = pq.read_schema(parquet_paths[0])
     for feature_name, feature in features.items():
         if isinstance(feature, list) or (
             isinstance(feature, dict) and feature.get("_type") in ("LargeList", "List", "Sequence")
         ):
-            first_parquet_file = parquet_paths[0]
-            if is_list_pa_type(first_parquet_file, feature_name):
+            if is_list_pa_type(first_parquet_schema, feature_name):
                 transformed_df = compute_length_column(parquet_paths, feature_name, transformed_df, dtype="list")
 
         elif isinstance(feature, dict):
@@ -275,13 +282,17 @@ def create_index(
         out = con.sql(query)
         return out
 
-    with tempfile.TemporaryDirectory(suffix=".duckdb") as tmp_dir:
+    # next to the database: a build killed with its process leaves this directory, and the cleaning of the index cache
+    # only removes what is in the cache
+    with tempfile.TemporaryDirectory(
+        prefix=f"{os.path.basename(database)}.fts-", dir=os.path.dirname(os.path.abspath(database))
+    ) as tmp_dir:
         build_config = {**DUCKDB_BUILD_CONFIG, "temp_directory": f"{tmp_dir}/spill"}
         with duckdb_connect(database=database, extensions_directory=extensions_directory, config=build_config) as con:
             # check input_table and get number of rows
-            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchone()
-            if _count and isinstance(_count[0], int):
-                count = _count[0]
+            _count = _sql(con, "SELECT count(*) FROM %input_table%;").fetchall()
+            if _count and isinstance(_count[0][0], int):
+                count = _count[0][0]
             else:
                 raise RuntimeError(f"failed to count rows from {input_table}")
 

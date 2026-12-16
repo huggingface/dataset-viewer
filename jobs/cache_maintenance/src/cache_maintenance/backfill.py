@@ -14,6 +14,8 @@ from libcommon.storage_client import StorageClient
 
 MAX_BACKFILL_WORKERS = 8
 LOG_BATCH = 100
+# without a timeout, a Hub request that stalls blocks its thread, and the run, forever
+HF_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -30,12 +32,13 @@ class BackfillStatistics:
         self.operations.add(other.operations)
 
     def get_log(self) -> str:
+        num_analyzed_datasets = max(self.num_analyzed_datasets, 1)
         return (
             f"{self.num_analyzed_datasets} analyzed datasets (total: {self.num_total_datasets} datasets): "
-            f"{self.operations.num_untouched_datasets} already ok ({100 * self.operations.num_untouched_datasets / self.num_analyzed_datasets:.2f}%), "
-            f"{self.operations.num_backfilled_datasets} backfilled ({100 * self.operations.num_backfilled_datasets / self.num_analyzed_datasets:.2f}%), "
-            f"{self.operations.num_deleted_datasets} deleted ({100 * self.operations.num_deleted_datasets / self.num_analyzed_datasets:.2f}%), "
-            f"{self.num_error_datasets} raised an exception ({100 * self.num_error_datasets / self.num_analyzed_datasets:.2f}%). "
+            f"{self.operations.num_untouched_datasets} already ok ({100 * self.operations.num_untouched_datasets / num_analyzed_datasets:.2f}%), "
+            f"{self.operations.num_backfilled_datasets} backfilled ({100 * self.operations.num_backfilled_datasets / num_analyzed_datasets:.2f}%), "
+            f"{self.operations.num_deleted_datasets} deleted ({100 * self.operations.num_deleted_datasets / num_analyzed_datasets:.2f}%), "
+            f"{self.num_error_datasets} raised an exception ({100 * self.num_error_datasets / num_analyzed_datasets:.2f}%). "
             f"{self.operations.tasks.get_log()}"
         )
 
@@ -90,7 +93,7 @@ def try_backfill_dataset(
                 blocked_datasets=blocked_datasets,
                 hf_token=hf_token,
                 priority=Priority.LOW,
-                hf_timeout_seconds=None,
+                hf_timeout_seconds=HF_TIMEOUT_SECONDS,
                 storage_clients=storage_clients,
             ),
         )
