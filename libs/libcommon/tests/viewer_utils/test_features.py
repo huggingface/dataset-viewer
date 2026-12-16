@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib import parse
 
 import boto3
@@ -48,7 +48,6 @@ from libcommon.viewer_utils.features import (
     to_features_list,
 )
 from libcommon.viewer_utils.usd import load_usd_scene
-from libcommon.viewer_utils.usd_renderer import download_usd_layers
 
 from ..constants import (
     ASSETS_BASE_URL,
@@ -474,32 +473,25 @@ def test_get_mesh_cell_value_with_mesh_object(
         assert len(mesh.geometry) == 1, "the exported mesh loads back"
 
 
-# Two quads of a red tower, 1 m wide, 0.5 m deep and 2 m high, Z up: the up axis of most USD files
+# Two red walls, 1 m wide, 0.5 m deep and 2 m high, Z up.
 USD_TOWER = """#usda 1.0
 (
     defaultPrim = "tower"
     metersPerUnit = 1
     upAxis = "Z"
 )
-
-def Xform "tower"
-{
-    def Mesh "walls" (
-        prepend apiSchemas = ["MaterialBindingAPI"]
-    )
-    {
+def Xform "tower" {
+    def Mesh "walls" (prepend apiSchemas = ["MaterialBindingAPI"]) {
         int[] faceVertexCounts = [4, 4]
         int[] faceVertexIndices = [0, 1, 2, 3, 1, 4, 5, 2]
         point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 0, 2), (0, 0, 2), (1, 0.5, 0), (1, 0.5, 2)]
         rel material:binding = </tower/Red>
     }
 
-    def Material "Red"
-    {
+    def Material "Red" {
         token outputs:surface.connect = </tower/Red/Surface.outputs:surface>
 
-        def Shader "Surface"
-        {
+        def Shader "Surface" {
             uniform token info:id = "UsdPreviewSurface"
             color3f inputs:diffuseColor = (1, 0, 0)
             token outputs:surface
@@ -507,6 +499,18 @@ def Xform "tower"
     }
 }
 """
+
+
+def write_tower(path: Path) -> bytes:
+    layer = Sdf.Layer.CreateAnonymous()
+    layer.ImportFromString(USD_TOWER)
+    target = path.with_suffix(".usdc") if path.suffix == ".usdz" else path
+    layer.Export(str(target))
+    if target.suffix != ".usda":
+        assert target.read_bytes().startswith(b"PXR-USDC")
+    if target != path:
+        UsdUtils.CreateNewUsdzPackage(str(target), str(path))
+    return path.read_bytes()
 
 
 def test_load_usd_scene(tmp_path: Path) -> None:
@@ -526,18 +530,8 @@ def test_get_mesh_cell_value_with_usd_bytes(
     """The viewer receives the original bytes, including binary layers and packages."""
     ensure_mesh_rendering()
     path = tmp_path / f"tower.{extension}"
-    if extension == "usda":
-        path.write_text(USD_TOWER)
-    else:
-        layer = Sdf.Layer.CreateAnonymous()
-        layer.ImportFromString(USD_TOWER)
-        binary = path.with_suffix(".usdc") if extension == "usdz" else path
-        layer.Export(str(binary))
-        assert binary.read_bytes().startswith(b"PXR-USDC")
-        if extension == "usdz":
-            UsdUtils.CreateNewUsdzPackage(str(binary), str(path))
+    mesh_bytes = write_tower(path)
     asset_path = f"{mesh_asset_path(5)}/mesh.{extension}"
-    mesh_bytes = path.read_bytes()
     value = get_mesh_cell_value({"path": path.name, "bytes": mesh_bytes}, storage_client_with_url_preparator, 5)
     assert value["src"] == f"{ASSETS_BASE_URL}/{asset_path}"
     assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}.png"
@@ -604,179 +598,109 @@ def test_get_mesh_cell_value_with_usd_bytes_composing_a_local_file(
     """USD resolves the paths of the composed files on the local disk: the files out of the cell are refused."""
     local_file = tmp_path / "secret.usda"
     local_file.write_text(USD_TOWER)
-    usd = f"""#usda 1.0
-(
-    subLayers = [@{local_file}@]
-)
-"""
-    assert (
-        get_mesh_cell_value({"path": "scene.usda", "bytes": usd.encode()}, storage_client_with_url_preparator) is None
-    )
-
-
-def doubling_chain(levels: int, in_variants: bool = False) -> str:
-    """Prims which reference the next one twice: 2^levels prims from a few kilobytes."""
-    prims = []
-    for level in range(levels):
-        children = "\n".join(f'    def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
-        if in_variants:
-            prims.append(
-                f'def Xform "L{level}" (\n    variants = {{\n        string v = "x"\n    }}\n'
-                f'    prepend variantSets = "v"\n)\n{{\n    variantSet "v" = {{\n        "x" {{\n{children}\n'
-                "        }\n    }\n}"
-            )
-        else:
-            prims.append(f'def Xform "L{level}"\n{{\n{children}\n}}')
-    return "#usda 1.0\n" + "\n".join(prims) + f'\ndef Mesh "L{levels}" {{}}\n'
+    usd = f"#usda 1.0\n( subLayers = [@{local_file}@] )"
+    cell = {"path": "scene.usda", "bytes": usd.encode()}
+    assert get_mesh_cell_value(cell, storage_client_with_url_preparator) is None
 
 
 @pytest.mark.parametrize("attack", ["references", "variants", "sublayer", "clips"])
 def test_load_usd_scene_refuses_what_composes_too_much(attack: str, tmp_path: Path) -> None:
     """A few kilobytes can compose billions of prims, or clip files: they're refused before composing the stage."""
     path = tmp_path / "attack.usda"
-    if attack in ("references", "variants"):
-        path.write_text(doubling_chain(40, in_variants=attack == "variants"))
-    elif attack == "sublayer":
-        # the arcs are in a sublayer, and target the prims of the layer which composes it
-        overs = "\n".join(
-            f'over "L{level}"\n{{\n'
-            + "\n".join(f'    def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
-            + "\n}"
-            for level in range(40)
-        )
-        (tmp_path / "overs.usda").write_text(f"#usda 1.0\n{overs}\n")
-        prims = "\n".join(f'def Xform "L{level}" {{}}' for level in range(41))
-        path.write_text(f"#usda 1.0\n(\n    subLayers = [@./overs.usda@]\n)\n{prims}\n")
+    if attack == "clips":
+        path.write_text("""#usda 1.0
+def Xform "root" (clips = {
+    dictionary default = {
+        string templateAssetPath = "./clip.#.usda"
+        double templateStartTime = 0
+        double templateEndTime = 1000000000
+        double templateStride = 1
+    }
+}) {}
+""")
     else:
-        path.write_text(
-            '#usda 1.0\ndef Xform "root" (\n    clips = {\n        dictionary default = {\n'
-            '            string templateAssetPath = "./clip.#.usda"\n            double templateStartTime = 0\n'
-            "            double templateEndTime = 1000000000\n            double templateStride = 1\n"
-            "        }\n    }\n)\n{\n}\n"
-        )
+        # Each level references the next twice, directly, in a variant or from a sublayer.
+        specs = []
+        kind = "over" if attack == "sublayer" else "def"
+        variant = '(variants = { string v = "x" }; prepend variantSets = "v")' if attack == "variants" else ""
+        for level in range(40):
+            children = "\n".join(f'def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
+            if attack == "variants":
+                children = f'variantSet "v" = {{ "x" {{\n{children}\n}} }}'
+            specs.append(f'{kind} "L{level}" {variant} {{\n{children}\n}}')
+        content = "#usda 1.0\n" + "\n".join(specs)
+        if attack == "sublayer":
+            (tmp_path / "overs.usda").write_text(content)
+            prims = "\n".join(f'def "L{level}" {{}}' for level in range(41))
+            content = f"#usda 1.0\n( subLayers = [@./overs.usda@] )\n{prims}"
+        else:
+            content += '\ndef Mesh "L40" {}'
+        path.write_text(content)
     with pytest.raises(ValueError, match="composes more than|value clips"):
         load_usd_scene(str(path), local_dir=str(tmp_path))
 
 
 def test_load_usd_scene_shares_the_meshes_of_instances(tmp_path: Path) -> None:
-    """The instances of a prototype are nodes of a single geometry: the thumbnail doesn't render a copy each."""
+    # The original tower and two instances share two geometries.
     path = tmp_path / "towers.usda"
     path.write_text(
-        USD_TOWER.replace('defaultPrim = "tower"', 'defaultPrim = "towers"')
+        USD_TOWER
         + """
-def Xform "towers"
-{
-    def "left" (instanceable = true
-        prepend references = </tower>
-    )
-    {
-    }
-
-    def "right" (instanceable = true
-        prepend references = </tower>
-    )
-    {
-        double3 xformOp:translate = (3, 0, 0)
-        uniform token[] xformOpOrder = ["xformOp:translate"]
-    }
+def "left" (instanceable = true; prepend references = </tower>) {}
+def "right" (instanceable = true; prepend references = </tower>) {
+    double3 xformOp:translate = (3, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
 }
 """
     )
-    # the tower prim itself is a mesh of the stage too: it's the third copy, but not an instance
     scene = load_usd_scene(str(path), local_dir=str(tmp_path))
     assert len(scene.graph.nodes_geometry) == 3
     assert len(scene.geometry) == 2
     np.testing.assert_allclose(scene.extents, [4.0, 2.0, 0.5])
 
 
-class LocalHubFileSystem:
-    """The files of MESH_DATASET on the Hub, as `HfFileSystem` reads them, from a local directory."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.repo_prefix = f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/"
-
-    def _local_path(self, path: str) -> Path:
-        assert path.startswith(self.repo_prefix), "only the files of the dataset are fetched"
-        return self.root / path.removeprefix(self.repo_prefix)
-
-    def resolve_path(self, path: str) -> HfFileSystemResolvedRepositoryPath:
-        return HfFileSystemResolvedRepositoryPath(
-            "dataset", MESH_DATASET, DEFAULT_REVISION, path.removeprefix(self.repo_prefix)
-        )
-
-    def size(self, path: str) -> int:
-        return self._local_path(path).stat().st_size
-
-    def get_file(self, rpath: str, lpath: str) -> None:
-        Path(lpath).write_bytes(self._local_path(rpath).read_bytes())
-
-
 @pytest.mark.parametrize("root_path", ["assets/../../../tmp/escaped.usda", "/tmp/escaped.usda", "./tower.usda"])
-def test_download_usd_layers_refuses_a_path_out_of_the_local_dir(root_path: str, tmp_path: Path) -> None:
-    """The root file is written at its path in the repository: a path with ".." would be written anywhere."""
-
-    class AnyFileSystem:
-        """Serves any path: the Hub refuses these paths today, but the local directory must not rely on it."""
-
-        def size(self, path: str) -> int:
-            return len(USD_TOWER)
-
-        def get_file(self, rpath: str, lpath: str) -> None:
-            Path(lpath).write_text(USD_TOWER)
-
-    local_dir = tmp_path / "local"
-    with pytest.raises(ValueError, match="invalid path"):
-        download_usd_layers(
-            AnyFileSystem(),  # type: ignore[arg-type]
-            repo_prefix=f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/",
-            root_path=root_path,
-            local_dir=str(local_dir),
-            max_total_size=10_000,
-        )
-    assert not list(tmp_path.rglob("escaped.usda"))
+def test_usd_refuses_invalid_root_before_download(root_path: str) -> None:
+    fs = Mock()
+    fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+        "dataset", MESH_DATASET, DEFAULT_REVISION, root_path
+    )
+    with pytest.raises(usd_renderer.UsdRenderError, match="invalid path"):
+        usd_renderer.render_usd(f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/{root_path}", fs, 10_000)
+    fs.get_file.assert_not_called()
 
 
 def test_get_mesh_cell_value_with_usd_hf_path_and_composed_files(
     tmp_path: Path, storage_client_with_url_preparator: StorageClient
 ) -> None:
-    """The thumbnail of a USD file of the Hub is rendered with the USD files it composes, like SimReady payloads.
-
-    The missing files, and the ones out of the dataset, are skipped: the stage is composed without them. The
-    root file has no mesh of its own: the thumbnail can't be rendered without its payload.
-    """
+    """Only the binary payload contains geometry, as in SimReady. Missing layers are skipped."""
     ensure_mesh_rendering()
-    asset_path = mesh_asset_path(6)
-    (tmp_path / "assets" / "payloads").mkdir(parents=True)
-    geometry = tmp_path / "assets" / "payloads" / "geometry.usd"
-    layer = Sdf.Layer.CreateAnonymous()
-    layer.ImportFromString(USD_TOWER)
-    layer.Export(str(geometry))
-    assert geometry.read_bytes().startswith(b"PXR-USDC")
-    root = tmp_path / "assets" / "tower.usda"
-    root.write_text(
-        """#usda 1.0
-(
-    defaultPrim = "asset"
-    metersPerUnit = 1
-    subLayers = [@./missing.usda@, @../../out_of_the_dataset.usda@]
-    upAxis = "Z"
-)
-
-def Xform "asset" (
-    prepend payload = @./payloads/geometry.usd@
-)
-{
-}
+    prefix = f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/"
+    root = b"""#usda 1.0
+( subLayers = [@./missing.usda@, @../../out_of_the_dataset.usda@] )
+def Xform "asset" (prepend payload = @./payloads/geometry.usd@) {}
 """
-    )
-    path = f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/assets/tower.usda"
-    with patch("libcommon.viewer_utils.features.HfFileSystem", return_value=LocalHubFileSystem(tmp_path)):
+    path = prefix + "assets/tower.usda"
+    files = {path: root, prefix + "assets/payloads/geometry.usd": write_tower(tmp_path / "geometry.usd")}
+
+    def size(url: str) -> int:
+        if url == prefix + "assets/missing.usda":
+            raise FileNotFoundError(url)
+        return len(files[url])
+
+    asset_path = mesh_asset_path(6)
+    with patch("libcommon.viewer_utils.features.HfFileSystem") as hub:
+        fs = hub.return_value
+        fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+            "dataset", MESH_DATASET, DEFAULT_REVISION, "assets/tower.usda"
+        )
+        fs.size.side_effect = size
+        fs.get_file.side_effect = lambda url, dest: Path(dest).write_bytes(files[url])
         cell = {"path": path, "bytes": None}
-        with patch("libcommon.viewer_utils.features.MESH_MAX_FILE_SIZE", root.stat().st_size):
+        with patch("libcommon.viewer_utils.features.MESH_MAX_FILE_SIZE", len(root)):
             assert get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6) is None
+        fs.get_file.assert_called_once()
         value = get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6)
-    # the viewer fetches the USD file and its payload from the Hub: only the thumbnail is stored
     assert value["src"] == f"{CI_HUB_ENDPOINT}/datasets/{MESH_DATASET}/resolve/{DEFAULT_REVISION}/assets/tower.usda"
     assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda.png"
     assert_output_has_valid_files(value, storage_client_with_url_preparator)

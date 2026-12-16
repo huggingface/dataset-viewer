@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The HuggingFace Authors.
 
-"""Convert OpenUSD files (.usd, .usda, .usdc and .usdz) to trimesh scenes.
+"""Convert visible USD meshes and instances to trimesh for thumbnails.
 
-trimesh doesn't read USD: the thumbnail of a USD cell is rendered from the trimesh scene it's converted to. The
-viewer renders the USD file itself.
-
-Only the geometry and the base colors are converted: the visible meshes of the stage, with their transforms,
-their instances, and the constant values of their UsdPreviewSurface materials (or their displayColor). The
-textures, the MDL materials, the point instancers, the lights and the cameras are ignored.
+Only constant UsdPreviewSurface values and display colors are used. The viewer gets the original file.
 """
 
 import json
-import logging
 import os
 import resource
 import sys
+from functools import cache
 from multiprocessing.connection import Connection
 from typing import Any, NamedTuple, Optional
 
@@ -25,11 +20,8 @@ from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 from libcommon.viewer_utils.asset import render_mesh
 
-# The color of the meshes without a material nor a displayColor
 USD_DEFAULT_COLOR = (0.7, 0.7, 0.7)
-# A few kilobytes of references can compose an exponential number of prims, before any of them can be counted on
-# the stage: their number is bounded from the layers before composing them (see _check_composed_prims). A composed
-# prim takes about 3.5 KB: 100k prims are about 350 MB, and our 57 MB Sandflow sample has about 12k.
+# Roughly 350 MB at 3.5 KB per composed prim. Our 57 MB Sandflow sample has about 12k prims.
 USD_MAX_PRIMS = 100_000
 USD_MAX_TRIANGLES = 20_000_000
 
@@ -42,22 +34,8 @@ class _MeshPart(NamedTuple):
 
 
 def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
-    """Load a local USD file as a trimesh scene: Y up and in meters, like glTF.
-
-    The files it composes must be in local_dir, where the files of the cell are: USD resolves the absolute and
-    relative paths of the composition arcs on the local disk, where other files must not be read from.
-    """
-    checked_layers = _check_composed_prims(path, local_dir)
-    stage = Usd.Stage.Open(path)
-    del checked_layers
-    if stage is None:
-        raise ValueError("The USD file cannot be opened.")
-    local_root = os.path.join(os.path.realpath(local_dir), "")
-    for layer in stage.GetUsedLayers():
-        # the layers of a .usdz package are "package.usdz[layer.usd]", and the anonymous layers have no path
-        layer_path = layer.realPath.split("[", 1)[0]
-        if layer_path and not os.path.realpath(layer_path).startswith(local_root):
-            raise ValueError("The USD file composes a file out of the dataset.")
+    """Convert the stage to glTF coordinates (Y up, in meters)."""
+    stage = _open_stage(path, local_dir)
     time = Usd.TimeCode.EarliestTime()
     xform_cache = UsdGeom.XformCache(time)
     root_transform = np.diag([UsdGeom.GetStageMetersPerUnit(stage)] * 3 + [1.0])
@@ -66,8 +44,7 @@ def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
         root_transform = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]]) @ root_transform
 
     scene = trimesh.Scene()
-    # the meshes of the instances are the same prims of a prototype: they are converted once, and added to the
-    # scene with the transform of each instance. An instance can inherit another material from its ancestors.
+    # Instances share geometry but can inherit different materials.
     prototypes: dict[str, list[_MeshPart]] = {}
     colors: dict[str, Optional[tuple[float, ...]]] = {}
     groups: dict[tuple[bytes, tuple[float, ...], bool], list[_MeshPart]] = {}
@@ -109,39 +86,31 @@ def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
     return scene
 
 
-def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
-    """Raise a ValueError if the stage of a USD file can compose more than USD_MAX_PRIMS prims.
+def _open_stage(path: str, local_dir: str) -> Usd.Stage:
+    """Bound composition before opening a stage. A tiny layer can expand to billions of prims.
 
-    Composing the stage takes memory for every prim it composes, and a few kilobytes of layers where each prim
-    references the next one twice compose billions of them: the stage would run out of memory before any of
-    them can be counted. The number is bounded from the layers instead, which only takes the memory of their
-    specs: every prim spec, plus everything its arcs (references, payloads, inherits, specializes, in all its
-    variants) can bring. An arc to a prim of another layer counts the layer stack of that layer, and an arc to
-    a prim of the same layer stack counts every layer of the cell: it's more than USD composes, never less. The
-    counts of the specs are shared between the arcs that target them, so it doesn't take exponential time.
-
-    Refuse existing layers outside local_dir before composition. Keep the opened layers alive so the stage
-    can reuse them without parsing them again.
+    Count specs and their arcs across all variants. For internal arcs conservatively count every layer.
+    Keeping the layers open lets OpenUSD reuse them when composing the stage.
     """
     local_root = os.path.join(os.path.realpath(local_dir), "")
-    layers: dict[str, Optional[Sdf.Layer]] = {}
 
+    def layer_file(identifier: str) -> str:
+        # Package layers have identifiers like "package.usdz[layer.usd]".
+        return os.path.realpath(identifier.split("[", 1)[0])
+
+    @cache
     def open_layer(anchor: Optional[Sdf.Layer], asset_path: str) -> Optional[Sdf.Layer]:
         layer_path = anchor.ComputeAbsolutePath(asset_path) if anchor is not None else asset_path
-        if layer_path not in layers:
-            resolved = os.path.realpath(layer_path.split("[", 1)[0])
-            if resolved.startswith(local_root):
-                layers[layer_path] = Sdf.Layer.FindOrOpen(layer_path)
-            elif os.path.exists(resolved):
-                raise ValueError("The USD file composes a file out of the dataset.")
-            else:
-                layers[layer_path] = None
-        return layers[layer_path]
+        resolved = layer_file(layer_path)
+        if resolved.startswith(local_root):
+            return Sdf.Layer.FindOrOpen(layer_path)
+        if os.path.exists(resolved):
+            raise ValueError("The USD file composes a file out of the dataset.")
+        return None
 
     root = open_layer(None, path)
     if root is None:
         raise ValueError("The USD file cannot be opened.")
-    # every layer the stage can compose, before counting anything
     all_layers, to_visit = {root.identifier: root}, [root]
     while to_visit:
         layer = to_visit.pop()
@@ -153,13 +122,14 @@ def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
 
     def layer_stack(layer: Sdf.Layer, seen: frozenset[str] = frozenset()) -> list[Sdf.Layer]:
         stack = [layer]
+        seen = seen | {layer.identifier}
         for sublayer_path in layer.subLayerPaths:
             sublayer = open_layer(layer, sublayer_path) if sublayer_path else None
-            if sublayer is not None and sublayer.identifier not in seen | {layer.identifier}:
-                stack += layer_stack(sublayer, seen | {layer.identifier})
+            if sublayer is not None and sublayer.identifier not in seen:
+                stack.extend(layer_stack(sublayer, seen))
         return stack
 
-    counts: dict[tuple[str, str], int] = {}
+    counts: dict[tuple[Sdf.Layer, Sdf.Path], int] = {}
 
     def count_arc(layer: Sdf.Layer, asset_path: str, prim_path: Sdf.Path) -> int:
         if not asset_path:
@@ -174,7 +144,7 @@ def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
         return _bounded(sum(count_spec(stack_layer, prim_path) for stack_layer in layer_stack(target)))
 
     def count_spec(layer: Sdf.Layer, prim_path: Sdf.Path) -> int:
-        key = (layer.identifier, str(prim_path))
+        key = (layer, prim_path)
         if key not in counts:
             # a cycle of arcs adds nothing: USD doesn't compose it either
             counts[key] = 0
@@ -183,8 +153,7 @@ def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
         return counts[key]
 
     def count_contents(layer: Sdf.Layer, spec: Sdf.PrimSpec) -> int:
-        # a clip template can make the stage generate the paths of billions of clip files: a thumbnail doesn't
-        # need the values that clips animate
+        # Clip templates can generate an unbounded number of file paths.
         if spec.HasInfo("clips") or spec.HasInfo("clipSets"):
             raise ValueError("The USD file has value clips, which are not supported.")
         total = sum(count_spec(layer, child.path) for child in spec.nameChildren)
@@ -203,7 +172,14 @@ def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
         _bounded(sum(count_spec(layer, prim.path) for layer in layer_stack(root) for prim in layer.rootPrims))
     except RecursionError as err:
         raise ValueError("The USD file nests its prims too deeply.") from err
-    return list(all_layers.values())
+    stage = Usd.Stage.Open(path)
+    if stage is None:
+        raise ValueError("The USD file cannot be opened.")
+    if any(
+        layer.realPath and not layer_file(layer.realPath).startswith(local_root) for layer in stage.GetUsedLayers()
+    ):
+        raise ValueError("The USD file composes a file out of the dataset.")
+    return stage
 
 
 def _bounded(count: int) -> int:
@@ -213,23 +189,15 @@ def _bounded(count: int) -> int:
 
 
 def _list_op_items(spec: Any, field: str) -> list[Any]:
-    """The items a list op field of a prim spec (e.g its references) can add, whatever its operations.
-
-    The field is only read if it's authored: reading it builds a proxy, which is slow for the prims without arcs.
-    """
-    if not spec.HasInfo(field):
-        return []
-    list_op = spec.GetInfo(field)
-    return [*list_op.explicitItems, *list_op.prependedItems, *list_op.appendedItems, *list_op.addedItems]
+    # Only build list proxies for authored fields.
+    return spec.GetInfo(field).GetAddedOrExplicitItems() if spec.HasInfo(field) else []
 
 
 def _prototype_path(prim: Any) -> str:
-    """The path of a prim, or of the prim of its prototype if it's in an instance: the same for all the instances."""
     return str(prim.GetPrimInPrototype().GetPath() if prim.IsInstanceProxy() else prim.GetPath())
 
 
 def _is_rendered(imageable: Any, time: Any) -> bool:
-    """Is a prim visible in a render: not invisible, and not a guide or a proxy (like a collision mesh)?"""
     return imageable.ComputeVisibility(time) != UsdGeom.Tokens.invisible and imageable.ComputePurpose() in (
         UsdGeom.Tokens.default_,
         UsdGeom.Tokens.render,
@@ -246,8 +214,7 @@ def _convert_mesh(usd_mesh: Any, time: Any, material_color: Optional[tuple[float
     if len(indices) and (indices.min() < 0 or indices.max() >= len(points)):
         return []
 
-    # the authored normals keep the hard edges of the mesh: without them, the normals are smoothed over the faces
-    # which share a point
+    # Preserve authored normals at hard edges.
     normals_primvar = UsdGeom.PrimvarsAPI(usd_mesh.GetPrim()).GetPrimvar("normals")
     if normals_primvar and normals_primvar.HasValue():
         normals, interpolation = normals_primvar.ComputeFlattened(time), normals_primvar.GetInterpolation()
@@ -258,20 +225,13 @@ def _convert_mesh(usd_mesh: Any, time: Any, material_color: Optional[tuple[float
     mesh_color = material_color or _display_color(usd_mesh, time)
     subsets = UsdShade.MaterialBindingAPI(usd_mesh.GetPrim()).GetMaterialBindSubsets()
     left_handed = usd_mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded
-    # For small triangle meshes with per-corner normals, keeping a vertex per corner is cheaper
-    # than deduplicating the point/normal pairs and remapping every face.
-    if (
-        len(indices) <= 3 * 1024
-        and interpolation == UsdGeom.Tokens.faceVarying
-        and len(normals) == len(indices)
-        and not subsets
-        and (counts == 3).all()
-    ):
+    per_corner = interpolation == UsdGeom.Tokens.faceVarying and len(normals) == len(indices)
+    # For small triangle meshes, one vertex per corner is cheaper than deduplicating normals.
+    if per_corner and not subsets and len(indices) <= 3 * 1024 and (counts == 3).all():
         faces = np.arange(len(indices)).reshape(-1, 3)
         return [_MeshPart(points[indices], normals, faces[:, ::-1] if left_handed else faces, mesh_color)]
 
-    # the polygons are triangulated as fans: the triangle k of a polygon has its corners 0, k + 1 and k + 2 (the
-    # corners are the items of faceVertexIndices)
+    # Fan triangulation uses corners 0, k + 1 and k + 2 of each polygon.
     triangle_counts = np.maximum(counts - 2, 0)
     polygon_of_triangles = np.repeat(np.arange(len(counts)), triangle_counts)
     first_triangles = np.cumsum(triangle_counts) - triangle_counts
@@ -283,9 +243,7 @@ def _convert_mesh(usd_mesh: Any, time: Any, material_color: Optional[tuple[float
 
     if interpolation in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying) and len(normals) == len(points):
         vertices, vertex_normals, triangles = points, normals, indices[corners]
-    elif (interpolation == UsdGeom.Tokens.faceVarying and len(normals) == len(indices)) or (
-        interpolation == UsdGeom.Tokens.uniform and len(normals) == len(counts)
-    ):
+    elif per_corner or (interpolation == UsdGeom.Tokens.uniform and len(normals) == len(counts)):
         # normals per corner or per face: a vertex per point and normal, so that only the hard edges are split
         if interpolation == UsdGeom.Tokens.uniform:
             normals = normals[np.repeat(np.arange(len(counts)), counts)]
@@ -310,11 +268,8 @@ def _convert_mesh(usd_mesh: Any, time: Any, material_color: Optional[tuple[float
         if not len(selected):
             continue
         used, faces = np.unique(selected, return_inverse=True)
-        parts.append(
-            _MeshPart(
-                vertices[used], None if vertex_normals is None else vertex_normals[used], faces.reshape(-1, 3), color
-            )
-        )
+        part_normals = None if vertex_normals is None else vertex_normals[used]
+        parts.append(_MeshPart(vertices[used], part_normals, faces.reshape(-1, 3), color))
     return parts
 
 
@@ -342,10 +297,7 @@ def _colored_mesh(parts: list[_MeshPart]) -> trimesh.Trimesh:
 
 
 def _material_color(material: Any) -> Optional[tuple[float, ...]]:
-    """Return the constant (red, green, blue, metallic, roughness, opacity) of a UsdPreviewSurface material.
-
-    None if the material is not a UsdPreviewSurface, or if its diffuse color comes from a texture.
-    """
+    """Get constant RGB, metallic, roughness and opacity from a UsdPreviewSurface."""
     if not material:
         return None
     shader = material.ComputeSurfaceSource()[0]
@@ -356,8 +308,7 @@ def _material_color(material: Any) -> Optional[tuple[float, ...]]:
         shader_input = shader.GetInput(name)
         if not shader_input:
             return default
-        # the value can be authored on the shader, or on an input of the material it's connected to: it's not a
-        # constant if it's the output of another shader, like a texture
+        # Follow material inputs but ignore texture outputs.
         attributes = shader_input.GetValueProducingAttributes()
         if not attributes or not UsdShade.Input.IsInput(attributes[0]):
             return None
@@ -367,43 +318,33 @@ def _material_color(material: Any) -> Optional[tuple[float, ...]]:
     diffuse_color = constant("diffuseColor", (0.18, 0.18, 0.18))
     if diffuse_color is None:
         return None
-    metallic, roughness, opacity = constant("metallic", 0.0), constant("roughness", 0.5), constant("opacity", 1.0)
-    return (
-        *(float(c) for c in diffuse_color),
-        float(metallic or 0.0),
-        float(0.5 if roughness is None else roughness),
-        float(1.0 if opacity is None else opacity),
-    )
+
+    def scalar(name: str, default: float) -> float:
+        value = constant(name, default)
+        return default if value is None else float(value)
+
+    return (*map(float, diffuse_color), scalar("metallic", 0.0), scalar("roughness", 0.5), scalar("opacity", 1.0))
 
 
 def _display_color(usd_mesh: Any, time: Any) -> tuple[float, ...]:
-    """Return the color of a mesh without material: its displayColor, or a default gray."""
     colors = usd_mesh.GetDisplayColorPrimvar().Get(time)
     color = tuple(float(c) for c in colors[0]) if colors else USD_DEFAULT_COLOR
     return (*color, 0.0, 0.5, 1.0)
 
 
-def _serve(connection: Connection) -> None:
-    # Hold the layers opened for discovery so the stage can reuse them without parsing them twice.
+def _serve_cell(connection: Connection) -> None:
+    # Hold discovered layers until the stage has reused them.
     layers = []
     while True:
-        try:
-            message = connection.recv_bytes(64 * 1024)
-        except EOFError:
+        path, local_dir = json.loads(connection.recv_bytes(64 * 1024))
+        if local_dir is not None:
+            connection.send_bytes(render_mesh(lambda: load_usd_scene(path, local_dir)))
             return
-        path, local_dir = json.loads(message)
-        if local_dir is None:
-            layer = Sdf.Layer.FindOrOpen(path)
-            if layer is None:
-                raise ValueError("Cannot open USD layer.")
-            layers.append(layer)
-            connection.send_bytes(json.dumps(list(layer.GetCompositionAssetDependencies())).encode())
-            del layer
-        else:
-            thumbnail = render_mesh(lambda: load_usd_scene(path, local_dir))
-            layers.clear()
-            connection.send_bytes(thumbnail)
-            del thumbnail
+        layer = Sdf.Layer.FindOrOpen(path)
+        if layer is None:
+            raise ValueError("Cannot open USD layer.")
+        layers.append(layer)
+        connection.send_bytes(json.dumps(list(layer.GetCompositionAssetDependencies())).encode())
 
 
 if __name__ == "__main__":
@@ -413,7 +354,7 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with Connection(int(sys.argv[1])) as connection:
         try:
-            _serve(connection)
-        except Exception:
-            logging.exception("Could not render USD thumbnail")
-            sys.exit(1)
+            while True:
+                _serve_cell(connection)
+        except EOFError:
+            sys.exit(0)

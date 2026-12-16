@@ -54,7 +54,7 @@ from libcommon.viewer_utils.asset import (
     create_video_file,
     render_mesh,
 )
-from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, UsdRenderError, render_usd_bytes, render_usd_file
+from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, UsdRenderError, render_usd
 
 if TYPE_CHECKING:
     import trimesh
@@ -608,10 +608,11 @@ def mesh(
         mesh_bytes: bytes = value["bytes"]
         if len(mesh_bytes) > MESH_MAX_FILE_SIZE:
             return None
+        mesh_filename = f"{filename}.{mesh_file_type}"
 
         def render_bytes() -> bytes:
             if mesh_file_type in USD_FILE_TYPES:
-                return render_usd_bytes(mesh_bytes, mesh_file_type)
+                return render_usd(mesh_filename, mesh_bytes, MESH_MAX_FILE_SIZE)
             return render_mesh(lambda: _load_mesh_scene(BytesIO(mesh_bytes), mesh_file_type))
 
         return create_mesh_file(
@@ -621,7 +622,7 @@ def mesh(
             split=split,
             row_idx=row_idx,
             column=featureName,
-            filename=f"{filename}.{mesh_file_type}",
+            filename=mesh_filename,
             mesh_bytes=mesh_bytes,
             render_thumbnail=render_bytes,
             storage_client=storage_client,
@@ -644,7 +645,7 @@ def mesh(
 
         def render_file() -> bytes:
             if file_type in USD_FILE_TYPES:
-                return render_usd_file(fs, path, MESH_MAX_FILE_SIZE)
+                return render_usd(path, fs, MESH_MAX_FILE_SIZE)
             with fs.open(path, "rb") as file:
                 return render_mesh(lambda: _load_mesh_scene(file, file_type))
 
