@@ -11,101 +11,42 @@ their instances, and the constant values of their UsdPreviewSurface materials (o
 textures, the MDL materials, the point instancers, the lights and the cameras are ignored.
 """
 
+import json
 import logging
 import os
-import posixpath
-from typing import TYPE_CHECKING, Any, Optional
+import resource
+import sys
+from multiprocessing.connection import Connection
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
+import trimesh
+from pxr import Sdf, Usd, UsdGeom, UsdShade
 
-if TYPE_CHECKING:
-    import trimesh
-    from huggingface_hub import HfFileSystem
+from libcommon.viewer_utils.asset import render_mesh
 
-logger = logging.getLogger(__name__)
-
-USD_FILE_TYPES = {"usd", "usda", "usdc", "usdz"}
 # The color of the meshes without a material nor a displayColor
 USD_DEFAULT_COLOR = (0.7, 0.7, 0.7)
-# A USD file can compose other USD files (sublayers, references, payloads): a SimReady asset is a small root
-# file with its geometry in a payload. These limits bound the downloads of the files of a single cell.
-USD_MAX_LAYERS = 64
 # A few kilobytes of references can compose an exponential number of prims, before any of them can be counted on
 # the stage: their number is bounded from the layers before composing them (see _check_composed_prims). A composed
-# prim takes about 3.5 KB: 100k prims are about 350 MB, and Sandflow's largest files compose about 6k of them.
+# prim takes about 3.5 KB: 100k prims are about 350 MB, and our 57 MB Sandflow sample has about 12k.
 USD_MAX_PRIMS = 100_000
 USD_MAX_TRIANGLES = 20_000_000
 
 
-def download_usd_layers(
-    fs: "HfFileSystem", repo_prefix: str, root_path: str, local_dir: str, max_total_size: int
-) -> str:
-    """Download a USD file of a Hub repository, and the USD files it composes, and return the local root file.
-
-    The repository is given by its prefix ("hf://datasets/{dataset}@{revision}/"), and the file by its path in
-    it. The files are downloaded at the same place relative to the repository root, so that the relative paths
-    of the composition arcs resolve to them. The files out of the repository, the textures and the MDL
-    materials are not downloaded. It raises a ValueError if there are too many files, or if they are too large
-    in total.
-    """
-    path = repo_prefix + root_path
-    # the files are written to local_dir at their path in the repository: it must not lead out of it
-    if posixpath.normpath(root_path) != root_path or root_path.startswith(("/", "../")):
-        raise ValueError(f"invalid path: {path}")
-    to_download, downloaded, total_size = [root_path], set[str](), 0
-    while to_download:
-        repo_path = to_download.pop()
-        if repo_path in downloaded:
-            continue
-        if len(downloaded) >= USD_MAX_LAYERS:
-            raise ValueError(f"The USD file {path} composes more than {USD_MAX_LAYERS} files.")
-        downloaded.add(repo_path)
-        try:
-            total_size += fs.size(repo_prefix + repo_path)
-        except FileNotFoundError:
-            # the stage is composed without the missing file, as USD does for any missing layer
-            logger.info(f"Skipping the missing USD file {repo_path} composed by {path}.")
-            continue
-        if total_size > max_total_size:
-            raise ValueError(f"The USD file {path} and the files it composes are larger than {max_total_size} bytes.")
-        local_path = os.path.join(local_dir, repo_path)
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        fs.get_file(repo_prefix + repo_path, local_path)
-        to_download.extend(_composed_usd_paths(local_path, repo_path))
-    return os.path.join(local_dir, root_path)
+class _MeshPart(NamedTuple):
+    vertices: np.ndarray
+    normals: Optional[np.ndarray]
+    faces: np.ndarray
+    color: tuple[float, ...]
 
 
-def _composed_usd_paths(local_path: str, repo_path: str) -> list[str]:
-    """Return the paths in the repository of the USD files that a USD file composes."""
-    from pxr import Sdf
-
-    # a .usdz package contains the files it composes
-    if local_path.lower().endswith(".usdz"):
-        return []
-    layer = Sdf.Layer.FindOrOpen(local_path)
-    if layer is None:
-        raise ValueError(f"The USD file {repo_path} cannot be opened.")
-    composed_paths = []
-    for asset_path in layer.GetCompositionAssetDependencies():
-        # an absolute path, or a URL, is not a file of the repository
-        if "://" in asset_path or asset_path.startswith("/") or not asset_path:
-            continue
-        composed_path = posixpath.normpath(posixpath.join(posixpath.dirname(repo_path), asset_path))
-        if composed_path.startswith("../") or composed_path.rsplit(".", 1)[-1].lower() not in USD_FILE_TYPES:
-            continue
-        composed_paths.append(composed_path)
-    return composed_paths
-
-
-def load_usd_scene(path: str, local_dir: str) -> "trimesh.Scene":
+def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
     """Load a local USD file as a trimesh scene: Y up and in meters, like glTF.
 
     The files it composes must be in local_dir, where the files of the cell are: USD resolves the absolute and
     relative paths of the composition arcs on the local disk, where other files must not be read from.
     """
-    import trimesh
-    from pxr import Usd, UsdGeom, UsdShade
-
     checked_layers = _check_composed_prims(path, local_dir)
     stage = Usd.Stage.Open(path)
     del checked_layers
@@ -127,27 +68,42 @@ def load_usd_scene(path: str, local_dir: str) -> "trimesh.Scene":
     scene = trimesh.Scene()
     # the meshes of the instances are the same prims of a prototype: they are converted once, and added to the
     # scene with the transform of each instance. An instance can inherit another material from its ancestors.
-    meshes_of_prims: dict[str, list[trimesh.Trimesh]] = {}
+    prototypes: dict[str, list[_MeshPart]] = {}
+    colors: dict[str, Optional[tuple[float, ...]]] = {}
+    groups: dict[tuple[bytes, tuple[float, ...], bool], list[_MeshPart]] = {}
     total_triangles = 0
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if not prim.IsA(UsdGeom.Mesh) or not _is_rendered(UsdGeom.Imageable(prim), time):
             continue
         material = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
-        mesh_key = f"{_prototype_path(prim)}@{_prototype_path(material.GetPrim()) if material else ''}"
-        if mesh_key not in meshes_of_prims:
-            meshes_of_prims[mesh_key] = _convert_mesh(UsdGeom.Mesh(prim), time)
-        total_triangles += sum(len(mesh.faces) for mesh in meshes_of_prims[mesh_key])
+        material_key = _prototype_path(material.GetPrim()) if material else ""
+        if material_key not in colors:
+            colors[material_key] = _material_color(material)
+        mesh_key = f"{_prototype_path(prim)}@{material_key}"
+        parts = prototypes.get(mesh_key)
+        if parts is None:
+            parts = _convert_mesh(UsdGeom.Mesh(prim), time, colors[material_key])
+            if prim.IsInstanceProxy():
+                prototypes[mesh_key] = parts
+        total_triangles += sum(len(part.faces) for part in parts)
         if total_triangles > USD_MAX_TRIANGLES:
             raise ValueError(f"The USD file contains more than {USD_MAX_TRIANGLES} triangles.")
         # USD matrices transform row vectors: the transpose is the matrix of the column vectors of trimesh
         transform = root_transform @ np.array(xform_cache.GetLocalToWorldTransform(prim)).T
-        for index, mesh in enumerate(meshes_of_prims[mesh_key]):
+        for index, part in enumerate(parts):
+            # Thousands of tiny meshes can share one draw call. Preserve instancing and transparency order.
+            if not prim.IsInstanceProxy() and part.color[-1] == 1 and len(part.faces) < 10_000:
+                groups.setdefault((transform.tobytes(), part.color, part.normals is None), []).append(part)
+                continue
             geom_name, node_name = f"{mesh_key}#{index}", f"{prim.GetPath()}#{index}"
             if geom_name in scene.geometry:
-                # add_geometry would add a copy of the geometry: the instances share it in the scene graph
                 scene.graph.update(frame_to=node_name, matrix=transform, geometry=geom_name)  # type: ignore[no-untyped-call]
             else:
-                scene.add_geometry(mesh, geom_name=geom_name, node_name=node_name, transform=transform)
+                scene.add_geometry(
+                    _colored_mesh([part]), geom_name=geom_name, node_name=node_name, transform=transform
+                )
+    for (matrix, _, _), group in groups.items():
+        scene.add_geometry(_colored_mesh(group), transform=np.frombuffer(matrix, dtype=np.float64).reshape(4, 4))
     if scene.is_empty:
         raise ValueError("The USD file doesn't contain any visible mesh.")
     return scene
@@ -164,19 +120,22 @@ def _check_composed_prims(path: str, local_dir: str) -> list[Any]:
     a prim of the same layer stack counts every layer of the cell: it's more than USD composes, never less. The
     counts of the specs are shared between the arcs that target them, so it doesn't take exponential time.
 
-    The layers out of local_dir are not read: load_usd_scene refuses them once the stage is composed. It
-    returns the layers it opened: the stage reuses them if they're still open, instead of parsing them again.
+    Refuse existing layers outside local_dir before composition. Keep the opened layers alive so the stage
+    can reuse them without parsing them again.
     """
-    from pxr import Sdf
-
     local_root = os.path.join(os.path.realpath(local_dir), "")
     layers: dict[str, Optional[Sdf.Layer]] = {}
 
     def open_layer(anchor: Optional[Sdf.Layer], asset_path: str) -> Optional[Sdf.Layer]:
         layer_path = anchor.ComputeAbsolutePath(asset_path) if anchor is not None else asset_path
         if layer_path not in layers:
-            in_local_dir = os.path.realpath(layer_path.split("[", 1)[0]).startswith(local_root)
-            layers[layer_path] = Sdf.Layer.FindOrOpen(layer_path) if in_local_dir else None
+            resolved = os.path.realpath(layer_path.split("[", 1)[0])
+            if resolved.startswith(local_root):
+                layers[layer_path] = Sdf.Layer.FindOrOpen(layer_path)
+            elif os.path.exists(resolved):
+                raise ValueError("The USD file composes a file out of the dataset.")
+            else:
+                layers[layer_path] = None
         return layers[layer_path]
 
     root = open_layer(None, path)
@@ -271,18 +230,14 @@ def _prototype_path(prim: Any) -> str:
 
 def _is_rendered(imageable: Any, time: Any) -> bool:
     """Is a prim visible in a render: not invisible, and not a guide or a proxy (like a collision mesh)?"""
-    from pxr import UsdGeom
-
     return imageable.ComputeVisibility(time) != UsdGeom.Tokens.invisible and imageable.ComputePurpose() in (
         UsdGeom.Tokens.default_,
         UsdGeom.Tokens.render,
     )
 
 
-def _convert_mesh(usd_mesh: Any, time: Any) -> list["trimesh.Trimesh"]:
+def _convert_mesh(usd_mesh: Any, time: Any, material_color: Optional[tuple[float, ...]]) -> list[_MeshPart]:
     """Convert a USD mesh to triangle meshes, one per material of its faces (see UsdGeom.Subset)."""
-    from pxr import UsdGeom, UsdShade
-
     points = np.asarray(usd_mesh.GetPointsAttr().Get(time) or [], dtype=np.float64).reshape(-1, 3)
     counts = np.asarray(usd_mesh.GetFaceVertexCountsAttr().Get(time) or [], dtype=np.int64)
     indices = np.asarray(usd_mesh.GetFaceVertexIndicesAttr().Get(time) or [], dtype=np.int64)
@@ -290,17 +245,6 @@ def _convert_mesh(usd_mesh: Any, time: Any) -> list["trimesh.Trimesh"]:
         return []
     if len(indices) and (indices.min() < 0 or indices.max() >= len(points)):
         return []
-
-    # the polygons are triangulated as fans: the triangle k of a polygon has its corners 0, k + 1 and k + 2 (the
-    # corners are the items of faceVertexIndices)
-    triangle_counts = np.maximum(counts - 2, 0)
-    polygon_of_triangles = np.repeat(np.arange(len(counts)), triangle_counts)
-    first_triangles = np.cumsum(triangle_counts) - triangle_counts
-    k = np.arange(triangle_counts.sum()) - first_triangles[polygon_of_triangles]
-    starts = (np.cumsum(counts) - counts)[polygon_of_triangles]
-    corners = np.stack([starts, starts + k + 1, starts + k + 2], axis=1)
-    if usd_mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded:
-        corners = corners[:, ::-1]
 
     # the authored normals keep the hard edges of the mesh: without them, the normals are smoothed over the faces
     # which share a point
@@ -310,6 +254,33 @@ def _convert_mesh(usd_mesh: Any, time: Any) -> list["trimesh.Trimesh"]:
     else:
         normals, interpolation = usd_mesh.GetNormalsAttr().Get(time), usd_mesh.GetNormalsInterpolation()
     normals = np.asarray(normals if normals is not None else [], dtype=np.float64).reshape(-1, 3)
+
+    mesh_color = material_color or _display_color(usd_mesh, time)
+    subsets = UsdShade.MaterialBindingAPI(usd_mesh.GetPrim()).GetMaterialBindSubsets()
+    left_handed = usd_mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded
+    # For small triangle meshes with per-corner normals, keeping a vertex per corner is cheaper
+    # than deduplicating the point/normal pairs and remapping every face.
+    if (
+        len(indices) <= 3 * 1024
+        and interpolation == UsdGeom.Tokens.faceVarying
+        and len(normals) == len(indices)
+        and not subsets
+        and (counts == 3).all()
+    ):
+        faces = np.arange(len(indices)).reshape(-1, 3)
+        return [_MeshPart(points[indices], normals, faces[:, ::-1] if left_handed else faces, mesh_color)]
+
+    # the polygons are triangulated as fans: the triangle k of a polygon has its corners 0, k + 1 and k + 2 (the
+    # corners are the items of faceVertexIndices)
+    triangle_counts = np.maximum(counts - 2, 0)
+    polygon_of_triangles = np.repeat(np.arange(len(counts)), triangle_counts)
+    first_triangles = np.cumsum(triangle_counts) - triangle_counts
+    k = np.arange(triangle_counts.sum()) - first_triangles[polygon_of_triangles]
+    starts = (np.cumsum(counts) - counts)[polygon_of_triangles]
+    corners = np.stack([starts, starts + k + 1, starts + k + 2], axis=1)
+    if left_handed:
+        corners = corners[:, ::-1]
+
     if interpolation in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying) and len(normals) == len(points):
         vertices, vertex_normals, triangles = points, normals, indices[corners]
     elif (interpolation == UsdGeom.Tokens.faceVarying and len(normals) == len(indices)) or (
@@ -324,38 +295,39 @@ def _convert_mesh(usd_mesh: Any, time: Any) -> list["trimesh.Trimesh"]:
     else:
         vertices, vertex_normals, triangles = points, None, indices[corners]
 
-    binding = UsdShade.MaterialBindingAPI(usd_mesh.GetPrim())
-    mesh_color = _material_color(binding.ComputeBoundMaterial()[0]) or _display_color(usd_mesh, time)
     # the faces of a subset have the material bound to the subset, the other faces have the one of the mesh
     colors, polygon_colors = [mesh_color], np.zeros(len(counts), dtype=np.int64)
-    for subset in binding.GetMaterialBindSubsets():
+    for subset in subsets:
         subset_color = _material_color(UsdShade.MaterialBindingAPI(subset.GetPrim()).ComputeBoundMaterial()[0])
         polygons = np.asarray(subset.GetIndicesAttr().Get(time) or [], dtype=np.int64)
         if subset_color:
             polygon_colors[polygons[(polygons >= 0) & (polygons < len(counts))]] = len(colors)
             colors.append(subset_color)
     triangle_colors = polygon_colors[polygon_of_triangles]
-    return [
-        _colored_mesh(vertices, vertex_normals, triangles[triangle_colors == color_index], color)
-        for color_index, color in enumerate(colors)
-        if (triangle_colors == color_index).any()
-    ]
+    parts = []
+    for color_index, color in enumerate(colors):
+        selected = triangles[triangle_colors == color_index]
+        if not len(selected):
+            continue
+        used, faces = np.unique(selected, return_inverse=True)
+        parts.append(
+            _MeshPart(
+                vertices[used], None if vertex_normals is None else vertex_normals[used], faces.reshape(-1, 3), color
+            )
+        )
+    return parts
 
 
-def _colored_mesh(
-    vertices: np.ndarray, vertex_normals: Optional[np.ndarray], triangles: np.ndarray, color: tuple[float, ...]
-) -> "trimesh.Trimesh":
-    """Return the mesh of some triangles, with only their vertices, and a constant material."""
-    import trimesh
-
-    used_vertices, faces = np.unique(triangles, return_inverse=True)
-    # process=False keeps the vertices as they are: trimesh would merge them, and lose the hard edges
-    mesh = trimesh.Trimesh(
-        vertices=vertices[used_vertices],
-        faces=faces.reshape(-1, 3),
-        vertex_normals=None if vertex_normals is None else vertex_normals[used_vertices],
-        process=False,
-    )
+def _colored_mesh(parts: list[_MeshPart]) -> trimesh.Trimesh:
+    """Join parts sharing a material and transform without merging vertices at hard edges."""
+    vertices, normals, faces, color = parts[0]
+    if len(parts) > 1:
+        offsets = np.cumsum([0] + [len(part.vertices) for part in parts[:-1]])
+        vertices = np.concatenate([part.vertices for part in parts])
+        faces = np.concatenate([part.faces + offset for part, offset in zip(parts, offsets)])
+        if normals is not None:
+            normals = np.concatenate([part.normals for part in parts if part.normals is not None])
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, vertex_normals=normals, process=False)
     *rgb, metallic, roughness, opacity = color
     material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
         baseColorFactor=[*rgb, opacity],
@@ -374,8 +346,6 @@ def _material_color(material: Any) -> Optional[tuple[float, ...]]:
 
     None if the material is not a UsdPreviewSurface, or if its diffuse color comes from a texture.
     """
-    from pxr import UsdShade
-
     if not material:
         return None
     shader = material.ComputeSurfaceSource()[0]
@@ -411,3 +381,39 @@ def _display_color(usd_mesh: Any, time: Any) -> tuple[float, ...]:
     colors = usd_mesh.GetDisplayColorPrimvar().Get(time)
     color = tuple(float(c) for c in colors[0]) if colors else USD_DEFAULT_COLOR
     return (*color, 0.0, 0.5, 1.0)
+
+
+def _serve(connection: Connection) -> None:
+    # Hold the layers opened for discovery so the stage can reuse them without parsing them twice.
+    layers = []
+    while True:
+        try:
+            message = connection.recv_bytes(64 * 1024)
+        except EOFError:
+            return
+        path, local_dir = json.loads(message)
+        if local_dir is None:
+            layer = Sdf.Layer.FindOrOpen(path)
+            if layer is None:
+                raise ValueError("Cannot open USD layer.")
+            layers.append(layer)
+            connection.send_bytes(json.dumps(list(layer.GetCompositionAssetDependencies())).encode())
+            del layer
+        else:
+            thumbnail = render_mesh(lambda: load_usd_scene(path, local_dir))
+            layers.clear()
+            connection.send_bytes(thumbnail)
+            del thumbnail
+
+
+if __name__ == "__main__":
+    # A compressed array can exhaust memory inside OpenUSD before Python can check its length.
+    limit = 3 * 1024**3
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with Connection(int(sys.argv[1])) as connection:
+        try:
+            _serve(connection)
+        except Exception:
+            logging.exception("Could not render USD thumbnail")
+            sys.exit(1)

@@ -996,6 +996,28 @@ def _render_trimesh_scene_to_png(
         _delete_pyrender_platform(platform)
 
 
+def render_mesh(load_mesh: Callable[[], "trimesh.Scene"]) -> bytes:
+    """Load and render one scene, releasing native allocations in the process that made them."""
+    thumbnail_buffer = BytesIO()
+    try:
+        _render_trimesh_scene_to_png(
+            load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
+        )
+    except BaseException as err:
+        # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
+        traceback.clear_frames(err.__traceback__)
+        raise
+    finally:
+        # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
+        # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
+        # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
+        # request of 100 meshes, until the worker is killed for memory.
+        gc.collect()
+        if _MALLOC_TRIM is not None:
+            _MALLOC_TRIM(0)
+    return thumbnail_buffer.getvalue()
+
+
 def create_mesh_thumbnail(
     dataset: str,
     revision: str,
@@ -1004,7 +1026,7 @@ def create_mesh_thumbnail(
     row_idx: int,
     column: str,
     filename: str,
-    load_mesh: Callable[[], "trimesh.Scene"],
+    render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
 ) -> ImageSource:
     """Render a 3D scene to a PNG image, and store it on the assets storage.
@@ -1023,25 +1045,9 @@ def create_mesh_thumbnail(
     )
     thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        thumbnail_buffer = BytesIO()
         with MESH_RENDER_LOCK:
-            try:
-                _render_trimesh_scene_to_png(
-                    load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
-                )
-            except BaseException as err:
-                # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
-                traceback.clear_frames(err.__traceback__)
-                raise
-            finally:
-                # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
-                # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
-                # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
-                # request of 100 meshes, until the worker is killed for memory.
-                gc.collect()
-                if _MALLOC_TRIM is not None:
-                    _MALLOC_TRIM(0)
-        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
+            thumbnail = render_thumbnail()
+        storage_client.write_file(thumbnail_storage_path, thumbnail)
 
     return ImageSource(
         src=storage_client.get_url(thumbnail_object_path, revision=revision),
@@ -1059,7 +1065,7 @@ def create_mesh_file(
     column: str,
     filename: str,
     mesh_bytes: bytes,
-    load_mesh: Callable[[], "trimesh.Scene"],
+    render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
 ) -> MeshSource:
     """Store a mesh cell on the assets storage: the mesh file, and a rendered thumbnail of it.
@@ -1088,7 +1094,7 @@ def create_mesh_file(
         row_idx=row_idx,
         column=column,
         filename=filename,
-        load_mesh=load_mesh,
+        render_thumbnail=render_thumbnail,
         storage_client=storage_client,
     )
 

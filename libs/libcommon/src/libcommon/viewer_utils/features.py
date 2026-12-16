@@ -6,9 +6,7 @@ import logging
 import os
 import zipfile
 from io import BytesIO
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Optional, Union
-from urllib.parse import quote
 from zlib import adler32
 
 import datasets.config
@@ -35,7 +33,6 @@ from datasets import (
 )
 from datasets.utils.file_utils import is_local_path
 from huggingface_hub import HfFileSystem
-from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 
 from libcommon.dtos import FeatureItem
 from libcommon.storage_client import StorageClient
@@ -55,8 +52,9 @@ from libcommon.viewer_utils.asset import (
     create_mesh_thumbnail,
     create_pdf_file,
     create_video_file,
+    render_mesh,
 )
-from libcommon.viewer_utils.usd import USD_FILE_TYPES, download_usd_layers, load_usd_scene
+from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, UsdRenderError, render_usd_bytes, render_usd_file
 
 if TYPE_CHECKING:
     import trimesh
@@ -611,16 +609,11 @@ def mesh(
         if len(mesh_bytes) > MESH_MAX_FILE_SIZE:
             return None
 
-        def load_mesh_bytes() -> "trimesh.Scene":
-            if mesh_file_type not in USD_FILE_TYPES:
-                return _load_mesh_scene(BytesIO(mesh_bytes), mesh_file_type)
-            with TemporaryDirectory() as local_dir:
-                usd_path = os.path.join(local_dir, f"mesh.{mesh_file_type}")
-                with open(usd_path, "wb") as usd_file:
-                    usd_file.write(mesh_bytes)
-                return load_usd_scene(usd_path, local_dir=local_dir)
+        def render_bytes() -> bytes:
+            if mesh_file_type in USD_FILE_TYPES:
+                return render_usd_bytes(mesh_bytes, mesh_file_type)
+            return render_mesh(lambda: _load_mesh_scene(BytesIO(mesh_bytes), mesh_file_type))
 
-        # this function can raise, we don't catch it
         return create_mesh_file(
             dataset=dataset,
             revision=revision,
@@ -630,7 +623,7 @@ def mesh(
             column=featureName,
             filename=f"{filename}.{mesh_file_type}",
             mesh_bytes=mesh_bytes,
-            load_mesh=load_mesh_bytes,
+            render_thumbnail=render_bytes,
             storage_client=storage_client,
         )
 
@@ -649,23 +642,11 @@ def mesh(
         if size_bytes > MESH_MAX_FILE_SIZE:
             return None
 
-        def load_mesh() -> "trimesh.Scene":
-            if file_type not in USD_FILE_TYPES:
-                with fs.open(path, "rb") as file:
-                    return _load_mesh_scene(file, file_type)
-            # a USD file can compose other USD files of the dataset, like the payloads of a SimReady asset
-            resolved_path = fs.resolve_path(path)
-            if not isinstance(resolved_path, HfFileSystemResolvedRepositoryPath):
-                raise ValueError(f"invalid path: {path}")
-            with TemporaryDirectory() as local_dir:
-                usd_path = download_usd_layers(
-                    fs,
-                    repo_prefix=f"hf://datasets/{resolved_path.repo_id}@{quote(resolved_path.revision, safe='')}/",
-                    root_path=resolved_path.path_in_repo,
-                    local_dir=local_dir,
-                    max_total_size=MESH_MAX_FILE_SIZE,
-                )
-                return load_usd_scene(usd_path, local_dir=local_dir)
+        def render_file() -> bytes:
+            if file_type in USD_FILE_TYPES:
+                return render_usd_file(fs, path, MESH_MAX_FILE_SIZE)
+            with fs.open(path, "rb") as file:
+                return render_mesh(lambda: _load_mesh_scene(file, file_type))
 
         # the mesh file stays on the Hub: it's already available at its own URL, we don't store a copy
         # this function can raise, we don't catch it
@@ -677,7 +658,7 @@ def mesh(
             row_idx=row_idx,
             column=featureName,
             filename=f"{filename}.{file_type}",
-            load_mesh=load_mesh,
+            render_thumbnail=render_file,
             storage_client=storage_client,
         )
         return MeshSource(
@@ -697,7 +678,7 @@ def mesh(
         column=featureName,
         filename=f"{filename}.glb",
         mesh_bytes=scene.export(file_type="glb"),  # type: ignore
-        load_mesh=lambda: scene,
+        render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client,
     )
 
@@ -775,19 +756,23 @@ def get_cell_value(
             json_path=json_path,
         )
     elif isinstance(fieldType, Mesh):
-        return mesh(
-            dataset=dataset,
-            revision=revision,
-            config=config,
-            split=split,
-            row_idx=row_idx,
-            value=cell,
-            featureName=featureName,
-            storage_client=storage_client,
-            hf_endpoint=hf_endpoint,
-            hf_token=hf_token,
-            json_path=json_path,
-        )
+        try:
+            return mesh(
+                dataset=dataset,
+                revision=revision,
+                config=config,
+                split=split,
+                row_idx=row_idx,
+                value=cell,
+                featureName=featureName,
+                storage_client=storage_client,
+                hf_endpoint=hf_endpoint,
+                hf_token=hf_token,
+                json_path=json_path,
+            )
+        except UsdRenderError as err:
+            logging.warning("Skipping USD thumbnail for %s row %s: %s", dataset, row_idx, err)
+            return None
     elif isinstance(fieldType, Json):
         try:
             return fieldType.decode_example(cell)
