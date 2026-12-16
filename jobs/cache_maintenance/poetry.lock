@@ -1547,7 +1547,7 @@ torchcodec = [
 ]
 tqdm = "^4.66.3"
 trimesh = "^5.1.1"
-tsfile = "^2.5.0"
+tsfile = "^2.5.1"
 xxhash = "^3.7.0"
 
 [package.source]
@@ -4695,42 +4695,42 @@ files = [
 
 [[package]]
 name = "tsfile"
-version = "2.5.0"
+version = "2.5.1"
 description = "TsFile Python"
 optional = false
 python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "tsfile-2.5.0-cp310-cp310-macosx_12_0_arm64.whl", hash = "sha256:3f47cd015d6c2273c76985dd681f1804834e2ed66d8c9bfb1066bac15f55dc8c"},
-    {file = "tsfile-2.5.0-cp310-cp310-macosx_12_0_x86_64.whl", hash = "sha256:3b246627b0d697c49450d9a09534fa10b583c6ae709ff25715dbedb6834aabc7"},
-    {file = "tsfile-2.5.0-cp310-cp310-manylinux_2_28_aarch64.whl", hash = "sha256:ae8db0b8d8d3e6fa05abf09bae44523a060a68da7c200ebaa2c61aee5e40f2d2"},
-    {file = "tsfile-2.5.0-cp310-cp310-manylinux_2_28_x86_64.whl", hash = "sha256:e32b7030aebd4a63ec9e167337b5a23d57b1c21e3f58b7b69e9d23c09b72833a"},
-    {file = "tsfile-2.5.0-cp310-cp310-win_amd64.whl", hash = "sha256:c0d5048e66047f3a26b55a8d13e09a631819bfe4ab910df4ac2579ef3c964299"},
-    {file = "tsfile-2.5.0-cp311-cp311-macosx_12_0_arm64.whl", hash = "sha256:6a6d71ce836850ef0a92bf0a145ac42eaaf3f1e074b205768522f07d8d8de2ab"},
-    {file = "tsfile-2.5.0-cp311-cp311-macosx_12_0_x86_64.whl", hash = "sha256:7b9d44a5a5788bade43ac1103a45bf75798ab604faa87fecd53431b2711d06b8"},
-    {file = "tsfile-2.5.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:a5ec5092277db9fb19253c381992f563278faaed6dd21a3863cb4a4ed63c38e4"},
-    {file = "tsfile-2.5.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:7d3dbbd73277497a99e0db505acbc9fcbe600b20e36be9e4effcac356bc87b0e"},
-    {file = "tsfile-2.5.0-cp311-cp311-win_amd64.whl", hash = "sha256:4015c358860fcc9344d81b530ad0edd1a340eacd149a3ecc9c2c9692cbefe662"},
-    {file = "tsfile-2.5.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:6bf543123f561c59ccff7d9d45f80bd1545e113dedbbd4b83efc5e00be771e79"},
-    {file = "tsfile-2.5.0-cp312-cp312-macosx_12_0_x86_64.whl", hash = "sha256:fa65dfebc64fde2978d263f3ee1e4b2da702c358aaa859c242d1229396fcdb77"},
-    {file = "tsfile-2.5.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:12e11a50ff381e2b2552f8c8c569464cf5bc59ce7f77448112ab8e9026eefdb2"},
-    {file = "tsfile-2.5.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:aded4beda4590ad8710d84bf37cd43d73466c43df04acd255523089135ff5022"},
-    {file = "tsfile-2.5.0-cp312-cp312-win_amd64.whl", hash = "sha256:0a8c5335e97d9f6da04f3d9dec54e930b44a21e4fc4c255e898f47beac5bd7de"},
-    {file = "tsfile-2.5.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:65df6b91424e8767985aa270129b3799145aaf2dae46f2a81cf7bb906248cf36"},
-    {file = "tsfile-2.5.0-cp313-cp313-macosx_12_0_x86_64.whl", hash = "sha256:e174b6029d901281b2b5b6e8b453b5c378392762779e40610e34485745d08902"},
-    {file = "tsfile-2.5.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:99f61022a440474ca15471bae239c1adf3c38d531326d08a417b4d300da60034"},
-    {file = "tsfile-2.5.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:7bab89d68915c12c09f25f4189136126d3430e55469e262beef93892ead2b05f"},
-    {file = "tsfile-2.5.0-cp313-cp313-win_amd64.whl", hash = "sha256:2cef8bebdb575d55b8bddfd7110558aa6e65c52b1ebbf30b2b83eb24c12b12de"},
-    {file = "tsfile-2.5.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:aec974fb2a7962a0fb30b37f8185392e2619440b698653456d2aa96dde3a670d"},
-    {file = "tsfile-2.5.0-cp314-cp314-macosx_12_0_x86_64.whl", hash = "sha256:5948f6978451b4d14de7408ea312a0a4c2f1ff0a661b1f00a586c39444f8c618"},
-    {file = "tsfile-2.5.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:543343fa85f649738b0645e0ae3cfc92f91645c1f538449f198a82eb6c82be8c"},
-    {file = "tsfile-2.5.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:4f6480a82a9406d4164f44b5e92cc92bd3e6b23cb88b148d49e892a8d7f93f09"},
-    {file = "tsfile-2.5.0-cp314-cp314-win_amd64.whl", hash = "sha256:1db834a2025691a61385710230c9348dca0331085854002ec4bc72de738cc03b"},
-    {file = "tsfile-2.5.0-cp39-cp39-macosx_12_0_arm64.whl", hash = "sha256:ef70ecafe44399c7fbb57a083cf682b263030c3b051b431c0d7a05552e88645d"},
-    {file = "tsfile-2.5.0-cp39-cp39-macosx_12_0_x86_64.whl", hash = "sha256:a429e6700f8e0a06bf89847f80e0423e2fc6638c56aab8fbcffee5f4c78a8a2c"},
-    {file = "tsfile-2.5.0-cp39-cp39-manylinux_2_28_aarch64.whl", hash = "sha256:940c0e4a1a7d4a7586dec85084d77ddf130b3248f6268b8877a679852cdf7f65"},
-    {file = "tsfile-2.5.0-cp39-cp39-manylinux_2_28_x86_64.whl", hash = "sha256:b70b3b2be8df8fab03db3638efe8c9f267bca4df107316f88e04416753bb8a0a"},
-    {file = "tsfile-2.5.0-cp39-cp39-win_amd64.whl", hash = "sha256:41e22f82bbcb3ba0f9d26d8b0a98819836f519d98efc998684f62d407daa79f0"},
+    {file = "tsfile-2.5.1-cp310-cp310-macosx_12_0_arm64.whl", hash = "sha256:02806a568a24eeffca997803f91b424bb40c1fe671f4503f53ab7a9013e2d73f"},
+    {file = "tsfile-2.5.1-cp310-cp310-macosx_12_0_x86_64.whl", hash = "sha256:8592e4ca5c18dfa23b9b0bdb5f79f8f9d286267931c2dd83389640c49c295674"},
+    {file = "tsfile-2.5.1-cp310-cp310-manylinux_2_28_aarch64.whl", hash = "sha256:1f3f37759cf3770c85d1f6bd3e94fc4f42bb165c5a854e5bd132545daf54ee8a"},
+    {file = "tsfile-2.5.1-cp310-cp310-manylinux_2_28_x86_64.whl", hash = "sha256:d95a44849d84b798e0921e562a4a3d0f8724ebf63466ba9d6ff5987bbca6ea65"},
+    {file = "tsfile-2.5.1-cp310-cp310-win_amd64.whl", hash = "sha256:c315e91d4eebcb8ff964bad050f12006301aaf146ba505c1a2eac3bff397e099"},
+    {file = "tsfile-2.5.1-cp311-cp311-macosx_12_0_arm64.whl", hash = "sha256:2b6f64df56c2f4d5dede90406c89256ce22b0672f611b7cf9bdfb3eecb2d947d"},
+    {file = "tsfile-2.5.1-cp311-cp311-macosx_12_0_x86_64.whl", hash = "sha256:21107c77446bcc85e4ccec57283f0aab86c927ef90cd430ea2bd6d116422de83"},
+    {file = "tsfile-2.5.1-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:da887151f28dcee7e058196644afa538521f155b70432aaa2c469c78a658a61e"},
+    {file = "tsfile-2.5.1-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:093c9997dc6ca5667d3d583ced2142d722dfffb766e3df7cedcc439603349029"},
+    {file = "tsfile-2.5.1-cp311-cp311-win_amd64.whl", hash = "sha256:f0ef701577835a0af60e284f5536c541d9a73b1bd460f4778b9811b58b0da974"},
+    {file = "tsfile-2.5.1-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:49998d197332b4231aee46421ee7ed6642933fdbacc29957514d2ffe7f07d971"},
+    {file = "tsfile-2.5.1-cp312-cp312-macosx_12_0_x86_64.whl", hash = "sha256:779c970b9186cfbf12aeacba9a03829a9f58681b9cfc2bccc0e292a9c798a7c1"},
+    {file = "tsfile-2.5.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:ebe7c0744fc6e863335ac431d501f7343b655fcb629ee6f22217c80df90e6980"},
+    {file = "tsfile-2.5.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:8586262f79bd3bea7485a62e6e18206a063adb18717968e1da033884083fa108"},
+    {file = "tsfile-2.5.1-cp312-cp312-win_amd64.whl", hash = "sha256:5cc9b9014bf853bb688387f04f9edeab6ae35b80dd8f163c04f3daf50dc9f3f2"},
+    {file = "tsfile-2.5.1-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:a182bdc47c4dbcfba13b95690dba0c14c453d62737ddde7b905c699de6db208c"},
+    {file = "tsfile-2.5.1-cp313-cp313-macosx_12_0_x86_64.whl", hash = "sha256:0d5d46b462ddc0c37c937c69010cee64570e2a919304cc72e702122008e58b29"},
+    {file = "tsfile-2.5.1-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:1f2198ec27f8ae30cfd245267d56676a4110f658f38f34f83a11d5bf369f0ec3"},
+    {file = "tsfile-2.5.1-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:b1fb09a35fb772aea70cbbe3c482b446df126f3863b85a87c03504c399ac1846"},
+    {file = "tsfile-2.5.1-cp313-cp313-win_amd64.whl", hash = "sha256:435518eb72e65bd7eded0c8a3aa41374ae1121de2f4df076de2c71b207a58f2e"},
+    {file = "tsfile-2.5.1-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:869171c203f7849b2e267c511946481d7b3bec0dd7eb76d496fb10a39188945a"},
+    {file = "tsfile-2.5.1-cp314-cp314-macosx_12_0_x86_64.whl", hash = "sha256:c943c9f70ef4674f2f3633a60875f24a6093b25f40c18ce2df68d7e747185e90"},
+    {file = "tsfile-2.5.1-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:1994b36df5acf972ed9ae7425599f325e10411a1e7510f56b36bd60709b2d2a3"},
+    {file = "tsfile-2.5.1-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:a4d62c29cc2945dd3d9b926279ef442fde99a4a1b9057778f89f77babb00ffc4"},
+    {file = "tsfile-2.5.1-cp314-cp314-win_amd64.whl", hash = "sha256:e9e2da2747d3d1a8fa3df5cadb26845979667a8d547babb9d2a3140f0343ef31"},
+    {file = "tsfile-2.5.1-cp39-cp39-macosx_12_0_arm64.whl", hash = "sha256:3b3d4e9660faf612e2cd175290c0cbc1224198ed05839d940ff8c89bcd1a31f6"},
+    {file = "tsfile-2.5.1-cp39-cp39-macosx_12_0_x86_64.whl", hash = "sha256:63f61d34556f740969784a40f7fe070fcdc4a178071fb242e557e7892c054a1d"},
+    {file = "tsfile-2.5.1-cp39-cp39-manylinux_2_28_aarch64.whl", hash = "sha256:ac1a0bb1a4fdf49d49af70486fd3d13e54ceb496093d9073834164c7bfb7e169"},
+    {file = "tsfile-2.5.1-cp39-cp39-manylinux_2_28_x86_64.whl", hash = "sha256:6117d77a2b318be9ee7afd80273971c61fcd30ef4a6253a13b81efdbbfef2565"},
+    {file = "tsfile-2.5.1-cp39-cp39-win_amd64.whl", hash = "sha256:641763067955bbf9e1d9a9721e8039cd2cd0ddbb768817549ae8d4cf7c911939"},
 ]
 
 [package.dependencies]
