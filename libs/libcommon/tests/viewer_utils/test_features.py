@@ -494,6 +494,7 @@ def Xform "tower" {
         def Shader "Surface" {
             uniform token info:id = "UsdPreviewSurface"
             color3f inputs:diffuseColor = (1, 0, 0)
+            float inputs:metallic = 0
             token outputs:surface
         }
     }
@@ -521,6 +522,25 @@ def test_load_usd_scene(tmp_path: Path) -> None:
     np.testing.assert_allclose(scene.extents, [1.0, 2.0, 0.5])
     (geometry,) = scene.geometry.values()
     assert list(geometry.visual.material.baseColorFactor[:3]) == [255, 0, 0]
+
+
+def test_usd_thumbnail_materials(storage_client_with_url_preparator: StorageClient) -> None:
+    """Untextured surfaces retain shading and respond to the authored material."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+
+    def render(tower: str, row: int) -> np.ndarray:
+        value = get_mesh_cell_value({"path": "tower.usda", "bytes": tower.encode()}, storage, row)
+        pixels = thumbnail_pixels(value, storage)
+        return pixels[pixels[:, :, 3] > 220, :3]
+
+    fallback = render(USD_TOWER.replace("rel material:binding = </tower/Red>", ""), 0)
+    dark, light = np.percentile(fallback, [5, 95])
+    assert 40 < dark < light < 160 and light - dark > 10, "both walls are shaded mid-gray"
+
+    red = render(USD_TOWER, 1)
+    metal = render(USD_TOWER.replace("metallic = 0", "metallic = 1"), 2)
+    assert abs(red[:, 0].mean() - metal[:, 0].mean()) > 10
 
 
 @pytest.mark.parametrize("extension", ["usda", "usdc", "usd", "usdz"])

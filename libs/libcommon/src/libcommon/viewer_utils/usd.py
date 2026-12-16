@@ -20,7 +20,7 @@ from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 from libcommon.viewer_utils.asset import render_mesh
 
-USD_DEFAULT_COLOR = (0.7, 0.7, 0.7)
+USD_DEFAULT_COLOR = (0.14, 0.14, 0.14)
 # Roughly 350 MB at 3.5 KB per composed prim. Our 57 MB Sandflow sample has about 12k prims.
 USD_MAX_PRIMS = 100_000
 USD_MAX_TRIANGLES = 20_000_000
@@ -338,7 +338,7 @@ def _serve_cell(connection: Connection) -> None:
     while True:
         path, local_dir = json.loads(connection.recv_bytes(64 * 1024))
         if local_dir is not None:
-            connection.send_bytes(render_mesh(lambda: load_usd_scene(path, local_dir)))
+            connection.send_bytes(render_mesh(lambda: load_usd_scene(path, local_dir), is_usd=True))
             return
         layer = Sdf.Layer.FindOrOpen(path)
         if layer is None:

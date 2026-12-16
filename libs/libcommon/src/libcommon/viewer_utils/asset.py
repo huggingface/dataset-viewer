@@ -400,6 +400,8 @@ MESH_CAMERA_ELEVATION_DEG = 45.0
 MESH_CAMERA_AZIMUTH_DEG = 45.0
 # Their key, fill and rim lights, as directions in the camera space (x right, y up, z toward the camera)
 MESH_THUMBNAIL_LIGHTS = [((-1.0, 1.0, 1.0), 3.0), ((1.0, 0.0, 1.0), 1.5), ((0.0, 1.0, -1.0), 2.0)]
+# More light from the sides brings out relief on untextured USD surfaces.
+USD_THUMBNAIL_LIGHTS = [((-1.0, 1.0, 0.3), 3.0), ((1.0, -0.5, 0.3), 1.75), ((1.0, 0.5, -1.0), 3.0)]
 
 
 def _pose_looking_along(direction: np.ndarray, position: np.ndarray) -> np.ndarray:
@@ -862,6 +864,8 @@ def _render_trimesh_scene_to_png(
     output_buffer: BytesIO,
     width: int = MESH_THUMBNAIL_WIDTH,
     height: int = MESH_THUMBNAIL_HEIGHT,
+    *,
+    is_usd: bool = False,
 ) -> None:
     """
     Converts a trimesh Scene to pyrender, applies the camera heuristic,
@@ -912,11 +916,15 @@ def _render_trimesh_scene_to_png(
             if isinstance(geom, trimesh.PointCloud):
                 geometries[name] = _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
             elif isinstance(geom, trimesh.Trimesh):  # pyrender doesn't draw the paths (lines and curves)
-                _shrink_textures(geom)
-                visual = geom.visual
-                if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
-                    # the shader reads the textures at the texture coordinates: it doesn't compile without them
-                    geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
+                # USD uses constant PBR materials. Converting them to vertex colors loses metallic and roughness.
+                if not is_usd:
+                    _shrink_textures(geom)
+                    visual = geom.visual
+                    if isinstance(visual, trimesh.visual.TextureVisuals) and (
+                        visual.uv is None or len(visual.uv) == 0
+                    ):
+                        # The shader cannot sample texture maps without texture coordinates.
+                        geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 geometries[name] = pyrender.Mesh.from_trimesh(geom)
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
@@ -946,7 +954,8 @@ def _render_trimesh_scene_to_png(
     pyrender_scene.add(camera, pose=camera_pose)
 
     # 4. Add the key, fill and rim lights
-    for direction, intensity in MESH_THUMBNAIL_LIGHTS:
+    lights = USD_THUMBNAIL_LIGHTS if is_usd else MESH_THUMBNAIL_LIGHTS
+    for direction, intensity in lights:
         world_direction = camera_pose[:3, :3] @ np.array(direction)
         light = pyrender.DirectionalLight(color=[1.0, 1.0, 1.0], intensity=intensity)
         pyrender_scene.add(light, pose=_pose_looking_along(world_direction, camera_pose[:3, 3]))
@@ -996,13 +1005,11 @@ def _render_trimesh_scene_to_png(
         _delete_pyrender_platform(platform)
 
 
-def render_mesh(load_mesh: Callable[[], "trimesh.Scene"]) -> bytes:
+def render_mesh(load_mesh: Callable[[], "trimesh.Scene"], *, is_usd: bool = False) -> bytes:
     """Load and render one scene, releasing native allocations in the process that made them."""
     thumbnail_buffer = BytesIO()
     try:
-        _render_trimesh_scene_to_png(
-            load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
-        )
+        _render_trimesh_scene_to_png(load_mesh(), thumbnail_buffer, is_usd=is_usd)
     except BaseException as err:
         # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
         traceback.clear_frames(err.__traceback__)
