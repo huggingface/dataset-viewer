@@ -35,6 +35,7 @@ from libcommon.viewer_utils.asset import (
     create_mesh_thumbnail,
     create_pdf_file,
     create_video_file,
+    render_mesh,
 )
 
 from ..constants import (
@@ -320,7 +321,7 @@ def test_create_mesh_thumbnail_file_types(file_type: str, storage_client_with_ur
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename=f"mesh.{file_type}",
-        load_mesh=lambda: trimesh.Scene(mesh),
+        render_thumbnail=lambda: render_mesh(lambda: trimesh.Scene(mesh)),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename=f"mesh.{file_type}")
@@ -350,7 +351,7 @@ def test_create_mesh_thumbnail_scene(storage_client_with_url_preparator: Storage
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
@@ -385,7 +386,7 @@ def test_create_mesh_thumbnail_frees_the_render_memory(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     assert calls[-2:] == ["gc.collect", "malloc_trim"]
@@ -426,7 +427,7 @@ def test_create_mesh_thumbnail_frees_the_memory_of_a_failed_render(
             row_idx=MESH_ROW_IDX,
             column=DEFAULT_COLUMN_NAME,
             filename="mesh.glb",
-            load_mesh=load_mesh,  # type: ignore[arg-type]
+            render_thumbnail=lambda: render_mesh(load_mesh),  # type: ignore[arg-type]
             storage_client=storage_client_with_url_preparator,
         )
     assert alive_at_collect == [False]
@@ -448,7 +449,7 @@ def test_create_mesh_thumbnail_skips_unsupported_geometry(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: scene,
+        render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
@@ -467,7 +468,7 @@ def test_create_mesh_thumbnail_without_geometry(storage_client_with_url_preparat
             row_idx=MESH_ROW_IDX,
             column=DEFAULT_COLUMN_NAME,
             filename="mesh.ply",
-            load_mesh=lambda: trimesh.Scene(),
+            render_thumbnail=lambda: render_mesh(lambda: trimesh.Scene()),
             storage_client=storage_client_with_url_preparator,
         )
 
@@ -489,7 +490,7 @@ def test_create_mesh_file_stores_mesh_and_thumbnail(
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
         mesh_bytes=mesh_bytes,
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     assert value["src"] == f"{ASSETS_BASE_URL}/{MESH_ASSET_PATH}/mesh.glb"

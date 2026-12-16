@@ -4,12 +4,13 @@
 import json
 import os
 import re
+import signal
 import zipfile
 from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib import parse
 
 import boto3
@@ -20,19 +21,23 @@ from aiobotocore.response import StreamingBody
 from datasets import Image as ImageFeature
 from datasets import Mesh, Value
 from datasets.table import embed_table_storage
+from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 from moto import mock_aws
 from PIL import Image
+from pxr import Sdf, UsdUtils
 from urllib3._collections import HTTPHeaderDict
 
 from libcommon.config import S3Config
 from libcommon.storage_client import StorageClient
 from libcommon.url_preparator import URLPreparator
+from libcommon.viewer_utils import usd_renderer
 from libcommon.viewer_utils.asset import (
     MESH_RENDER_LOCK,
     MESH_THUMBNAIL_HEIGHT,
     MESH_THUMBNAIL_WIDTH,
     _render_trimesh_scene_to_png,
     create_mesh_thumbnail,
+    render_mesh,
 )
 from libcommon.viewer_utils.features import (
     MESH_FILE_TYPE_ERROR,
@@ -42,6 +47,7 @@ from libcommon.viewer_utils.features import (
     infer_audio_file_extension,
     to_features_list,
 )
+from libcommon.viewer_utils.usd import load_usd_scene
 
 from ..constants import (
     ASSETS_BASE_URL,
@@ -309,6 +315,7 @@ def get_mesh_cell_value(
         ("dir/mesh.ply", "ply"),
         ("mesh.stl", "stl"),
         ("mesh.obj", "obj"),
+        ("dir/asset.USDC", "usdc"),
         ("splats.sog", "sog"),
         # the path of a file inside an archive, or of a file of the Hub, is chained with "::"
         ("mesh.glb::archive.zip", "glb"),
@@ -326,6 +333,7 @@ def get_mesh_cell_value(
         "ply",
         "stl",
         "obj",
+        "usd",
         "sog",
         "file of an archive",
         "url with query",
@@ -463,6 +471,260 @@ def test_get_mesh_cell_value_with_mesh_object(
         mesh = trimesh.load(BytesIO(file.read()), file_type="glb")
         assert isinstance(mesh, trimesh.Scene)
         assert len(mesh.geometry) == 1, "the exported mesh loads back"
+
+
+# Two red walls, 1 m wide, 0.5 m deep and 2 m high, Z up.
+USD_TOWER = """#usda 1.0
+(
+    defaultPrim = "tower"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Xform "tower" {
+    def Mesh "walls" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 1, 4, 5, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 0, 2), (0, 0, 2), (1, 0.5, 0), (1, 0.5, 2)]
+        rel material:binding = </tower/Red>
+    }
+
+    def Material "Red" {
+        token outputs:surface.connect = </tower/Red/Surface.outputs:surface>
+
+        def Shader "Surface" {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (1, 0, 0)
+            float inputs:metallic = 0
+            token outputs:surface
+        }
+    }
+}
+"""
+
+
+def write_tower(path: Path) -> bytes:
+    layer = Sdf.Layer.CreateAnonymous()
+    layer.ImportFromString(USD_TOWER)
+    target = path.with_suffix(".usdc") if path.suffix == ".usdz" else path
+    layer.Export(str(target))
+    if target.suffix != ".usda":
+        assert target.read_bytes().startswith(b"PXR-USDC")
+    if target != path:
+        UsdUtils.CreateNewUsdzPackage(str(target), str(path))
+    return path.read_bytes()
+
+
+def test_load_usd_scene(tmp_path: Path) -> None:
+    """The thumbnail is rendered from the USD file as a trimesh scene: Y up, with the color of its material."""
+    path = tmp_path / "tower.usda"
+    path.write_text(USD_TOWER)
+    scene = load_usd_scene(str(path), local_dir=str(tmp_path))
+    np.testing.assert_allclose(scene.extents, [1.0, 2.0, 0.5])
+    (geometry,) = scene.geometry.values()
+    assert list(geometry.visual.material.baseColorFactor[:3]) == [255, 0, 0]
+
+
+def test_usd_thumbnail_materials(storage_client_with_url_preparator: StorageClient) -> None:
+    """Untextured surfaces retain shading and respond to the authored material."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+
+    def render(tower: str, row: int) -> np.ndarray:
+        value = get_mesh_cell_value({"path": "tower.usda", "bytes": tower.encode()}, storage, row)
+        pixels = thumbnail_pixels(value, storage)
+        return pixels[pixels[:, :, 3] > 220, :3]
+
+    fallback = render(USD_TOWER.replace("rel material:binding = </tower/Red>", ""), 0)
+    dark, light = np.percentile(fallback, [5, 95])
+    assert 40 < dark < light < 160 and light - dark > 10, "both walls are shaded mid-gray"
+
+    red = render(USD_TOWER, 1)
+    metal = render(USD_TOWER.replace("metallic = 0", "metallic = 1"), 2)
+    assert abs(red[:, 0].mean() - metal[:, 0].mean()) > 10
+
+
+@pytest.mark.parametrize("extension", ["usda", "usdc", "usd", "usdz"])
+def test_get_mesh_cell_value_with_usd_bytes(
+    extension: str, tmp_path: Path, storage_client_with_url_preparator: StorageClient
+) -> None:
+    """The viewer receives the original bytes, including binary layers and packages."""
+    ensure_mesh_rendering()
+    path = tmp_path / f"tower.{extension}"
+    mesh_bytes = write_tower(path)
+    asset_path = f"{mesh_asset_path(5)}/mesh.{extension}"
+    value = get_mesh_cell_value({"path": path.name, "bytes": mesh_bytes}, storage_client_with_url_preparator, 5)
+    assert value["src"] == f"{ASSETS_BASE_URL}/{asset_path}"
+    assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}.png"
+    assert_output_has_valid_files(value, storage_client_with_url_preparator)
+    with storage_client_with_url_preparator._fs.open(
+        storage_client_with_url_preparator.get_full_path(asset_path), "rb"
+    ) as file:
+        assert file.read() == mesh_bytes
+
+
+def test_usd_renderer_reuse_and_recovery(
+    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stuck renderer affects one cell. Cached cells still work and later cells get a fresh process."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+    cell = {"path": "tower.usda", "bytes": USD_TOWER.encode()}
+    first = get_mesh_cell_value(cell, storage, 20)
+    assert first is not None
+    renderer = usd_renderer._renderer
+    assert renderer is not None
+    assert get_mesh_cell_value(cell, storage, 21) is not None
+    assert renderer is usd_renderer._renderer
+    with monkeypatch.context() as patcher:
+        patcher.setattr(storage, "overwrite", False)
+        patcher.setattr(usd_renderer, "USD_RENDER_TIMEOUT", 0.2)
+        renderer.process.send_signal(signal.SIGSTOP)
+        try:
+            assert get_mesh_cell_value(cell, storage, 20) == first
+            assert get_mesh_cell_value(cell, storage, 22) is None
+            assert renderer.process.returncode == -signal.SIGKILL
+        finally:
+            if renderer.process.poll() is None:
+                renderer.process.send_signal(signal.SIGCONT)
+    recovered = get_mesh_cell_value(cell, storage, 22)
+    assert_output_has_valid_files(recovered, storage)
+    assert usd_renderer._renderer is not renderer
+
+
+def test_usd_mesh_batching(tmp_path: Path) -> None:
+    """Batch compatible triangles without losing their winding, normals, offsets or colors."""
+    path = tmp_path / "triangles.usda"
+    triangles = []
+    for index, color in enumerate(["1,0,0", "1,0,0", "0,1,0"]):
+        triangles.append(f"""def Mesh "m{index}" {{
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0,1,2]
+            point3f[] points = [({index},0,0),({index},1,0),({index + 1},0,0)]
+            normal3f[] normals = [(0,0,1),(0,0,1),(0,0,1)] (interpolation = "faceVarying")
+            uniform token orientation = "leftHanded"
+            color3f[] primvars:displayColor = [({color})]
+        }}""")
+    path.write_text("#usda 1.0\n" + "\n".join(triangles))
+    scene = load_usd_scene(str(path), str(tmp_path))
+    assert len(scene.geometry) == 2
+    red = next(geometry for geometry in scene.geometry.values() if geometry.visual.material.baseColorFactor[0] == 255)
+    np.testing.assert_array_equal(red.faces, [[2, 1, 0], [5, 4, 3]])
+    np.testing.assert_allclose(red.vertex_normals, [[0, 0, 1]] * 6)
+
+
+def test_get_mesh_cell_value_with_usd_bytes_composing_a_local_file(
+    tmp_path: Path, storage_client_with_url_preparator: StorageClient
+) -> None:
+    """USD resolves the paths of the composed files on the local disk: the files out of the cell are refused."""
+    local_file = tmp_path / "secret.usda"
+    local_file.write_text(USD_TOWER)
+    usd = f"#usda 1.0\n( subLayers = [@{local_file}@] )"
+    cell = {"path": "scene.usda", "bytes": usd.encode()}
+    assert get_mesh_cell_value(cell, storage_client_with_url_preparator) is None
+
+
+@pytest.mark.parametrize("attack", ["references", "variants", "sublayer", "clips"])
+def test_load_usd_scene_refuses_what_composes_too_much(attack: str, tmp_path: Path) -> None:
+    """A few kilobytes can compose billions of prims, or clip files: they're refused before composing the stage."""
+    path = tmp_path / "attack.usda"
+    if attack == "clips":
+        path.write_text("""#usda 1.0
+def Xform "root" (clips = {
+    dictionary default = {
+        string templateAssetPath = "./clip.#.usda"
+        double templateStartTime = 0
+        double templateEndTime = 1000000000
+        double templateStride = 1
+    }
+}) {}
+""")
+    else:
+        # Each level references the next twice, directly, in a variant or from a sublayer.
+        specs = []
+        kind = "over" if attack == "sublayer" else "def"
+        variant = '(variants = { string v = "x" }; prepend variantSets = "v")' if attack == "variants" else ""
+        for level in range(40):
+            children = "\n".join(f'def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
+            if attack == "variants":
+                children = f'variantSet "v" = {{ "x" {{\n{children}\n}} }}'
+            specs.append(f'{kind} "L{level}" {variant} {{\n{children}\n}}')
+        content = "#usda 1.0\n" + "\n".join(specs)
+        if attack == "sublayer":
+            (tmp_path / "overs.usda").write_text(content)
+            prims = "\n".join(f'def "L{level}" {{}}' for level in range(41))
+            content = f"#usda 1.0\n( subLayers = [@./overs.usda@] )\n{prims}"
+        else:
+            content += '\ndef Mesh "L40" {}'
+        path.write_text(content)
+    with pytest.raises(ValueError, match="composes more than|value clips"):
+        load_usd_scene(str(path), local_dir=str(tmp_path))
+
+
+def test_load_usd_scene_shares_the_meshes_of_instances(tmp_path: Path) -> None:
+    # The original tower and two instances share two geometries.
+    path = tmp_path / "towers.usda"
+    path.write_text(
+        USD_TOWER
+        + """
+def "left" (instanceable = true; prepend references = </tower>) {}
+def "right" (instanceable = true; prepend references = </tower>) {
+    double3 xformOp:translate = (3, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+"""
+    )
+    scene = load_usd_scene(str(path), local_dir=str(tmp_path))
+    assert len(scene.graph.nodes_geometry) == 3
+    assert len(scene.geometry) == 2
+    np.testing.assert_allclose(scene.extents, [4.0, 2.0, 0.5])
+
+
+@pytest.mark.parametrize("root_path", ["assets/../../../tmp/escaped.usda", "/tmp/escaped.usda", "./tower.usda"])
+def test_usd_refuses_invalid_root_before_download(root_path: str) -> None:
+    fs = Mock()
+    fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+        "dataset", MESH_DATASET, DEFAULT_REVISION, root_path
+    )
+    with pytest.raises(usd_renderer.UsdRenderError, match="invalid path"):
+        usd_renderer.render_usd(f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/{root_path}", fs, 10_000)
+    fs.get_file.assert_not_called()
+
+
+def test_get_mesh_cell_value_with_usd_hf_path_and_composed_files(
+    tmp_path: Path, storage_client_with_url_preparator: StorageClient
+) -> None:
+    """Only the binary payload contains geometry, as in SimReady. Missing layers are skipped."""
+    ensure_mesh_rendering()
+    prefix = f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/"
+    root = b"""#usda 1.0
+( subLayers = [@./missing.usda@, @../../out_of_the_dataset.usda@] )
+def Xform "asset" (prepend payload = @./payloads/geometry.usd@) {}
+"""
+    path = prefix + "assets/tower.usda"
+    files = {path: root, prefix + "assets/payloads/geometry.usd": write_tower(tmp_path / "geometry.usd")}
+
+    def size(url: str) -> int:
+        if url == prefix + "assets/missing.usda":
+            raise FileNotFoundError(url)
+        return len(files[url])
+
+    asset_path = mesh_asset_path(6)
+    with patch("libcommon.viewer_utils.features.HfFileSystem") as hub:
+        fs = hub.return_value
+        fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+            "dataset", MESH_DATASET, DEFAULT_REVISION, "assets/tower.usda"
+        )
+        fs.size.side_effect = size
+        fs.get_file.side_effect = lambda url, dest: Path(dest).write_bytes(files[url])
+        cell = {"path": path, "bytes": None}
+        with patch("libcommon.viewer_utils.features.MESH_MAX_FILE_SIZE", len(root)):
+            assert get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6) is None
+        fs.get_file.assert_called_once()
+        value = get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6)
+    assert value["src"] == f"{CI_HUB_ENDPOINT}/datasets/{MESH_DATASET}/resolve/{DEFAULT_REVISION}/assets/tower.usda"
+    assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda.png"
+    assert_output_has_valid_files(value, storage_client_with_url_preparator)
+    assert not storage_client_with_url_preparator.exists(f"{asset_path}/mesh.usda")
 
 
 def point_cloud_ply(with_splat_colors: bool) -> bytes:
@@ -844,7 +1106,7 @@ def test_create_mesh_thumbnail_limit_of_points_is_for_the_whole_scene(
         row_idx=0,
         column="col",
         filename="points.glb",
-        load_mesh=lambda: scene,
+        render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client_with_url_preparator,
     )
     # 11 geometries, one of them drawn 11 times: 21 point clouds in the image

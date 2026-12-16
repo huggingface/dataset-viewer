@@ -52,7 +52,9 @@ from libcommon.viewer_utils.asset import (
     create_mesh_thumbnail,
     create_pdf_file,
     create_video_file,
+    render_mesh,
 )
+from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, UsdRenderError, render_usd
 
 if TYPE_CHECKING:
     import trimesh
@@ -75,8 +77,7 @@ VIDEO_FILE_MAGIC_NUMBERS: dict[str, Any] = {
     ".mov": [b"\x00\x00\x01\xb3"],
 }
 
-# the mesh file types that the viewer renders: trimesh reads them without additional dependency, except "sog"
-SUPPORTED_MESH_FILE_TYPES = {"glb", "ply", "stl", "obj", "sog"}
+SUPPORTED_MESH_FILE_TYPES = {"glb", "ply", "stl", "obj", "sog"} | USD_FILE_TYPES
 SUPPORTED_MESH_EXTENSIONS = ", ".join(f".{file_type}" for file_type in sorted(SUPPORTED_MESH_FILE_TYPES))
 # a SOG file stores one splat per pixel of each of its images: 8192x8192 pixels is 67M splats, more than any
 # scene we know of, and it bounds the memory of a file whose images are much larger than the scene they hold
@@ -442,8 +443,7 @@ def pdf(
 def _infer_mesh_file_type(path: Optional[str]) -> Optional[str]:
     """Guess the type of a mesh file from its extension, or None if it's not a supported one.
 
-    The supported types are the ones the viewer renders: glTF binaries, ply, stl and obj files, which
-    trimesh reads without additional dependency, and the SOG files of Gaussian splats (see _load_sog).
+    The viewer supports glTF binaries, PLY, STL, OBJ, SOG and USD files.
     """
     if path is None:
         return None
@@ -584,6 +584,9 @@ def mesh(
     - a `trimesh.Trimesh` or `trimesh.Scene` object: it's exported to glTF binary, then stored as the
       mesh bytes above.
 
+    The thumbnail of a USD file of the Hub is rendered with the USD files it composes in the dataset (e.g
+    the payloads of a SimReady asset): the viewer fetches them as well.
+
     It raises a ValueError if the bytes cannot be decoded, or if the path points elsewhere than in the
     dataset. Like the other media cells, a local path is skipped: the file is on the machine of the
     creator of the dataset, and cannot be fetched by the viewer. A file larger than MESH_MAX_FILE_SIZE
@@ -605,7 +608,13 @@ def mesh(
         mesh_bytes: bytes = value["bytes"]
         if len(mesh_bytes) > MESH_MAX_FILE_SIZE:
             return None
-        # this function can raise, we don't catch it
+        mesh_filename = f"{filename}.{mesh_file_type}"
+
+        def render_bytes() -> bytes:
+            if mesh_file_type in USD_FILE_TYPES:
+                return render_usd(mesh_filename, mesh_bytes, MESH_MAX_FILE_SIZE)
+            return render_mesh(lambda: _load_mesh_scene(BytesIO(mesh_bytes), mesh_file_type))
+
         return create_mesh_file(
             dataset=dataset,
             revision=revision,
@@ -613,9 +622,9 @@ def mesh(
             split=split,
             row_idx=row_idx,
             column=featureName,
-            filename=f"{filename}.{mesh_file_type}",
+            filename=mesh_filename,
             mesh_bytes=mesh_bytes,
-            load_mesh=lambda: _load_mesh_scene(BytesIO(mesh_bytes), mesh_file_type),
+            render_thumbnail=render_bytes,
             storage_client=storage_client,
         )
 
@@ -634,9 +643,11 @@ def mesh(
         if size_bytes > MESH_MAX_FILE_SIZE:
             return None
 
-        def load_mesh() -> "trimesh.Scene":
+        def render_file() -> bytes:
+            if file_type in USD_FILE_TYPES:
+                return render_usd(path, fs, MESH_MAX_FILE_SIZE)
             with fs.open(path, "rb") as file:
-                return _load_mesh_scene(file, file_type)
+                return render_mesh(lambda: _load_mesh_scene(file, file_type))
 
         # the mesh file stays on the Hub: it's already available at its own URL, we don't store a copy
         # this function can raise, we don't catch it
@@ -648,7 +659,7 @@ def mesh(
             row_idx=row_idx,
             column=featureName,
             filename=f"{filename}.{file_type}",
-            load_mesh=load_mesh,
+            render_thumbnail=render_file,
             storage_client=storage_client,
         )
         return MeshSource(
@@ -668,7 +679,7 @@ def mesh(
         column=featureName,
         filename=f"{filename}.glb",
         mesh_bytes=scene.export(file_type="glb"),  # type: ignore
-        load_mesh=lambda: scene,
+        render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client,
     )
 
@@ -746,19 +757,23 @@ def get_cell_value(
             json_path=json_path,
         )
     elif isinstance(fieldType, Mesh):
-        return mesh(
-            dataset=dataset,
-            revision=revision,
-            config=config,
-            split=split,
-            row_idx=row_idx,
-            value=cell,
-            featureName=featureName,
-            storage_client=storage_client,
-            hf_endpoint=hf_endpoint,
-            hf_token=hf_token,
-            json_path=json_path,
-        )
+        try:
+            return mesh(
+                dataset=dataset,
+                revision=revision,
+                config=config,
+                split=split,
+                row_idx=row_idx,
+                value=cell,
+                featureName=featureName,
+                storage_client=storage_client,
+                hf_endpoint=hf_endpoint,
+                hf_token=hf_token,
+                json_path=json_path,
+            )
+        except UsdRenderError as err:
+            logging.warning("Skipping USD thumbnail for %s row %s: %s", dataset, row_idx, err)
+            return None
     elif isinstance(fieldType, Json):
         try:
             return fieldType.decode_example(cell)
