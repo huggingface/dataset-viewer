@@ -873,6 +873,15 @@ def _apply_normal_scale(material: Any, scale: float) -> None:
     rgb[:] = table[rgb, np.arange(3)]
 
 
+def _apply_occlusion_strength(material: Any, strength: float) -> None:
+    """Blend pyrender's red-channel copy toward white (no occlusion) as defined by glTF."""
+    if strength == 1 or material.occlusionTexture is None:
+        return
+    table = np.rint(255 + strength * (np.arange(256) - 255)).astype(np.uint8)
+    red = material.occlusionTexture.source
+    red[...] = table[red]
+
+
 def _render_trimesh_scene_to_png(
     trimesh_scene: "trimesh.Scene",
     output_buffer: BytesIO,
@@ -935,8 +944,10 @@ def _render_trimesh_scene_to_png(
                     geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 mesh = pyrender.Mesh.from_trimesh(geom)
                 if isinstance(visual, trimesh.visual.TextureVisuals):
-                    # Read from the original material because trimesh drops our normal_scale attribute on copy.
-                    _apply_normal_scale(mesh.primitives[0].material, getattr(visual.material, "normal_scale", 1))
+                    # Read from the original material because trimesh drops custom attributes on copy.
+                    material = mesh.primitives[0].material
+                    _apply_normal_scale(material, getattr(visual.material, "normal_scale", 1))
+                    _apply_occlusion_strength(material, getattr(visual.material, "occlusion_strength", 1))
                 geometries[name] = mesh
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene

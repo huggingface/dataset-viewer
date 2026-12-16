@@ -553,10 +553,16 @@ def _patch_trimesh_gltf_materials() -> None:
             normal = spec.get("normalTexture")
             if isinstance(normal, dict) and isinstance(scale := normal.get("scale"), (int, float)):
                 material.normal_scale = scale
-            # trimesh keeps only TEXCOORD_0. Sampling a different UV set on it paints shadows in the wrong places.
+
             occlusion = spec.get("occlusionTexture")
-            if isinstance(occlusion, dict) and occlusion.get("texCoord", 0) != 0:
+            if not isinstance(occlusion, dict):
+                continue
+            strength = occlusion.get("strength", 1)
+            # trimesh keeps only TEXCOORD_0. Using it for other UV sets misplaces the shadows.
+            if occlusion.get("texCoord", 0) != 0 or strength == 0:
                 material.occlusionTexture = None
+            elif isinstance(strength, (int, float)) and 0 < strength < 1:
+                material.occlusion_strength = strength
         return materials
 
     gltf._parse_materials = parse_thumbnail_materials

@@ -369,17 +369,18 @@ def render_glb_thumbnail(glb: bytes, storage_client: StorageClient) -> np.ndarra
     return np.array(Image.open(path))
 
 
-def test_mesh_thumbnail_skips_occlusion_on_unsupported_uv_sets(
+def test_mesh_thumbnail_respects_occlusion_texture_settings(
     storage_client_with_url_preparator: StorageClient,
 ) -> None:
     ensure_mesh_rendering()
-    box = trimesh.creation.box()
-    material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
-        occlusionTexture=Image.new("RGB", (2, 2), "black"),
-    )
-    box.visual = trimesh.visual.TextureVisuals(uv=box.vertices[:, :2] + 0.5, material=material)  # type: ignore[no-untyped-call]
 
-    def render(tex_coord: Optional[int]) -> np.ndarray:
+    def render(tex_coord: Optional[int], strength: Optional[float] = None, red: int = 55) -> np.ndarray:
+        box = trimesh.creation.box()
+        material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+            occlusionTexture=Image.new("RGB", (2, 2), (red, 0, 0)),
+        )
+        box.visual = trimesh.visual.TextureVisuals(uv=box.vertices[:, :2] + 0.5, material=material)  # type: ignore[no-untyped-call]
+
         def set_occlusion(tree: dict[str, Any]) -> None:
             spec = tree["materials"][0]
             if tex_coord is None:
@@ -388,12 +389,17 @@ def test_mesh_thumbnail_skips_occlusion_on_unsupported_uv_sets(
                 attributes = tree["meshes"][0]["primitives"][0]["attributes"]
                 attributes["TEXCOORD_1"] = attributes["TEXCOORD_0"]
                 spec["occlusionTexture"]["texCoord"] = tex_coord
+                if strength is not None:
+                    spec["occlusionTexture"]["strength"] = strength
 
         glb = trimesh.exchange.gltf.export_glb(box.scene(), tree_postprocessor=set_occlusion)  # type: ignore[no-untyped-call]
         return render_glb_thumbnail(glb, storage_client_with_url_preparator)
 
     unshaded = render(None)
     np.testing.assert_array_equal(render(1), unshaded)
+    np.testing.assert_array_equal(render(0, strength=0), unshaded)
+    # At 84% strength the occlusion value is 255 + 0.84 * (55 - 255) = 87.
+    np.testing.assert_array_equal(render(0, strength=0.84), render(0, red=87))
     assert not np.array_equal(render(0), unshaded)
 
 
