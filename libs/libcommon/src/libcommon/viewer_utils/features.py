@@ -541,21 +541,25 @@ def _load_sog(file: Any) -> "trimesh.PointCloud":
 
 
 @cache
-def _patch_trimesh_normal_scale() -> None:
-    """Keep the per-material scale that trimesh discards when it resolves a normal texture to an image."""
+def _patch_trimesh_gltf_materials() -> None:
+    """Handle texture settings that trimesh discards when it resolves glTF textures to images."""
     from trimesh.exchange import gltf
 
     parse_materials = gltf._parse_materials
 
-    def parse_with_scale(header: dict[str, Any], views: list[bytes], resolver: Any = None) -> list[Any]:
+    def parse_thumbnail_materials(header: dict[str, Any], views: list[bytes], resolver: Any = None) -> list[Any]:
         materials: list[Any] = parse_materials(header, views, resolver)  # type: ignore[no-untyped-call]
         for material, spec in zip(materials, header.get("materials", [])):
             normal = spec.get("normalTexture")
             if isinstance(normal, dict) and isinstance(scale := normal.get("scale"), (int, float)):
                 material.normal_scale = scale
+            # trimesh keeps only TEXCOORD_0. Sampling a different UV set on it paints shadows in the wrong places.
+            occlusion = spec.get("occlusionTexture")
+            if isinstance(occlusion, dict) and occlusion.get("texCoord", 0) != 0:
+                material.occlusionTexture = None
         return materials
 
-    gltf._parse_materials = parse_with_scale
+    gltf._parse_materials = parse_thumbnail_materials
 
 
 def _load_mesh_scene(file: Any, file_type: str) -> "trimesh.Scene":
@@ -563,7 +567,7 @@ def _load_mesh_scene(file: Any, file_type: str) -> "trimesh.Scene":
     import trimesh
 
     if file_type == "glb":
-        _patch_trimesh_normal_scale()
+        _patch_trimesh_gltf_materials()
     return _as_mesh_scene(_load_sog(file) if file_type == "sog" else trimesh.load(file, file_type=file_type))
 
 

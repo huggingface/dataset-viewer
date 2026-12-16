@@ -363,6 +363,40 @@ def test_get_mesh_cell_value_with_bytes(storage_client_with_url_preparator: Stor
         assert file.read() == mesh_bytes
 
 
+def render_glb_thumbnail(glb: bytes, storage_client: StorageClient) -> np.ndarray:
+    get_mesh_cell_value({"path": "mesh.glb", "bytes": glb}, storage_client)
+    path = storage_client.get_full_path(f"{mesh_asset_path(DEFAULT_ROW_IDX)}/mesh.glb.png")
+    return np.array(Image.open(path))
+
+
+def test_mesh_thumbnail_skips_occlusion_on_unsupported_uv_sets(
+    storage_client_with_url_preparator: StorageClient,
+) -> None:
+    ensure_mesh_rendering()
+    box = trimesh.creation.box()
+    material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+        occlusionTexture=Image.new("RGB", (2, 2), "black"),
+    )
+    box.visual = trimesh.visual.TextureVisuals(uv=box.vertices[:, :2] + 0.5, material=material)  # type: ignore[no-untyped-call]
+
+    def render(tex_coord: Optional[int]) -> np.ndarray:
+        def set_occlusion(tree: dict[str, Any]) -> None:
+            spec = tree["materials"][0]
+            if tex_coord is None:
+                del spec["occlusionTexture"]
+            else:
+                attributes = tree["meshes"][0]["primitives"][0]["attributes"]
+                attributes["TEXCOORD_1"] = attributes["TEXCOORD_0"]
+                spec["occlusionTexture"]["texCoord"] = tex_coord
+
+        glb = trimesh.exchange.gltf.export_glb(box.scene(), tree_postprocessor=set_occlusion)  # type: ignore[no-untyped-call]
+        return render_glb_thumbnail(glb, storage_client_with_url_preparator)
+
+    unshaded = render(None)
+    np.testing.assert_array_equal(render(1), unshaded)
+    assert not np.array_equal(render(0), unshaded)
+
+
 def test_mesh_thumbnail_respects_normal_texture_scale(storage_client_with_url_preparator: StorageClient) -> None:
     """A scaled GLB normal map should render like the same slope baked into its red and green channels."""
     ensure_mesh_rendering()
@@ -383,9 +417,7 @@ def test_mesh_thumbnail_respects_normal_texture_scale(storage_client_with_url_pr
             tree["materials"][0]["normalTexture"]["scale"] = scale
 
         glb = trimesh.exchange.gltf.export_glb(plane.scene(), tree_postprocessor=set_scale)  # type: ignore[no-untyped-call]
-        get_mesh_cell_value({"path": "mesh.glb", "bytes": glb}, storage_client_with_url_preparator)
-        path = storage_client_with_url_preparator.get_full_path(f"{mesh_asset_path(DEFAULT_ROW_IDX)}/mesh.glb.png")
-        return np.array(Image.open(path))
+        return render_glb_thumbnail(glb, storage_client_with_url_preparator)
 
     scaled = render((227, 28, 206), 0.2)
     np.testing.assert_array_equal(scaled, render((147, 108, 206), 1.0))
