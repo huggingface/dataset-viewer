@@ -2932,7 +2932,7 @@
     "/rows": {
       "get": {
         "summary": "A slice of rows of a split",
-        "description": "The list of rows of a dataset split at a given slice location (offset). Up to 100 rows are returned, use the length parameter to get less.",
+        "description": "The list of rows of a dataset split at a given offset. Up to 100 rows are returned. If the requested slice exceeds the scan-size limit, a slice longer than 10 rows is retried with 10 rows at the same offset. Continue from the last returned row_idx + 1, not from offset + length.",
         "externalDocs": {
           "description": "See rows (Hub docs)",
           "url": "https://huggingface.co/docs/dataset-viewer/rows"
@@ -3184,7 +3184,7 @@
             }
           },
           "422": {
-            "description": "Some of the 'dataset', 'config', 'split', 'offset' or 'length' parameters have not been provided or are invalid, or the requested rows need to scan more data than the limit (TooBigContentError).",
+            "description": "Some of the 'dataset', 'config', 'split', 'offset' or 'length' parameters have not been provided or are invalid, or the requested rows still exceed the scan-size limit after any retry with a smaller slice (TooBigContentError).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
