@@ -30,6 +30,7 @@ ApiErrorCode = Literal[
     "ResponseNotReady",
     "SearchFeatureNotAvailableError",
     "TooBigContentError",
+    "TooManyIndexBuilds",
     "TransformRowsProcessingError",
     "UnexpectedApiError",
     "UnprocessableIndexError",
@@ -163,6 +164,14 @@ class TooBigContentError(ApiError):
         super().__init__(
             message, HTTPStatus.UNPROCESSABLE_ENTITY, "TooBigContentError", cause=cause, disclose_cause=True
         )
+
+
+class TooManyIndexBuildsError(ApiError):
+    """The caller, or the service, already waits for too many index builds: the client can retry later."""
+
+    def __init__(self, message: str):
+        super().__init__(message, HTTPStatus.TOO_MANY_REQUESTS, "TooManyIndexBuilds")
+        self.headers = {"Retry-After": "10"}
 
 
 class TransformRowsProcessingError(ApiError):
