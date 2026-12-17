@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import zipfile
+from functools import cache
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional, Union
 from zlib import adler32
@@ -539,10 +540,40 @@ def _load_sog(file: Any) -> "trimesh.PointCloud":
     return point_cloud
 
 
+@cache
+def _patch_trimesh_gltf_materials() -> None:
+    """Handle texture settings that trimesh discards when it resolves glTF textures to images."""
+    from trimesh.exchange import gltf
+
+    parse_materials = gltf._parse_materials
+
+    def parse_thumbnail_materials(header: dict[str, Any], views: list[bytes], resolver: Any = None) -> list[Any]:
+        materials: list[Any] = parse_materials(header, views, resolver)  # type: ignore[no-untyped-call]
+        for material, spec in zip(materials, header.get("materials", [])):
+            normal = spec.get("normalTexture")
+            if isinstance(normal, dict) and isinstance(scale := normal.get("scale"), (int, float)):
+                material.normal_scale = scale
+
+            occlusion = spec.get("occlusionTexture")
+            if not isinstance(occlusion, dict):
+                continue
+            strength = occlusion.get("strength", 1)
+            # trimesh keeps only TEXCOORD_0. Using it for other UV sets misplaces the shadows.
+            if occlusion.get("texCoord", 0) != 0 or strength == 0:
+                material.occlusionTexture = None
+            elif isinstance(strength, (int, float)) and 0 < strength < 1:
+                material.occlusion_strength = strength
+        return materials
+
+    gltf._parse_materials = parse_thumbnail_materials
+
+
 def _load_mesh_scene(file: Any, file_type: str) -> "trimesh.Scene":
     """Load the 3D scene of a mesh file of one of the supported types."""
     import trimesh
 
+    if file_type == "glb":
+        _patch_trimesh_gltf_materials()
     return _as_mesh_scene(_load_sog(file) if file_type == "sog" else trimesh.load(file, file_type=file_type))
 
 
