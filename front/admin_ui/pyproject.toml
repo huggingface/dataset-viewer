@@ -7,11 +7,17 @@ authors = ["Quentin Lhoest <quentin@huggingface.co>"]
 
 [tool.poetry.dependencies]
 python = "3.14.5"
-gradio = "^6.17.3"
+gradio = { version = "^6.17.3", extras = ["oauth"] }
 libcommon = {path = "../../libs/libcommon", develop = true}
 matplotlib = "^3.7.0"
 pygraphviz = "^1.14"
 requests = "^2.32.2"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.1.1"
+
+[tool.pytest.ini_options]
+filterwarnings = ["ignore::DeprecationWarning"]
 
 [build-system]
 requires = ["poetry-core"]
