@@ -386,3 +386,40 @@ def test_compute_from_parquet_falls_back_to_fewer_rows(ds: Dataset, tmp_path: Pa
     assert TooBigRowsIndex.lengths == [100, 2]
     assert [row["row"] for row in response["rows"]] == [{"col1": 1, "col2": "a"}, {"col1": 2, "col2": "b"}]
     assert response["truncated"]
+
+
+def test_compute_from_parquet_does_not_read_more_rows_than_needed(ds: Dataset, tmp_path: Path) -> None:
+    class FittingRowsIndex:
+        features = ds.features
+        num_rows_total = 1_000
+        lengths: list[int] = []
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:
+            self.lengths.append(length)
+            return ds.data.table.slice(offset, length), []
+
+    with patch("worker.job_runners.split.first_rows.RowsIndex", FittingRowsIndex):
+        compute_first_rows_from_parquet_response(
+            dataset="dataset",
+            revision=REVISION_NAME,
+            config="config",
+            split="train",
+            storage_client=StorageClient(
+                protocol="file", storage_root=str(tmp_path / "assets"), base_url=ASSETS_BASE_URL
+            ),
+            min_cell_bytes=10,
+            rows_max_bytes=1_000,
+            rows_max_number=100,
+            rows_min_number=2,
+            columns_max_number=10,
+            hf_token=None,
+            hf_endpoint="unused",
+            max_arrow_data_in_memory=1_000,
+            parquet_metadata_directory=tmp_path,
+        )
+    # the first attempt fits, and it's the biggest one: no need to ask for fewer rows, it would only
+    # add another read of the same row groups, and a less useful result
+    assert FittingRowsIndex.lengths == [100]

@@ -24,6 +24,10 @@ def test_rows_endpoint(normal_user_public_dataset: str) -> None:
     assert isinstance(rows, list), rows
     assert isinstance(features, list), features
     assert len(rows) == 3, rows
+    # the split has four rows: the slice asked at offset=1 with length=10 stops at the last row, and it's complete
+    assert content["num_rows_total"] == 4, content
+    assert content["next_offset"] == 4, content
+    assert content["slice_truncated"] is False, content
     assert rows[0] == {
         "row_idx": 1,
         "row": {
