@@ -8,6 +8,7 @@ import zipfile
 from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 from typing import Any, Optional
 from unittest.mock import Mock, patch
 from urllib import parse
@@ -928,6 +929,39 @@ def Xform "asset" (prepend payload = @./payloads/geometry.usd@) {}
     assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda.png"
     assert_output_has_valid_files(value, storage_client_with_url_preparator)
     assert not storage_client_with_url_preparator.exists(f"{asset_path}/mesh.usda")
+
+
+def test_usd_layers_are_downloaded_in_parallel(tmp_path: Path) -> None:
+    """The layers of the same level are downloaded together, once, and only if they are within the limits."""
+    dependencies = {"a/root.usda": ["left.usda", "../right.usda"], "a/left.usda": ["root.usda", "../right.usda"]}
+    renderer = Mock()
+    renderer.request_paths.side_effect = lambda command, path, local_dir: dependencies.get(
+        path.relative_to(local_dir).as_posix(), []
+    )
+    both_layers = Barrier(2, timeout=10)
+
+    def get_file(url: str, path: str) -> None:
+        if not url.endswith("root.usda"):
+            both_layers.wait()
+        Path(path).write_bytes(b"layer")
+
+    fs = Mock()
+    fs.size.return_value = 5
+    fs.get_file.side_effect = get_file
+
+    def download(name: str, max_total_size: int) -> list[str]:
+        fs.get_file.reset_mock()
+        local_dir = tmp_path / name
+        usd_renderer._download_layers(renderer, fs, "hf://", "a/root.usda", str(local_dir), max_total_size)
+        return sorted(call.args[0] for call in fs.get_file.call_args_list)
+
+    assert download("all", 15) == ["hf://a/left.usda", "hf://a/root.usda", "hf://right.usda"]
+    with pytest.raises(MeshRenderError, match="exceed 14 bytes"):
+        download("too_large", 14)
+    fs.get_file.assert_called_once()
+    with patch.object(usd_renderer, "USD_MAX_FILES", 2), pytest.raises(MeshRenderError, match="more than 2 files"):
+        download("too_many", 15)
+    fs.get_file.assert_called_once()
 
 
 def point_cloud_ply(with_splat_colors: bool) -> bytes:

@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess  # nosec B404
 import sys
+from collections.abc import Iterable
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ from urllib.parse import quote
 from huggingface_hub import HfFileSystem
 from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 
+from libcommon.utils import thread_map
 from libcommon.viewer_utils.asset import MeshRenderError
 
 USD_FILE_TYPES = {"usd", "usda", "usdc", "usdz"}
@@ -28,6 +30,7 @@ USD_TEXTURE_FILE_TYPES = {"png", "jpg", "jpeg"}
 USD_MAX_FILES = 64
 # The larger textures are not downloaded: their materials get a neutral color.
 USD_MAX_TEXTURES_SIZE = 64 * 1024**2
+USD_MAX_PARALLEL_DOWNLOADS = 8
 USD_RENDER_TIMEOUT = 30
 USD_MAX_RENDERS = 100
 # An 800 x 600 RGBA PNG fits in 2 MiB even without compression.
@@ -144,59 +147,73 @@ def _resolve_path(fs: HfFileSystem, path: str) -> tuple[str, str]:
     return f"hf://datasets/{resolved.repo_id}@{quote(resolved.revision, safe='')}/", root
 
 
-def _download(fs: HfFileSystem, repository: str, path: str, local_dir: str) -> Path:
-    """Download a file at the same path as in its dataset, so that the relative paths of the layers are valid."""
-    local_path = Path(local_dir, path)
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    fs.get_file(repository + path, str(local_path))
-    return local_path
+def _get_sizes(fs: HfFileSystem, repository: str, paths: list[str]) -> dict[str, int]:
+    """Get the sizes of the files which exist."""
+
+    def get_size(path: str) -> int | None:
+        try:
+            return int(fs.size(repository + path))
+        except FileNotFoundError:
+            logging.info("Skipping missing USD file %s", path)
+            return None
+
+    sizes = thread_map(get_size, paths, max_workers=USD_MAX_PARALLEL_DOWNLOADS)
+    return {path: size for path, size in zip(paths, sizes) if size is not None}
+
+
+def _download(fs: HfFileSystem, repository: str, paths: Iterable[str], local_dir: str) -> None:
+    """Download files at the same paths as in their dataset, so that the relative paths of the layers are valid."""
+
+    def download(path: str) -> None:
+        local_path = Path(local_dir, path)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        fs.get_file(repository + path, str(local_path))
+
+    thread_map(download, paths, max_workers=USD_MAX_PARALLEL_DOWNLOADS)
 
 
 def _download_layers(
     renderer: _Renderer, fs: HfFileSystem, repository: str, root: str, local_dir: str, max_total_size: int
 ) -> None:
-    """Download the root layer and the layers it composes."""
-    pending, downloaded, total_size = [root], set[str](), 0
-    while pending:
-        path = pending.pop()
-        if path in downloaded:
-            continue
-        if len(downloaded) >= USD_MAX_FILES:
+    """Download the root layer, then the layers it composes, then the ones they compose, and so on."""
+    level, found, total_size = [root], {root}, 0
+    while level:
+        if len(found) > USD_MAX_FILES:
             raise MeshRenderError(f"The USD file composes more than {USD_MAX_FILES} files.")
-        downloaded.add(path)
-        try:
-            total_size += fs.size(repository + path)
-        except FileNotFoundError:
-            logging.info("Skipping missing USD layer %s", path)
-            continue
+        sizes = _get_sizes(fs, repository, level)
+        total_size += sum(sizes.values())
         if total_size > max_total_size:
             raise MeshRenderError(f"The USD layers exceed {max_total_size} bytes.")
-        local_path = _download(fs, repository, path, local_dir)
-        if local_path.suffix.lower() == ".usdz":
-            continue
-        for asset in renderer.request_paths("layer", local_path, local_dir):
-            if not asset or "://" in asset or asset.startswith("/"):
+        _download(fs, repository, sizes, local_dir)
+        level = []
+        for path in sizes:
+            if path.lower().endswith(".usdz"):
                 continue
-            dependency = posixpath.normpath(posixpath.join(posixpath.dirname(path), asset))
-            if not dependency.startswith("../") and Path(dependency).suffix.lower()[1:] in USD_FILE_TYPES:
-                pending.append(dependency)
+            for asset in renderer.request_paths("layer", Path(local_dir, path), local_dir):
+                if not asset or "://" in asset or asset.startswith("/"):
+                    continue
+                dependency = posixpath.normpath(posixpath.join(posixpath.dirname(path), asset))
+                if dependency.startswith("../") or Path(dependency).suffix.lower()[1:] not in USD_FILE_TYPES:
+                    continue
+                if dependency not in found:
+                    found.add(dependency)
+                    level.append(dependency)
 
 
 def _download_textures(fs: HfFileSystem, repository: str, paths: list[str], local_dir: str) -> None:
     """Download the textures that fit in the budget. The renderer does without the other ones."""
-    total_size = 0
-    for path in paths:
-        if path != posixpath.normpath(path) or path.startswith(("/", "../")):
-            continue
-        if Path(path).suffix.lower()[1:] not in USD_TEXTURE_FILE_TYPES:
-            continue
-        try:
-            size = fs.size(repository + path)
-        except FileNotFoundError:
-            logging.info("Skipping missing USD texture %s", path)
-            continue
+    valid_paths = [
+        path
+        for path in paths
+        if path == posixpath.normpath(path)
+        and not path.startswith(("/", "../"))
+        and Path(path).suffix.lower()[1:] in USD_TEXTURE_FILE_TYPES
+    ]
+    selected, total_size = [], 0
+    for path, size in _get_sizes(fs, repository, valid_paths).items():
         if total_size + size > USD_MAX_TEXTURES_SIZE:
             logging.info("Skipping USD texture %s: the textures exceed %s bytes", path, USD_MAX_TEXTURES_SIZE)
             continue
         total_size += size
-        _download(fs, repository, path, local_dir)
+        selected.append(path)
+    _download(fs, repository, selected, local_dir)
