@@ -371,6 +371,74 @@ def test_get_mesh_cell_value_with_bytes(storage_client_with_url_preparator: Stor
         assert file.read() == mesh_bytes
 
 
+def render_glb_thumbnail(glb: bytes, storage_client: StorageClient) -> np.ndarray:
+    get_mesh_cell_value({"path": "mesh.glb", "bytes": glb}, storage_client)
+    path = storage_client.get_full_path(f"{mesh_asset_path(DEFAULT_ROW_IDX)}/mesh.glb.png")
+    return np.array(Image.open(path))
+
+
+def test_mesh_thumbnail_respects_occlusion_texture_settings(
+    storage_client_with_url_preparator: StorageClient,
+) -> None:
+    ensure_mesh_rendering()
+
+    def render(tex_coord: Optional[int], strength: Optional[float] = None, red: int = 55) -> np.ndarray:
+        box = trimesh.creation.box()
+        material = trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+            occlusionTexture=Image.new("RGB", (2, 2), (red, 0, 0)),
+        )
+        box.visual = trimesh.visual.TextureVisuals(uv=box.vertices[:, :2] + 0.5, material=material)  # type: ignore[no-untyped-call]
+
+        def set_occlusion(tree: dict[str, Any]) -> None:
+            spec = tree["materials"][0]
+            if tex_coord is None:
+                del spec["occlusionTexture"]
+            else:
+                attributes = tree["meshes"][0]["primitives"][0]["attributes"]
+                attributes["TEXCOORD_1"] = attributes["TEXCOORD_0"]
+                spec["occlusionTexture"]["texCoord"] = tex_coord
+                if strength is not None:
+                    spec["occlusionTexture"]["strength"] = strength
+
+        glb = trimesh.exchange.gltf.export_glb(box.scene(), tree_postprocessor=set_occlusion)  # type: ignore[no-untyped-call]
+        return render_glb_thumbnail(glb, storage_client_with_url_preparator)
+
+    unshaded = render(None)
+    np.testing.assert_array_equal(render(1), unshaded)
+    np.testing.assert_array_equal(render(0, strength=0), unshaded)
+    # At 84% strength the occlusion value is 255 + 0.84 * (55 - 255) = 87.
+    np.testing.assert_array_equal(render(0, strength=0.84), render(0, red=87))
+    assert not np.array_equal(render(0), unshaded)
+
+
+def test_mesh_thumbnail_respects_normal_texture_scale(storage_client_with_url_preparator: StorageClient) -> None:
+    """A scaled GLB normal map should render like the same slope baked into its red and green channels."""
+    ensure_mesh_rendering()
+
+    def render(color: tuple[int, int, int], scale: float) -> np.ndarray:
+        plane = trimesh.Trimesh(
+            vertices=[[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+            faces=[[0, 1, 2], [0, 2, 3]],
+        )
+        plane.visual = trimesh.visual.TextureVisuals(  # type: ignore[no-untyped-call]
+            uv=plane.vertices[:, :2],
+            material=trimesh.visual.material.PBRMaterial(  # type: ignore[no-untyped-call]
+                normalTexture=Image.new("RGB", (2, 2), color), doubleSided=True
+            ),
+        )
+
+        def set_scale(tree: dict[str, Any]) -> None:
+            tree["materials"][0]["normalTexture"]["scale"] = scale
+
+        glb = trimesh.exchange.gltf.export_glb(plane.scene(), tree_postprocessor=set_scale)  # type: ignore[no-untyped-call]
+        return render_glb_thumbnail(glb, storage_client_with_url_preparator)
+
+    scaled = render((227, 28, 206), 0.2)
+    np.testing.assert_array_equal(scaled, render((147, 108, 206), 1.0))
+    assert not np.array_equal(scaled, render((227, 28, 206), 1.0))
+    np.testing.assert_array_equal(render((255, 128, 128), 0), render((128, 128, 255), 0))
+
+
 @pytest.mark.parametrize("path", [None, "mesh", "mesh.txt", "mesh.obj.bak"])
 def test_get_mesh_cell_value_without_known_file_type(
     path: Optional[str], storage_client_with_url_preparator: StorageClient
