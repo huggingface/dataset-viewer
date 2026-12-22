@@ -22,6 +22,7 @@ from libapi.exceptions import (
     UnprocessableIndexError,
 )
 from libapi.request import (
+    get_request_client,
     get_request_parameter,
     get_request_parameter_length,
     get_request_parameter_offset,
@@ -215,6 +216,7 @@ def create_search_endpoint(
                         split_parquet_files=split_parquet_files,
                         features=content_parquet_metadata["features"],
                         shared_index_directory=shared_index_directory,
+                        client=get_request_client(request),
                     )
                     # features must contain the row idx column for full_text_search
                     features[ROW_IDX_COLUMN] = Value("int64")
