@@ -9,8 +9,8 @@ Only constant UsdPreviewSurface values and display colors are used. The viewer g
 import json
 import os
 import resource
+import signal
 import sys
-from functools import cache
 from multiprocessing.connection import Connection
 from typing import Any, NamedTuple, Optional
 
@@ -19,11 +19,11 @@ import trimesh
 from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 from libcommon.viewer_utils.asset import render_mesh
+from libcommon.viewer_utils.usd_renderer import RESPONSE_ERROR, RESPONSE_OK
 
 USD_DEFAULT_COLOR = (0.14, 0.14, 0.14)
-# Roughly 350 MB at 3.5 KB per composed prim. Our 57 MB Sandflow sample has about 12k prims.
-USD_MAX_PRIMS = 100_000
-USD_MAX_TRIANGLES = 20_000_000
+# More light from the sides brings out the relief of the untextured surfaces.
+USD_THUMBNAIL_LIGHTS = [((-1.0, 1.0, 0.3), 3.0), ((1.0, -0.5, 0.3), 1.75), ((1.0, 0.5, -1.0), 3.0)]
 
 
 class _MeshPart(NamedTuple):
@@ -48,7 +48,6 @@ def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
     prototypes: dict[str, list[_MeshPart]] = {}
     colors: dict[str, Optional[tuple[float, ...]]] = {}
     groups: dict[tuple[bytes, tuple[float, ...], bool], list[_MeshPart]] = {}
-    total_triangles = 0
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if not prim.IsA(UsdGeom.Mesh) or not _is_rendered(UsdGeom.Imageable(prim), time):
             continue
@@ -62,9 +61,6 @@ def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
             parts = _convert_mesh(UsdGeom.Mesh(prim), time, colors[material_key])
             if prim.IsInstanceProxy():
                 prototypes[mesh_key] = parts
-        total_triangles += sum(len(part.faces) for part in parts)
-        if total_triangles > USD_MAX_TRIANGLES:
-            raise ValueError(f"The USD file contains more than {USD_MAX_TRIANGLES} triangles.")
         # USD matrices transform row vectors: the transpose is the matrix of the column vectors of trimesh
         transform = root_transform @ np.array(xform_cache.GetLocalToWorldTransform(prim)).T
         for index, part in enumerate(parts):
@@ -87,110 +83,14 @@ def load_usd_scene(path: str, local_dir: str) -> trimesh.Scene:
 
 
 def _open_stage(path: str, local_dir: str) -> Usd.Stage:
-    """Bound composition before opening a stage. A tiny layer can expand to billions of prims.
-
-    Count specs and their arcs across all variants. For internal arcs conservatively count every layer.
-    Keeping the layers open lets OpenUSD reuse them when composing the stage.
-    """
-    local_root = os.path.join(os.path.realpath(local_dir), "")
-
-    def layer_file(identifier: str) -> str:
-        # Package layers have identifiers like "package.usdz[layer.usd]".
-        return os.path.realpath(identifier.split("[", 1)[0])
-
-    @cache
-    def open_layer(anchor: Optional[Sdf.Layer], asset_path: str) -> Optional[Sdf.Layer]:
-        layer_path = anchor.ComputeAbsolutePath(asset_path) if anchor is not None else asset_path
-        resolved = layer_file(layer_path)
-        if resolved.startswith(local_root):
-            return Sdf.Layer.FindOrOpen(layer_path)
-        if os.path.exists(resolved):
-            raise ValueError("The USD file composes a file out of the dataset.")
-        return None
-
-    root = open_layer(None, path)
-    if root is None:
-        raise ValueError("The USD file cannot be opened.")
-    all_layers, to_visit = {root.identifier: root}, [root]
-    while to_visit:
-        layer = to_visit.pop()
-        for asset_path in layer.GetCompositionAssetDependencies():
-            dependency = open_layer(layer, asset_path) if asset_path else None
-            if dependency is not None and dependency.identifier not in all_layers:
-                all_layers[dependency.identifier] = dependency
-                to_visit.append(dependency)
-
-    def layer_stack(layer: Sdf.Layer, seen: frozenset[str] = frozenset()) -> list[Sdf.Layer]:
-        stack = [layer]
-        seen = seen | {layer.identifier}
-        for sublayer_path in layer.subLayerPaths:
-            sublayer = open_layer(layer, sublayer_path) if sublayer_path else None
-            if sublayer is not None and sublayer.identifier not in seen:
-                stack.extend(layer_stack(sublayer, seen))
-        return stack
-
-    counts: dict[tuple[Sdf.Layer, Sdf.Path], int] = {}
-
-    def count_arc(layer: Sdf.Layer, asset_path: str, prim_path: Sdf.Path) -> int:
-        if not asset_path:
-            return _bounded(sum(count_spec(any_layer, prim_path) for any_layer in all_layers.values()))
-        target = open_layer(layer, asset_path)
-        if target is None:
-            return 0
-        if prim_path.isEmpty:
-            if not target.defaultPrim:
-                return 0
-            prim_path = Sdf.Path.absoluteRootPath.AppendChild(target.defaultPrim)
-        return _bounded(sum(count_spec(stack_layer, prim_path) for stack_layer in layer_stack(target)))
-
-    def count_spec(layer: Sdf.Layer, prim_path: Sdf.Path) -> int:
-        key = (layer, prim_path)
-        if key not in counts:
-            # a cycle of arcs adds nothing: USD doesn't compose it either
-            counts[key] = 0
-            spec = None if prim_path.isEmpty else layer.GetPrimAtPath(prim_path)
-            counts[key] = 0 if spec is None else _bounded(1 + count_contents(layer, spec))
-        return counts[key]
-
-    def count_contents(layer: Sdf.Layer, spec: Sdf.PrimSpec) -> int:
-        # Clip templates can generate an unbounded number of file paths.
-        if spec.HasInfo("clips") or spec.HasInfo("clipSets"):
-            raise ValueError("The USD file has value clips, which are not supported.")
-        total = sum(count_spec(layer, child.path) for child in spec.nameChildren)
-        for field in ("references", "payload"):
-            for arc in _list_op_items(spec, field):
-                total += count_arc(layer, arc.assetPath, arc.primPath)
-        for field in ("inheritPaths", "specializes"):
-            for arc_path in _list_op_items(spec, field):
-                total += count_arc(layer, "", arc_path)
-        for variant_set in spec.variantSets.values():
-            for variant in variant_set.variants.values():
-                total += count_contents(layer, variant.primSpec)
-        return _bounded(total)
-
-    try:
-        _bounded(sum(count_spec(layer, prim.path) for layer in layer_stack(root) for prim in layer.rootPrims))
-    except RecursionError as err:
-        raise ValueError("The USD file nests its prims too deeply.") from err
+    """Open the stage, unless it composes files out of the local directory: USD resolves absolute and parent paths."""
     stage = Usd.Stage.Open(path)
-    if stage is None:
-        raise ValueError("The USD file cannot be opened.")
-    if any(
-        layer.realPath and not layer_file(layer.realPath).startswith(local_root) for layer in stage.GetUsedLayers()
-    ):
-        raise ValueError("The USD file composes a file out of the dataset.")
+    local_root = os.path.join(os.path.realpath(local_dir), "")
+    for layer in stage.GetUsedLayers():
+        # the layers of a package have paths like "package.usdz[layer.usd]"
+        if layer.realPath and not os.path.realpath(layer.realPath.split("[", 1)[0]).startswith(local_root):
+            raise ValueError("The USD file composes a file out of the dataset.")
     return stage
-
-
-def _bounded(count: int) -> int:
-    if count > USD_MAX_PRIMS:
-        raise ValueError(f"The USD file composes more than {USD_MAX_PRIMS} prims.")
-    return count
-
-
-def _list_op_items(spec: Any, field: str) -> list[Any]:
-    # Only build list proxies for authored fields.
-    return spec.GetInfo(field).GetAddedOrExplicitItems() if spec.HasInfo(field) else []
 
 
 def _prototype_path(prim: Any) -> str:
@@ -292,7 +192,9 @@ def _colored_mesh(parts: list[_MeshPart]) -> trimesh.Trimesh:
         # the winding of the faces of many USD files is inconsistent
         doubleSided=True,
     )
-    mesh.visual = trimesh.visual.TextureVisuals(material=material)  # type: ignore[no-untyped-call]
+    # without texture coordinates, the material would be replaced by vertex colors, which are not metallic nor rough
+    uv = np.zeros((len(vertices), 2))
+    mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)  # type: ignore[no-untyped-call]
     return mesh
 
 
@@ -332,29 +234,38 @@ def _display_color(usd_mesh: Any, time: Any) -> tuple[float, ...]:
     return (*color, 0.0, 0.5, 1.0)
 
 
-def _serve_cell(connection: Connection) -> None:
+def _serve_cell(connection: Connection, timeout: float) -> None:
+    """Answer the requests of one cell: the dependencies of each of its layers, then the thumbnail."""
     # Hold discovered layers until the stage has reused them.
     layers = []
     while True:
         path, local_dir = json.loads(connection.recv_bytes(64 * 1024))
+        # The signal kills the process, even inside OpenUSD, and even if the parent process is gone.
+        signal.setitimer(signal.ITIMER_REAL, timeout)
         if local_dir is not None:
-            connection.send_bytes(render_mesh(lambda: load_usd_scene(path, local_dir), is_usd=True))
+            response = render_mesh(lambda: load_usd_scene(path, local_dir), lights=USD_THUMBNAIL_LIGHTS)
+        else:
+            layers.append(Sdf.Layer.FindOrOpen(path))
+            response = json.dumps(list(layers[-1].GetCompositionAssetDependencies())).encode()
+        connection.send_bytes(RESPONSE_OK + response)
+        # The requests of a cell share its time budget. The time of the downloads doesn't count.
+        timeout, _ = signal.setitimer(signal.ITIMER_REAL, 0)
+        if local_dir is not None:
             return
-        layer = Sdf.Layer.FindOrOpen(path)
-        if layer is None:
-            raise ValueError("Cannot open USD layer.")
-        layers.append(layer)
-        connection.send_bytes(json.dumps(list(layer.GetCompositionAssetDependencies())).encode())
 
 
 if __name__ == "__main__":
-    # A compressed array can exhaust memory inside OpenUSD before Python can check its length.
+    # Bound what a tiny file can expand to: compressed arrays, references that double at each level, value clips...
     limit = 3 * 1024**3
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with Connection(int(sys.argv[1])) as connection:
         try:
             while True:
-                _serve_cell(connection)
+                _serve_cell(connection, timeout=float(sys.argv[2]))
         except EOFError:
             sys.exit(0)
+        except Exception as err:
+            reason = " ".join(f"{type(err).__name__}: {err}".split())
+            connection.send_bytes(RESPONSE_ERROR + reason[:1000].encode(errors="replace"))
+            sys.exit(1)

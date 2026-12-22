@@ -456,6 +456,17 @@ def test_create_mesh_thumbnail_skips_unsupported_geometry(
     assert float((pixels[:, :, 3] > 0).mean()) > 0.01, "the mesh of the scene is still rendered"
 
 
+def test_render_mesh_fails_when_a_geometry_exhausts_the_memory() -> None:
+    """Without this geometry, the thumbnail would show another object than the one of the file."""
+    scene = trimesh.Scene([trimesh.creation.box(), trimesh.creation.icosphere()])
+    with (
+        patch("pyrender.Mesh.from_trimesh", side_effect=[Mock(), MemoryError]) as convert,
+        pytest.raises(MemoryError),
+    ):
+        render_mesh(lambda: scene)
+    assert convert.call_count == 2
+
+
 def test_create_mesh_thumbnail_without_geometry(storage_client_with_url_preparator: StorageClient) -> None:
     """A scene without any renderable geometry raises an error, instead of returning a blank image."""
     ensure_mesh_rendering()

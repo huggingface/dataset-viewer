@@ -8,11 +8,10 @@ import json
 import logging
 import os
 import posixpath
+import signal
 import socket
 import subprocess  # nosec B404
 import sys
-import threading
-import time
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,16 +20,16 @@ from urllib.parse import quote
 from huggingface_hub import HfFileSystem
 from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 
+from libcommon.viewer_utils.asset import MeshRenderError
+
 USD_FILE_TYPES = {"usd", "usda", "usdc", "usdz"}
 USD_MAX_LAYERS = 64
 USD_RENDER_TIMEOUT = 30
 USD_MAX_RENDERS = 100
 # An 800 x 600 RGBA PNG fits in 2 MiB even without compression.
 USD_MAX_RESPONSE_BYTES = 2 * 1024**2
-
-
-class UsdRenderError(ValueError):
-    """A single USD cell could not be rendered."""
+# The first byte of the responses of the renderer. An error is followed by its message.
+RESPONSE_OK, RESPONSE_ERROR = b"0", b"1"
 
 
 class _Renderer:
@@ -40,7 +39,14 @@ class _Renderer:
         parent, child = socket.socketpair()
         with parent, child:
             self.process = subprocess.Popen(  # nosec B603
-                [sys.executable, "-I", "-m", "libcommon.viewer_utils.usd", str(child.fileno())],
+                [
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "libcommon.viewer_utils.usd",
+                    str(child.fileno()),
+                    str(USD_RENDER_TIMEOUT),
+                ],
                 pass_fds=(child.fileno(),),
                 stdin=subprocess.DEVNULL,
                 env={
@@ -56,24 +62,18 @@ class _Renderer:
             )
             self.connection = Connection(parent.detach())
         self.renders = 0
-        self.remaining = float(USD_RENDER_TIMEOUT)
 
     def request(self, path: Path, local_dir: str | None = None) -> bytes:
-        # Bound the entire transfer, even if the child hangs halfway through a PNG.
-        if self.remaining <= 0:
-            raise UsdRenderError("USD layer discovery timed out.")
-        start = time.monotonic()
-        timer = threading.Timer(self.remaining, self.process.kill)
-        timer.start()
         try:
             self.connection.send_bytes(json.dumps([str(path), local_dir]).encode())
-            return self.connection.recv_bytes(USD_MAX_RESPONSE_BYTES)
+            response = self.connection.recv_bytes(USD_MAX_RESPONSE_BYTES)
         except (EOFError, OSError) as err:
-            raise UsdRenderError("USD renderer stopped or timed out.") from err
-        finally:
-            timer.cancel()
-            timer.join()
-            self.remaining -= time.monotonic() - start
+            exit_code = self.process.wait()
+            reason = "timed out" if exit_code == -signal.SIGALRM else f"stopped with exit code {exit_code}"
+            raise MeshRenderError(f"The USD renderer {reason}.") from err
+        if not response.startswith(RESPONSE_OK):
+            raise MeshRenderError(response[1:].decode(errors="replace"))
+        return response[1:]
 
 
 _renderer: _Renderer | None = None
@@ -95,7 +95,6 @@ def render_usd(path: str, source: bytes | HfFileSystem, max_total_size: int) -> 
     if _renderer is None or _renderer.process.poll() is not None:
         _close_renderer()
         _renderer = _Renderer()
-    _renderer.remaining = USD_RENDER_TIMEOUT
     try:
         with TemporaryDirectory() as local_dir:
             if isinstance(source, bytes):
@@ -105,7 +104,7 @@ def render_usd(path: str, source: bytes | HfFileSystem, max_total_size: int) -> 
                 root = _download_layers(_renderer, source, path, local_dir, max_total_size)
             png = _renderer.request(root, local_dir)
             if not png.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise UsdRenderError("Invalid USD thumbnail.")
+                raise MeshRenderError("Invalid USD thumbnail.")
     except BaseException:
         # The child may still hold layers from an interrupted download.
         _close_renderer()
@@ -120,18 +119,18 @@ def _download_layers(renderer: _Renderer, fs: HfFileSystem, path: str, local_dir
     """Stage the root and its dependencies at the same paths and revision in one dataset."""
     resolved = fs.resolve_path(path)
     if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-        raise UsdRenderError("Invalid USD repository path.")
+        raise MeshRenderError("Invalid USD repository path.")
     prefix = f"hf://datasets/{resolved.repo_id}@{quote(resolved.revision, safe='')}/"
     root = resolved.path_in_repo
     if root != posixpath.normpath(root) or root.startswith(("/", "../")) or root in (".", ".."):
-        raise UsdRenderError(f"invalid path: {root}")
+        raise MeshRenderError(f"invalid path: {root}")
     pending, downloaded, total_size = [root], set[str](), 0
     while pending:
         repo_path = pending.pop()
         if repo_path in downloaded:
             continue
         if len(downloaded) >= USD_MAX_LAYERS:
-            raise UsdRenderError(f"The USD file composes more than {USD_MAX_LAYERS} files.")
+            raise MeshRenderError(f"The USD file composes more than {USD_MAX_LAYERS} files.")
         downloaded.add(repo_path)
         try:
             total_size += fs.size(prefix + repo_path)
@@ -139,7 +138,7 @@ def _download_layers(renderer: _Renderer, fs: HfFileSystem, path: str, local_dir
             logging.info("Skipping missing USD layer %s", repo_path)
             continue
         if total_size > max_total_size:
-            raise UsdRenderError(f"The USD layers exceed {max_total_size} bytes.")
+            raise MeshRenderError(f"The USD layers exceed {max_total_size} bytes.")
         local_path = Path(local_dir, repo_path)
         local_path.parent.mkdir(parents=True, exist_ok=True)
         fs.get_file(prefix + repo_path, str(local_path))
@@ -148,9 +147,9 @@ def _download_layers(renderer: _Renderer, fs: HfFileSystem, path: str, local_dir
         try:
             dependencies = json.loads(renderer.request(local_path))
         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as err:
-            raise UsdRenderError("Invalid USD dependency list.") from err
+            raise MeshRenderError("Invalid USD dependency list.") from err
         if not isinstance(dependencies, list) or len(dependencies) > USD_MAX_LAYERS:
-            raise UsdRenderError("Invalid USD dependency list.")
+            raise MeshRenderError("Invalid USD dependency list.")
         for asset in dependencies:
             if not isinstance(asset, str) or not asset or "://" in asset or asset.startswith("/"):
                 continue

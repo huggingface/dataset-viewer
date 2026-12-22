@@ -10,6 +10,7 @@ import threading
 import traceback
 from collections import Counter
 from collections.abc import Callable, Hashable
+from functools import cache
 from io import BufferedReader, BytesIO
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Optional, TypedDict, Union
@@ -54,6 +55,10 @@ MESH_THUMBNAIL_HEIGHT = 600
 PYRENDER_TEXTURES_ARE_PATCHED = False
 
 logger = logging.getLogger(__name__)
+
+
+class MeshRenderError(ValueError):
+    """The thumbnail of a mesh cell could not be rendered: the cell gets a placeholder instead."""
 
 
 class ImageSource(TypedDict):
@@ -400,8 +405,6 @@ MESH_CAMERA_ELEVATION_DEG = 45.0
 MESH_CAMERA_AZIMUTH_DEG = 45.0
 # Their key, fill and rim lights, as directions in the camera space (x right, y up, z toward the camera)
 MESH_THUMBNAIL_LIGHTS = [((-1.0, 1.0, 1.0), 3.0), ((1.0, 0.0, 1.0), 1.5), ((0.0, 1.0, -1.0), 2.0)]
-# More light from the sides brings out relief on untextured USD surfaces.
-USD_THUMBNAIL_LIGHTS = [((-1.0, 1.0, 0.3), 3.0), ((1.0, -0.5, 0.3), 1.75), ((1.0, 0.5, -1.0), 3.0)]
 
 
 def _pose_looking_along(direction: np.ndarray, position: np.ndarray) -> np.ndarray:
@@ -889,8 +892,7 @@ def _render_trimesh_scene_to_png(
     output_buffer: BytesIO,
     width: int = MESH_THUMBNAIL_WIDTH,
     height: int = MESH_THUMBNAIL_HEIGHT,
-    *,
-    is_usd: bool = False,
+    lights: list[tuple[tuple[float, float, float], float]] = MESH_THUMBNAIL_LIGHTS,
 ) -> None:
     """
     Converts a trimesh Scene to pyrender, applies the camera heuristic,
@@ -941,15 +943,11 @@ def _render_trimesh_scene_to_png(
             if isinstance(geom, trimesh.PointCloud):
                 geometries[name] = _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
             elif isinstance(geom, trimesh.Trimesh):  # pyrender doesn't draw the paths (lines and curves)
+                _shrink_textures(geom)
                 visual = geom.visual
-                # USD uses constant PBR materials. Converting them to vertex colors loses metallic and roughness.
-                if not is_usd:
-                    _shrink_textures(geom)
-                    if isinstance(visual, trimesh.visual.TextureVisuals) and (
-                        visual.uv is None or len(visual.uv) == 0
-                    ):
-                        # The shader cannot sample texture maps without texture coordinates.
-                        geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
+                if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
+                    # the shader reads the textures at the texture coordinates: it doesn't compile without them
+                    geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
                 mesh = pyrender.Mesh.from_trimesh(geom)
                 if isinstance(visual, trimesh.visual.TextureVisuals):
                     # Read from the original material because trimesh drops custom attributes on copy.
@@ -957,6 +955,9 @@ def _render_trimesh_scene_to_png(
                     _apply_normal_scale(material, getattr(visual.material, "normal_scale", 1))
                     _apply_occlusion_strength(material, getattr(visual.material, "occlusion_strength", 1))
                 geometries[name] = mesh
+        except MemoryError:
+            # without its largest geometry, the thumbnail would show another object than the one of the file
+            raise
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
             logger.warning(f"Skipping the geometry {name} while rendering a 3D thumbnail.", exc_info=True)
@@ -985,7 +986,6 @@ def _render_trimesh_scene_to_png(
     pyrender_scene.add(camera, pose=camera_pose)
 
     # 4. Add the key, fill and rim lights
-    lights = USD_THUMBNAIL_LIGHTS if is_usd else MESH_THUMBNAIL_LIGHTS
     for direction, intensity in lights:
         world_direction = camera_pose[:3, :3] @ np.array(direction)
         light = pyrender.DirectionalLight(color=[1.0, 1.0, 1.0], intensity=intensity)
@@ -1036,11 +1036,14 @@ def _render_trimesh_scene_to_png(
         _delete_pyrender_platform(platform)
 
 
-def render_mesh(load_mesh: Callable[[], "trimesh.Scene"], *, is_usd: bool = False) -> bytes:
-    """Load and render one scene, releasing native allocations in the process that made them."""
+def render_mesh(
+    load_mesh: Callable[[], "trimesh.Scene"],
+    lights: list[tuple[tuple[float, float, float], float]] = MESH_THUMBNAIL_LIGHTS,
+) -> bytes:
+    """Load a 3D scene and render it to a PNG image, then return the memory of the render to the OS."""
     thumbnail_buffer = BytesIO()
     try:
-        _render_trimesh_scene_to_png(load_mesh(), thumbnail_buffer, is_usd=is_usd)
+        _render_trimesh_scene_to_png(load_mesh(), thumbnail_buffer, lights=lights)
     except BaseException as err:
         # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
         traceback.clear_frames(err.__traceback__)
@@ -1054,6 +1057,24 @@ def render_mesh(load_mesh: Callable[[], "trimesh.Scene"], *, is_usd: bool = Fals
         if _MALLOC_TRIM is not None:
             _MALLOC_TRIM(0)
     return thumbnail_buffer.getvalue()
+
+
+@cache
+def _placeholder_thumbnail() -> bytes:
+    """Draw the outline of a cube, in a gray that is visible in the light and dark modes."""
+    from PIL import Image as PILImage
+    from PIL import ImageDraw
+
+    image = PILImage.new("RGBA", (MESH_THUMBNAIL_WIDTH, MESH_THUMBNAIL_HEIGHT))
+    draw = ImageDraw.Draw(image)
+    x, y, w, h = MESH_THUMBNAIL_WIDTH // 2, MESH_THUMBNAIL_HEIGHT // 2, 156, 90
+    outline = [(x, y - 2 * h), (x + w, y - h), (x + w, y + h), (x, y + 2 * h), (x - w, y + h), (x - w, y - h)]
+    draw.line([*outline, *outline[:2]], fill=(128, 128, 128, 255), width=20, joint="curve")
+    for corner in (outline[1], outline[3], outline[5]):
+        draw.line([(x, y), corner], fill=(128, 128, 128, 255), width=20)
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
 
 
 def create_mesh_thumbnail(
@@ -1071,20 +1092,33 @@ def create_mesh_thumbnail(
 
     The image is not resized to a thumbnail size: it's rendered at the requested size, so that the
     edges stay sharp. The scene is loaded only if the thumbnail is not stored yet.
+
+    If the renderer raises a MeshRenderError, the image is a placeholder: the cell still has the URL of
+    its 3D file. Its name is different, so the next request tries to render the thumbnail again.
     """
-    thumbnail_object_path = storage_client.generate_object_path(
-        dataset=dataset,
-        revision=DATASET_GIT_REVISION_PLACEHOLDER,
-        config=config,
-        split=split,
-        row_idx=row_idx,
-        column=column,
-        filename=f"{filename}.png",
-    )
+
+    def get_object_path(thumbnail_filename: str) -> str:
+        return storage_client.generate_object_path(
+            dataset=dataset,
+            revision=DATASET_GIT_REVISION_PLACEHOLDER,
+            config=config,
+            split=split,
+            row_idx=row_idx,
+            column=column,
+            filename=thumbnail_filename,
+        )
+
+    thumbnail_object_path = get_object_path(f"{filename}.png")
     thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        with MESH_RENDER_LOCK:
-            thumbnail = render_thumbnail()
+        try:
+            with MESH_RENDER_LOCK:
+                thumbnail = render_thumbnail()
+        except MeshRenderError as err:
+            logger.warning(f"No thumbnail for the mesh of {dataset}, {config}, {split}, row {row_idx}: {err}")
+            thumbnail = _placeholder_thumbnail()
+            thumbnail_object_path = get_object_path(f"{filename}.placeholder.png")
+            thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
         storage_client.write_file(thumbnail_storage_path, thumbnail)
 
     return ImageSource(

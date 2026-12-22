@@ -4,7 +4,6 @@
 import json
 import os
 import re
-import signal
 import zipfile
 from collections.abc import Mapping
 from io import BytesIO
@@ -35,6 +34,7 @@ from libcommon.viewer_utils.asset import (
     MESH_RENDER_LOCK,
     MESH_THUMBNAIL_HEIGHT,
     MESH_THUMBNAIL_WIDTH,
+    MeshRenderError,
     _render_trimesh_scene_to_png,
     create_mesh_thumbnail,
     render_mesh,
@@ -630,33 +630,72 @@ def test_get_mesh_cell_value_with_usd_bytes(
         assert file.read() == mesh_bytes
 
 
-def test_usd_renderer_reuse_and_recovery(
-    storage_client_with_url_preparator: StorageClient, monkeypatch: pytest.MonkeyPatch
+def assert_mesh_has_placeholder(value: Any, storage_client: StorageClient, row_idx: int) -> None:
+    """The cell keeps the URL of its file. The placeholder isn't stored as its thumbnail, which is tried again."""
+    asset_path = mesh_asset_path(row_idx)
+    assert value["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda"
+    assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda.placeholder.png"
+    assert_output_has_valid_files(value, storage_client)
+    assert not storage_client.exists(f"{asset_path}/mesh.usda.png")
+
+
+USD_CLIPS = """#usda 1.0
+def Xform "root" (clips = {
+    dictionary default = {
+        string templateAssetPath = "./clip.#.usda"
+        double templateStartTime = 0
+        double templateEndTime = 1000000000
+        double templateStride = 1
+    }
+}) {}
+"""
+# Each level references the next one twice: 2^40 prims.
+USD_REFERENCES = "#usda 1.0\n" + "\n".join(
+    f"""def "L{level}" {{
+    def "a" (prepend references = </L{level + 1}>) {{}}
+    def "b" (prepend references = </L{level + 1}>) {{}}
+}}"""
+    for level in range(40)
+)
+
+
+@pytest.mark.parametrize(
+    "row_idx,usd,reason",
+    [
+        (30, USD_CLIPS, "timed out"),
+        (31, USD_REFERENCES, "timed out|stopped with exit code"),
+        (32, "#usda 1.0", "ValueError: The USD file doesn't contain any visible mesh."),
+        (33, "not a usd file", "ErrorException"),
+    ],
+    ids=["clips", "references", "empty", "invalid"],
+)
+def test_usd_renderer_failure_and_recovery(
+    row_idx: int,
+    usd: str,
+    reason: str,
+    storage_client_with_url_preparator: StorageClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A stuck renderer affects one cell. Cached cells still work and later cells get a fresh process."""
+    """A file that hangs, exhausts the memory or cannot be rendered only affects its cell."""
     ensure_mesh_rendering()
     storage = storage_client_with_url_preparator
-    cell = {"path": "tower.usda", "bytes": USD_TOWER.encode()}
-    first = get_mesh_cell_value(cell, storage, 20)
-    assert first is not None
+    monkeypatch.setattr(usd_renderer, "USD_RENDER_TIMEOUT", 3)
+    usd_renderer._close_renderer()
+    tower = {"path": "tower.usda", "bytes": USD_TOWER.encode()}
+    assert_output_has_valid_files(get_mesh_cell_value(tower, storage, 20), storage)
     renderer = usd_renderer._renderer
     assert renderer is not None
-    assert get_mesh_cell_value(cell, storage, 21) is not None
-    assert renderer is usd_renderer._renderer
-    with monkeypatch.context() as patcher:
-        patcher.setattr(storage, "overwrite", False)
-        patcher.setattr(usd_renderer, "USD_RENDER_TIMEOUT", 0.2)
-        renderer.process.send_signal(signal.SIGSTOP)
-        try:
-            assert get_mesh_cell_value(cell, storage, 20) == first
-            assert get_mesh_cell_value(cell, storage, 22) is None
-            assert renderer.process.returncode == -signal.SIGKILL
-        finally:
-            if renderer.process.poll() is None:
-                renderer.process.send_signal(signal.SIGCONT)
-    recovered = get_mesh_cell_value(cell, storage, 22)
-    assert_output_has_valid_files(recovered, storage)
-    assert usd_renderer._renderer is not renderer
+    get_mesh_cell_value(tower, storage, 21)
+    assert usd_renderer._renderer is renderer, "the process is reused"
+
+    value = get_mesh_cell_value({"path": "file.usda", "bytes": usd.encode()}, storage, row_idx)
+    assert_mesh_has_placeholder(value, storage, row_idx)
+    assert re.search(reason, caplog.text)
+    assert renderer.process.returncode is not None
+
+    value = get_mesh_cell_value(tower, storage, row_idx)
+    assert value["thumbnail"]["src"].endswith("/mesh.usda.png")
 
 
 def test_usd_mesh_batching(tmp_path: Path) -> None:
@@ -681,51 +720,15 @@ def test_usd_mesh_batching(tmp_path: Path) -> None:
 
 
 def test_get_mesh_cell_value_with_usd_bytes_composing_a_local_file(
-    tmp_path: Path, storage_client_with_url_preparator: StorageClient
+    tmp_path: Path, storage_client_with_url_preparator: StorageClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     """USD resolves the paths of the composed files on the local disk: the files out of the cell are refused."""
     local_file = tmp_path / "secret.usda"
     local_file.write_text(USD_TOWER)
     usd = f"#usda 1.0\n( subLayers = [@{local_file}@] )"
-    cell = {"path": "scene.usda", "bytes": usd.encode()}
-    assert get_mesh_cell_value(cell, storage_client_with_url_preparator) is None
-
-
-@pytest.mark.parametrize("attack", ["references", "variants", "sublayer", "clips"])
-def test_load_usd_scene_refuses_what_composes_too_much(attack: str, tmp_path: Path) -> None:
-    """A few kilobytes can compose billions of prims, or clip files: they're refused before composing the stage."""
-    path = tmp_path / "attack.usda"
-    if attack == "clips":
-        path.write_text("""#usda 1.0
-def Xform "root" (clips = {
-    dictionary default = {
-        string templateAssetPath = "./clip.#.usda"
-        double templateStartTime = 0
-        double templateEndTime = 1000000000
-        double templateStride = 1
-    }
-}) {}
-""")
-    else:
-        # Each level references the next twice, directly, in a variant or from a sublayer.
-        specs = []
-        kind = "over" if attack == "sublayer" else "def"
-        variant = '(variants = { string v = "x" }; prepend variantSets = "v")' if attack == "variants" else ""
-        for level in range(40):
-            children = "\n".join(f'def "{name}" (prepend references = </L{level + 1}>) {{}}' for name in ("a", "b"))
-            if attack == "variants":
-                children = f'variantSet "v" = {{ "x" {{\n{children}\n}} }}'
-            specs.append(f'{kind} "L{level}" {variant} {{\n{children}\n}}')
-        content = "#usda 1.0\n" + "\n".join(specs)
-        if attack == "sublayer":
-            (tmp_path / "overs.usda").write_text(content)
-            prims = "\n".join(f'def "L{level}" {{}}' for level in range(41))
-            content = f"#usda 1.0\n( subLayers = [@./overs.usda@] )\n{prims}"
-        else:
-            content += '\ndef Mesh "L40" {}'
-        path.write_text(content)
-    with pytest.raises(ValueError, match="composes more than|value clips"):
-        load_usd_scene(str(path), local_dir=str(tmp_path))
+    value = get_mesh_cell_value({"path": "scene.usda", "bytes": usd.encode()}, storage_client_with_url_preparator, 23)
+    assert_mesh_has_placeholder(value, storage_client_with_url_preparator, 23)
+    assert "composes a file out of the dataset" in caplog.text
 
 
 def test_load_usd_scene_shares_the_meshes_of_instances(tmp_path: Path) -> None:
@@ -753,7 +756,7 @@ def test_usd_refuses_invalid_root_before_download(root_path: str) -> None:
     fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
         "dataset", MESH_DATASET, DEFAULT_REVISION, root_path
     )
-    with pytest.raises(usd_renderer.UsdRenderError, match="invalid path"):
+    with pytest.raises(MeshRenderError, match="invalid path"):
         usd_renderer.render_usd(f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/{root_path}", fs, 10_000)
     fs.get_file.assert_not_called()
 
@@ -786,7 +789,8 @@ def Xform "asset" (prepend payload = @./payloads/geometry.usd@) {}
         fs.get_file.side_effect = lambda url, dest: Path(dest).write_bytes(files[url])
         cell = {"path": path, "bytes": None}
         with patch("libcommon.viewer_utils.features.MESH_MAX_FILE_SIZE", len(root)):
-            assert get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6) is None
+            value = get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6)
+        assert value["thumbnail"]["src"] == f"{ASSETS_BASE_URL}/{asset_path}/mesh.usda.placeholder.png"
         fs.get_file.assert_called_once()
         value = get_mesh_cell_value(cell, storage_client_with_url_preparator, row_idx=6)
     assert value["src"] == f"{CI_HUB_ENDPOINT}/datasets/{MESH_DATASET}/resolve/{DEFAULT_REVISION}/assets/tower.usda"

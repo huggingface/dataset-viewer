@@ -55,7 +55,7 @@ from libcommon.viewer_utils.asset import (
     create_video_file,
     render_mesh,
 )
-from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, UsdRenderError, render_usd
+from libcommon.viewer_utils.usd_renderer import USD_FILE_TYPES, render_usd
 
 if TYPE_CHECKING:
     import trimesh
@@ -616,7 +616,8 @@ def mesh(
       mesh bytes above.
 
     The thumbnail of a USD file of the Hub is rendered with the USD files it composes in the dataset (e.g
-    the payloads of a SimReady asset): the viewer fetches them as well.
+    the payloads of a SimReady asset): the viewer fetches them as well. If it cannot be rendered, the
+    thumbnail is a placeholder, and the cell still has the URL of the file.
 
     It raises a ValueError if the bytes cannot be decoded, or if the path points elsewhere than in the
     dataset. Like the other media cells, a local path is skipped: the file is on the machine of the
@@ -788,23 +789,19 @@ def get_cell_value(
             json_path=json_path,
         )
     elif isinstance(fieldType, Mesh):
-        try:
-            return mesh(
-                dataset=dataset,
-                revision=revision,
-                config=config,
-                split=split,
-                row_idx=row_idx,
-                value=cell,
-                featureName=featureName,
-                storage_client=storage_client,
-                hf_endpoint=hf_endpoint,
-                hf_token=hf_token,
-                json_path=json_path,
-            )
-        except UsdRenderError as err:
-            logging.warning("Skipping USD thumbnail for %s row %s: %s", dataset, row_idx, err)
-            return None
+        return mesh(
+            dataset=dataset,
+            revision=revision,
+            config=config,
+            split=split,
+            row_idx=row_idx,
+            value=cell,
+            featureName=featureName,
+            storage_client=storage_client,
+            hf_endpoint=hf_endpoint,
+            hf_token=hf_token,
+            json_path=json_path,
+        )
     elif isinstance(fieldType, Json):
         try:
             return fieldType.decode_example(cell)
