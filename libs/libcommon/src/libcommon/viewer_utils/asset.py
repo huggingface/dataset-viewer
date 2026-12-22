@@ -7,9 +7,11 @@ import gc
 import logging
 import os
 import threading
+import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
 from functools import cache
 from io import BufferedReader, BytesIO
 from tempfile import NamedTemporaryFile
@@ -996,6 +998,7 @@ def _render_trimesh_scene_to_png(
     )
     points_ratio = min(1.0, MESH_THUMBNAIL_MAX_POINTS / max(total_points, 1))
     geometries: dict[Hashable, Any] = {}
+    color_textures: dict[int, Any] = {}
     for name, geom in trimesh_scene.geometry.items():
         try:
             if isinstance(geom, trimesh.PointCloud):
@@ -1012,6 +1015,10 @@ def _render_trimesh_scene_to_png(
                     material = mesh.primitives[0].material
                     _apply_normal_scale(material, getattr(visual.material, "normal_scale", 1))
                     _apply_occlusion_strength(material, getattr(visual.material, "occlusion_strength", 1))
+                    if material.baseColorTexture is not None:
+                        # Load an image once: hundreds of geometries can share it, at 5 MB per copy.
+                        image = getattr(visual.material, "baseColorTexture", None) or visual.material.image
+                        material.baseColorTexture = color_textures.setdefault(id(image), material.baseColorTexture)
                 geometries[name] = mesh
         except MemoryError:
             # without its largest geometry, the thumbnail would show another object than the one of the file
@@ -1141,6 +1148,19 @@ def _placeholder_thumbnail() -> bytes:
     return buffer.getvalue()
 
 
+@contextmanager
+def _mesh_render_turn(deadline: Optional[float]) -> Iterator[None]:
+    """Wait for the turn to render a mesh (see MESH_RENDER_LOCK), until the deadline."""
+    # -1 waits without a limit
+    timeout = -1 if deadline is None else max(deadline - time.monotonic(), 0)
+    if timeout == 0 or not MESH_RENDER_LOCK.acquire(timeout=timeout):
+        raise MeshRenderError("no time left to render it in this request")
+    try:
+        yield
+    finally:
+        MESH_RENDER_LOCK.release()
+
+
 def create_mesh_thumbnail(
     dataset: str,
     revision: str,
@@ -1151,14 +1171,16 @@ def create_mesh_thumbnail(
     filename: str,
     render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
+    mesh_render_deadline: Optional[float] = None,
 ) -> ImageSource:
     """Render a 3D scene to a PNG image, and store it on the assets storage.
 
     The image is not resized to a thumbnail size: it's rendered at the requested size, so that the
     edges stay sharp. The scene is loaded only if the thumbnail is not stored yet.
 
-    If the renderer raises a MeshRenderError, the image is a placeholder: the cell still has the URL of
-    its 3D file. Its name is different, so the next request tries to render the thumbnail again.
+    If the renderer raises a MeshRenderError, or if the render cannot start before the deadline (a value of
+    time.monotonic()), the image is a placeholder: the cell still has the URL of its 3D file. Its name is
+    different, so the next request tries to render the thumbnail again.
     """
 
     def get_object_path(thumbnail_filename: str) -> str:
@@ -1176,7 +1198,7 @@ def create_mesh_thumbnail(
     thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
         try:
-            with MESH_RENDER_LOCK:
+            with _mesh_render_turn(mesh_render_deadline):
                 thumbnail = render_thumbnail()
         except MeshRenderError as err:
             logger.warning(f"No thumbnail for the mesh of {dataset}, {config}, {split}, row {row_idx}: {err}")
@@ -1203,6 +1225,7 @@ def create_mesh_file(
     mesh_bytes: bytes,
     render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
+    mesh_render_deadline: Optional[float] = None,
 ) -> MeshSource:
     """Store a mesh cell on the assets storage: the mesh file, and a rendered thumbnail of it.
 
@@ -1232,6 +1255,7 @@ def create_mesh_file(
         filename=filename,
         render_thumbnail=render_thumbnail,
         storage_client=storage_client,
+        mesh_render_deadline=mesh_render_deadline,
     )
 
     return MeshSource(

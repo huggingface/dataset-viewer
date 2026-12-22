@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import time
 import zipfile
 from collections.abc import Mapping
 from io import BytesIO
@@ -291,6 +292,7 @@ def get_mesh_cell_value(
     storage_client: StorageClient,
     row_idx: int = DEFAULT_ROW_IDX,
     hf_token: Optional[str] = None,
+    mesh_render_deadline: Optional[float] = None,
 ) -> Any:
     """Prepare a cell of a Mesh column, like the first-rows endpoint does."""
     return get_cell_value(
@@ -305,6 +307,7 @@ def get_mesh_cell_value(
         storage_client=storage_client,
         hf_endpoint=CI_HUB_ENDPOINT,
         hf_token=hf_token,
+        mesh_render_deadline=mesh_render_deadline,
     )
 
 
@@ -697,6 +700,52 @@ def test_usd_renderer_failure_and_recovery(
 
     value = get_mesh_cell_value(tower, storage, row_idx)
     assert value["thumbnail"]["src"].endswith("/mesh.usda.png")
+
+
+def test_usd_is_rendered_again_if_a_reused_renderer_crashes(
+    storage_client_with_url_preparator: StorageClient,
+) -> None:
+    """A renderer which has rendered other cells may miss memory: only a new one tells if the cell can be rendered."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+    tower = {"path": "tower.usda", "bytes": USD_TOWER.encode()}
+    request, crashes = usd_renderer._Renderer.request, 0
+
+    def crash(renderer: Any, *args: Any) -> bytes:
+        nonlocal crashes
+        if crashes < max_crashes:
+            crashes += 1
+            renderer.process.kill()
+            renderer.process.wait()
+        return request(renderer, *args)
+
+    usd_renderer._close_renderer()
+    get_mesh_cell_value(tower, storage, 50)
+    with patch.object(usd_renderer._Renderer, "request", crash):
+        max_crashes = 1
+        value = get_mesh_cell_value(tower, storage, 51)
+        assert value["thumbnail"]["src"].endswith("/mesh.usda.png")
+        max_crashes, crashes = 10, 0
+        assert_mesh_has_placeholder(get_mesh_cell_value(tower, storage, 52), storage, 52)
+        assert crashes == 2, "it's rendered again only once"
+        assert_mesh_has_placeholder(get_mesh_cell_value(tower, storage, 53), storage, 53)
+        assert crashes == 3, "the renderer was already a new one"
+
+
+def test_mesh_render_deadline(storage_client_with_url_preparator: StorageClient) -> None:
+    """A thumbnail which cannot start to render before the deadline is a placeholder, until the next request."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+    tower = {"path": "tower.usda", "bytes": USD_TOWER.encode()}
+    assert_mesh_has_placeholder(get_mesh_cell_value(tower, storage, 54, mesh_render_deadline=0), storage, 54)
+    with MESH_RENDER_LOCK:
+        value = get_mesh_cell_value(tower, storage, 54, mesh_render_deadline=time.monotonic() + 0.1)
+        assert_mesh_has_placeholder(value, storage, 54)
+    value = get_mesh_cell_value(tower, storage, 54, mesh_render_deadline=time.monotonic() + 60)
+    assert value["thumbnail"]["src"].endswith("/mesh.usda.png")
+    # the thumbnail is stored: it doesn't need time
+    with patch.object(storage, "overwrite", False):
+        assert get_mesh_cell_value(tower, storage, 54, mesh_render_deadline=0) == value
 
 
 def test_usd_mesh_batching(tmp_path: Path) -> None:

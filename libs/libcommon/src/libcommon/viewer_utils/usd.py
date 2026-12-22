@@ -388,7 +388,7 @@ def _serve_cell(connection: Connection, timeout: float) -> None:
 
 if __name__ == "__main__":
     # Bound what a tiny file can expand to: compressed arrays, references that double at each level, value clips...
-    limit = 3 * 1024**3
+    limit = 4 * 1024**3
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with Connection(int(sys.argv[1])) as connection:

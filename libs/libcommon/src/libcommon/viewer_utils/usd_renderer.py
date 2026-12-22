@@ -39,6 +39,10 @@ USD_MAX_RESPONSE_BYTES = 2 * 1024**2
 RESPONSE_OK, RESPONSE_ERROR = b"0", b"1"
 
 
+class _RendererCrashError(MeshRenderError):
+    """The renderer had not enough memory, or stopped for another reason than the time budget."""
+
+
 class _Renderer:
     def __init__(self) -> None:
         # Start a fresh interpreter: forking a threaded API process can deadlock native libraries.
@@ -76,10 +80,12 @@ class _Renderer:
             response = self.connection.recv_bytes(USD_MAX_RESPONSE_BYTES)
         except (EOFError, OSError) as err:
             exit_code = self.process.wait()
-            reason = "timed out" if exit_code == -signal.SIGALRM else f"stopped with exit code {exit_code}"
-            raise MeshRenderError(f"The USD renderer {reason}.") from err
+            if exit_code == -signal.SIGALRM:
+                raise MeshRenderError("The USD renderer timed out.") from err
+            raise _RendererCrashError(f"The USD renderer stopped with exit code {exit_code}.") from err
         if not response.startswith(RESPONSE_OK):
-            raise MeshRenderError(response[1:].decode(errors="replace"))
+            reason = response[1:].decode(errors="replace")
+            raise (_RendererCrashError if reason.startswith(("MemoryError", "GLError")) else MeshRenderError)(reason)
         return response[1:]
 
     def request_paths(self, command: str, path: Path, local_dir: str) -> list[str]:
@@ -107,6 +113,18 @@ def _close_renderer() -> None:
 
 def render_usd(path: str, source: bytes | HfFileSystem, max_total_size: int) -> bytes:
     """Render a single cell. Only layer discovery and rendering count towards its time budget."""
+    is_reused = _renderer is not None and _renderer.renders > 0
+    try:
+        return _render_cell(path, source, max_total_size)
+    except _RendererCrashError:
+        # The memory that the previous cells left in the renderer can be what this one needs.
+        if not is_reused:
+            raise
+        logging.info("Rendering %s again, in a new process", path, exc_info=True)
+        return _render_cell(path, source, max_total_size)
+
+
+def _render_cell(path: str, source: bytes | HfFileSystem, max_total_size: int) -> bytes:
     global _renderer
     if _renderer is None or _renderer.process.poll() is not None:
         _close_renderer()

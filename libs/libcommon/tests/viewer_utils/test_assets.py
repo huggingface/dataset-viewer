@@ -556,6 +556,24 @@ def test_render_trimesh_scene_to_png_shrinks_large_textures() -> None:
     assert red > 2 * max(green, blue), "the box is red, the color of its texture"
 
 
+def test_render_mesh_loads_a_shared_texture_once() -> None:
+    """The geometries of a scene can share an image: a copy for each of them would exhaust the memory."""
+    ensure_mesh_rendering()
+    from pyrender.texture import Texture
+
+    scene = trimesh.Scene()
+    images = [PILImage.new("RGB", (4, 4), color) for color in ("red", "blue")]
+    for index, image in enumerate([images[0], images[1], images[0], images[0]]):
+        box = trimesh.creation.box(bounds=[[2 * index, 0, 0], [2 * index + 1, 1, 1]])
+        material = trimesh.visual.material.PBRMaterial(baseColorTexture=image)  # type: ignore[no-untyped-call]
+        uv = np.zeros((len(box.vertices), 2))
+        box.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)  # type: ignore[no-untyped-call]
+        scene.add_geometry(box)
+    with patch.object(Texture, "_add_to_context", autospec=True, side_effect=Texture._add_to_context) as load:
+        render_mesh(lambda: scene)
+    assert len([call for call in load.call_args_list if call.args[0].source is not None]) == 2
+
+
 def test_render_trimesh_scene_to_png_texture_without_texture_coordinates() -> None:
     """A mesh with a texture but no texture coordinates is drawn with the color of its material."""
     ensure_mesh_rendering()

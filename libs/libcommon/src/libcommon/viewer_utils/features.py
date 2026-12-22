@@ -604,6 +604,7 @@ def mesh(
     hf_endpoint: str,
     hf_token: Optional[str],
     json_path: Optional[list[Union[str, int]]] = None,
+    mesh_render_deadline: Optional[float] = None,
 ) -> Optional[MeshSource]:
     """Prepare a mesh cell: a rendered thumbnail, and a URL to fetch the 3D file.
 
@@ -658,6 +659,7 @@ def mesh(
             mesh_bytes=mesh_bytes,
             render_thumbnail=render_bytes,
             storage_client=storage_client,
+            mesh_render_deadline=mesh_render_deadline,
         )
 
     if isinstance(value, dict) and isinstance(value.get("path"), str):
@@ -693,6 +695,7 @@ def mesh(
             filename=f"{filename}.{file_type}",
             render_thumbnail=render_file,
             storage_client=storage_client,
+            mesh_render_deadline=mesh_render_deadline,
         )
         return MeshSource(
             src=hf_to_https_url(path, hf_endpoint),
@@ -713,6 +716,7 @@ def mesh(
         mesh_bytes=scene.export(file_type="glb"),  # type: ignore
         render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client,
+        mesh_render_deadline=mesh_render_deadline,
     )
 
 
@@ -729,7 +733,13 @@ def get_cell_value(
     hf_endpoint: str,
     hf_token: Optional[str],
     json_path: Optional[list[Union[str, int]]] = None,
+    mesh_render_deadline: Optional[float] = None,
 ) -> Any:
+    """Prepare a cell for the viewer.
+
+    The thumbnails of the 3D files which cannot start to render before `mesh_render_deadline`, a value of
+    time.monotonic(), are placeholders.
+    """
     # always allow None values in the cells
     if cell is None:
         return cell
@@ -801,6 +811,7 @@ def get_cell_value(
             hf_endpoint=hf_endpoint,
             hf_token=hf_token,
             json_path=json_path,
+            mesh_render_deadline=mesh_render_deadline,
         )
     elif isinstance(fieldType, Json):
         try:
@@ -827,6 +838,7 @@ def get_cell_value(
                 hf_endpoint=hf_endpoint,
                 hf_token=hf_token,
                 json_path=json_path + [idx] if json_path else [idx],
+                mesh_render_deadline=mesh_render_deadline,
             )
             for (idx, subCell) in enumerate(cell)
         ]
@@ -848,6 +860,7 @@ def get_cell_value(
                 hf_endpoint=hf_endpoint,
                 hf_token=hf_token,
                 json_path=json_path + [idx] if json_path else [idx],
+                mesh_render_deadline=mesh_render_deadline,
             )
             for (idx, subCell) in enumerate(cell)
         ]
@@ -870,6 +883,7 @@ def get_cell_value(
                 hf_endpoint=hf_endpoint,
                 hf_token=hf_token,
                 json_path=json_path + [idx] if json_path else [idx],
+                mesh_render_deadline=mesh_render_deadline,
             )
             for (idx, subCell) in enumerate(cell)
         ]
@@ -891,6 +905,7 @@ def get_cell_value(
                 hf_endpoint=hf_endpoint,
                 hf_token=hf_token,
                 json_path=json_path + [key] if json_path else [key],
+                mesh_render_deadline=mesh_render_deadline,
             )
             for (key, subCell) in cell.items()
             # the parquet files can have more struct fields than the features: they have no type to render them with
