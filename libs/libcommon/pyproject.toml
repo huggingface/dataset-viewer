@@ -122,6 +122,7 @@ module = [
     "pyrender.*",
     # usd-core (used to read the USD files) doesn't ship type information
     "pxr.*",
+    "scipy.*",
     "libviewer.*"
 ]
 ignore_missing_imports = true

@@ -47,7 +47,7 @@ from libcommon.viewer_utils.features import (
     infer_audio_file_extension,
     to_features_list,
 )
-from libcommon.viewer_utils.usd import load_usd_scene
+from libcommon.viewer_utils.usd import _add_textures, _missing_textures, load_usd_scene
 
 from ..constants import (
     ASSETS_BASE_URL,
@@ -759,6 +759,137 @@ def test_usd_refuses_invalid_root_before_download(root_path: str) -> None:
     with pytest.raises(MeshRenderError, match="invalid path"):
         usd_renderer.render_usd(f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/{root_path}", fs, 10_000)
     fs.get_file.assert_not_called()
+
+
+# Two squares side by side, facing the camera, with a texture that is scaled by 2 and moved by (1, 0). The display
+# color is not the one of the object: it must not be used, even without the texture.
+USD_PICTURE = """#usda 1.0
+def Mesh "picture" (prepend apiSchemas = ["MaterialBindingAPI"]) {{
+    int[] faceVertexCounts = [4, 4]
+    int[] faceVertexIndices = [0, 1, 4, 3, 1, 2, 5, 4]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0)]
+    texCoord2f[] primvars:map = [(0, 0), (0.5, 0), (1, 0), (0, 0.5), (0.5, 0.5), (1, 0.5)] (interpolation = "vertex")
+    color3f[] primvars:displayColor = [(1, 0, 1)]
+    rel material:binding = </Picture>
+}}
+def Material "Picture" {{
+    token outputs:surface.connect = </Picture/Surface.outputs:surface>
+    def Shader "Surface" {{
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Picture/Color.outputs:rgb>
+        token outputs:surface
+    }}
+    def Shader "Color" {{
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @{texture}@
+        float2 inputs:st.connect = </Picture/Transform.outputs:result>
+        float3 outputs:rgb
+    }}
+    def Shader "Transform" {{
+        uniform token info:id = "UsdTransform2d"
+        float2 inputs:in.connect = </Picture/Coordinates.outputs:result>
+        float2 inputs:scale = (2, 2)
+        float2 inputs:translation = (1, 0)
+        float2 outputs:result
+    }}
+    def Shader "Coordinates" {{
+        uniform token info:id = "UsdPrimvarReader_float2"
+        string inputs:varname = "map"
+        float2 outputs:result
+    }}
+}}
+"""
+
+
+def write_texture(path: Path, color: tuple[int, int, int]) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # the image is transparent, but the material is opaque
+    Image.new("RGBA", (4, 4), (*color, 0)).save(path)
+    return path.read_bytes()
+
+
+def test_load_usd_scene_with_udim_texture(tmp_path: Path) -> None:
+    """Each square is in its own tile of the texture, and has the matching file and coordinates."""
+    path = tmp_path / "layers" / "picture.usda"
+    write_texture(tmp_path / "textures" / "color.1002.png", (255, 0, 0))
+    path.parent.mkdir()
+    path.write_text(USD_PICTURE.format(texture="../textures/color.<UDIM>.png"))
+    scene = load_usd_scene(str(path), str(tmp_path))
+    assert _missing_textures(scene, str(tmp_path)) == ["textures/color.1003.png"]
+    write_texture(tmp_path / "textures" / "color.1003.png", (0, 0, 255))
+    _add_textures(scene, str(tmp_path))
+    colors = {}
+    for mesh in scene.geometry.values():
+        image = mesh.visual.material.baseColorTexture
+        assert image.mode == "RGB"
+        colors[image.getpixel((0, 0))] = mesh.bounds[:, 0].tolist()
+        np.testing.assert_allclose(mesh.visual.uv, mesh.vertices[:, :2] - [mesh.bounds[0, 0], 0])
+    assert colors == {(255, 0, 0): [0, 1], (0, 0, 255): [1, 2]}
+
+
+@pytest.mark.parametrize("texture", ["{local_file}", "../outside.png", "missing.png", "invalid.png"])
+def test_usd_texture_that_cannot_be_read(texture: str, tmp_path: Path) -> None:
+    """The material is a neutral gray. The files out of the dataset are not read."""
+    local_dir = tmp_path / "dataset"
+    local_dir.mkdir()
+    write_texture(tmp_path / "outside.png", (255, 0, 0))
+    (local_dir / "invalid.png").write_text("not an image")
+    path = local_dir / "picture.usda"
+    path.write_text(USD_PICTURE.format(texture=texture.format(local_file=tmp_path / "outside.png")))
+    (mesh,) = _add_textures(load_usd_scene(str(path), str(local_dir)), str(local_dir)).geometry.values()
+    material = mesh.visual.material
+    assert material.baseColorTexture is None
+    assert material.baseColorFactor[0] == material.baseColorFactor[1] == material.baseColorFactor[2] < 128
+
+
+def test_get_mesh_cell_value_with_usdz_texture(
+    tmp_path: Path, storage_client_with_url_preparator: StorageClient
+) -> None:
+    ensure_mesh_rendering()
+    write_texture(tmp_path / "color.png", (0, 255, 0))
+    (tmp_path / "picture.usda").write_text(USD_PICTURE.format(texture="color.png"))
+    package = tmp_path / "picture.usdz"
+    assert UsdUtils.CreateNewUsdzPackage(str(tmp_path / "picture.usda"), str(package))
+    cell = {"path": "picture.usdz", "bytes": package.read_bytes()}
+    pixels = thumbnail_pixels(
+        get_mesh_cell_value(cell, storage_client_with_url_preparator, 40), storage_client_with_url_preparator
+    )
+    drawn = pixels[pixels[:, :, 3] > 220]
+    assert len(drawn), "the object is opaque"
+    assert (drawn[:, 1] > 2 * drawn[:, [0, 2]].max(axis=1)).all(), "the object is green"
+
+
+def test_get_mesh_cell_value_with_usd_hf_path_and_texture(
+    tmp_path: Path, storage_client_with_url_preparator: StorageClient
+) -> None:
+    """The texture is downloaded from the dataset, unless it's too large."""
+    ensure_mesh_rendering()
+    storage = storage_client_with_url_preparator
+    prefix = f"hf://datasets/{MESH_DATASET}@{DEFAULT_REVISION}/"
+    files = {
+        prefix + "assets/picture.usda": USD_PICTURE.format(texture="../textures/color.png").encode(),
+        prefix + "textures/color.png": write_texture(tmp_path / "color.png", (0, 255, 0)),
+    }
+
+    def render(row_idx: int) -> np.ndarray:
+        cell = {"path": prefix + "assets/picture.usda", "bytes": None}
+        pixels = thumbnail_pixels(get_mesh_cell_value(cell, storage, row_idx), storage)
+        return np.asarray(pixels[pixels[:, :, 3] > 220, :3].mean(axis=0))
+
+    with patch("libcommon.viewer_utils.features.HfFileSystem") as hub:
+        fs = hub.return_value
+        fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+            "dataset", MESH_DATASET, DEFAULT_REVISION, "assets/picture.usda"
+        )
+        fs.size.side_effect = lambda url: len(files[url])
+        fs.get_file.side_effect = lambda url, dest: Path(dest).write_bytes(files[url])
+        red, green, blue = render(41)
+        assert green > 2 * max(red, blue)
+        assert fs.get_file.call_count == 2
+        with patch.object(usd_renderer, "USD_MAX_TEXTURES_SIZE", 1):
+            red, green, blue = render(42)
+        assert max(red, green, blue) - min(red, green, blue) < 2, "the object is gray"
+        assert fs.get_file.call_count == 3
 
 
 def test_get_mesh_cell_value_with_usd_hf_path_and_composed_files(

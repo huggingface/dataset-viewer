@@ -29,6 +29,7 @@ from libcommon.viewer_utils.asset import (
     _patch_pyrender_texture_formatting,
     _render_trimesh_scene_to_png,
     _robust_format_texture_source,
+    _shade_creases,
     create_audio_file,
     create_image_file,
     create_mesh_file,
@@ -454,6 +455,19 @@ def test_create_mesh_thumbnail_skips_unsupported_geometry(
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
     assert float((pixels[:, :, 3] > 0).mean()) > 0.01, "the mesh of the scene is still rendered"
+
+
+def test_shade_creases() -> None:
+    """Only the crease between two slopes is darkened: not the slopes, nor the ridge, nor the edges of the object."""
+    x = np.abs(np.arange(200) - 100.0)
+    background = np.full((200, 40), np.inf)
+    ridge, crease = (np.hstack([background, np.tile(depth, (200, 1)), background]) for depth in (x, 200 - x))
+    color = np.full((200, 280, 4), 200, dtype=np.uint8)
+    np.testing.assert_array_equal(_shade_creases(color, ridge, pixel_size=1, strength=0.5), color)
+    shaded = _shade_creases(color, crease, pixel_size=1, strength=0.5)
+    assert (shaded[20:-20, 138:142, :3] < 170).all()
+    np.testing.assert_array_equal(shaded[:, :110], color[:, :110])
+    np.testing.assert_array_equal(shaded[:, :, 3], color[:, :, 3])
 
 
 def test_render_mesh_fails_when_a_geometry_exhausts_the_memory() -> None:
