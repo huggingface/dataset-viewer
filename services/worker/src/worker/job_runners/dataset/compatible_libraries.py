@@ -392,6 +392,22 @@ splits = {splits}
 df = {function}("hf://datasets/{dataset}/" + splits["{first_split}"]{args})"""
 
 
+# pl.read_json doesn't support hf:// paths, but it accepts file objects
+POLARS_READ_JSON_CODE = """import polars as pl
+from huggingface_hub import HfFileSystem
+{comment}
+fs = HfFileSystem()
+df = pl.read_json(fs.open("hf://datasets/{dataset}/{pattern}"))"""
+
+
+POLARS_READ_JSON_CODE_SPLITS = """import polars as pl
+from huggingface_hub import HfFileSystem
+{comment}
+splits = {splits}
+fs = HfFileSystem()
+df = pl.read_json(fs.open("hf://datasets/{dataset}/" + splits["{first_split}"]))"""
+
+
 WEBDATASET_CODE = """import webdataset as wds
 from huggingface_hub import HfFileSystem, get_token, hf_hub_url
 {comment}
@@ -581,18 +597,21 @@ def get_compatible_libraries_for_json(
             continue
         if ".jsonl" in first_file or HfFileSystem(token=hf_token).open(first_file, "r").read(1) != "[":
             function = "pl.read_ndjson"
+            code, code_splits = POLARS_CODE, POLARS_CODE_SPLITS
+        else:
+            code, code_splits = POLARS_READ_JSON_CODE, POLARS_READ_JSON_CODE_SPLITS
         if len(loading_code["arguments"]["splits"]) == 1:
             pattern = next(iter(loading_code["arguments"]["splits"].values()))
-            loading_code["code"] = DASK_CODE.format(
-                function=function,
+            loading_code["code"] = code.format(
+                function="pl.read_ndjson",
                 dataset=dataset,
                 pattern=pattern,
                 args="",
                 comment=comment,
             )
         else:
-            loading_code["code"] = DASK_CODE_SPLITS.format(
-                function=function,
+            loading_code["code"] = code_splits.format(
+                function="pl.read_ndjson",
                 dataset=dataset,
                 splits=loading_code["arguments"]["splits"],
                 first_split=next(iter(loading_code["arguments"]["splits"])),
