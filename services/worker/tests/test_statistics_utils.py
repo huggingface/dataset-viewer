@@ -309,6 +309,73 @@ def test_class_label_statistics_with_null_byte_names() -> None:
     assert computed["frequencies"] == {"a\ufffdb": 2, "c": 1}
 
 
+NO_ROWS_NUMERICAL_STATISTICS = {
+    "nan_count": 0,
+    "nan_proportion": 0.0,
+    "min": None,
+    "max": None,
+    "mean": None,
+    "median": None,
+    "std": None,
+    "histogram": None,
+}
+
+
+@pytest.mark.parametrize(
+    "column,dtype,expected_type,expected_statistics",
+    [
+        (
+            StringColumn(feature_name="col"),
+            pl.String(),
+            ColumnType.STRING_LABEL,
+            {
+                "nan_count": 0,
+                "nan_proportion": 0.0,
+                "no_label_count": 0,
+                "no_label_proportion": 0.0,
+                "n_unique": 0,
+                "frequencies": {},
+            },
+        ),
+        (
+            ClassLabelColumn(feature_name="col", feature_dict={"_type": "ClassLabel", "names": ["a", "b"]}),
+            pl.Int64(),
+            ColumnType.CLASS_LABEL,
+            {
+                "nan_count": 0,
+                "nan_proportion": 0.0,
+                "no_label_count": 0,
+                "no_label_proportion": 0.0,
+                "n_unique": 2,
+                "frequencies": {"a": 0, "b": 0},
+            },
+        ),
+        (
+            BoolColumn(feature_name="col"),
+            pl.Boolean(),
+            ColumnType.BOOL,
+            {"nan_count": 0, "nan_proportion": 0.0, "frequencies": {}},
+        ),
+        (FloatColumn(feature_name="col"), pl.Float64(), ColumnType.FLOAT, NO_ROWS_NUMERICAL_STATISTICS),
+        (IntColumn(feature_name="col"), pl.Int64(), ColumnType.INT, NO_ROWS_NUMERICAL_STATISTICS),
+        (ListColumn(feature_name="col"), pl.List(pl.Int64()), ColumnType.LIST, NO_ROWS_NUMERICAL_STATISTICS),
+        (DatetimeColumn(feature_name="col"), pl.Datetime(), ColumnType.DATETIME, NO_ROWS_NUMERICAL_STATISTICS),
+    ],
+)
+def test_statistics_with_no_rows(
+    column: Union[StringColumn, ClassLabelColumn, BoolColumn, FloatColumn, IntColumn, ListColumn, DatetimeColumn],
+    dtype: pl.DataType,
+    expected_type: ColumnType,
+    expected_statistics: dict[str, Any],
+) -> None:
+    computed = column.compute_and_prepare_response(pl.DataFrame(schema={"col": dtype}))
+    assert computed == {
+        "column_name": "col",
+        "column_type": expected_type,
+        "column_statistics": expected_statistics,
+    }
+
+
 @pytest.mark.parametrize(
     "column_name",
     [

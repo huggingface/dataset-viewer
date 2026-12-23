@@ -278,7 +278,7 @@ def nan_count_proportion(data: pl.DataFrame, column_name: str, n_samples: int) -
 def all_nan_statistics_item(n_samples: int) -> NumericalStatisticsItem:
     return NumericalStatisticsItem(
         nan_count=n_samples,
-        nan_proportion=1.0,
+        nan_proportion=1.0 if n_samples > 0 else 0.0,
         min=None,
         max=None,
         mean=None,
@@ -485,9 +485,10 @@ class StringColumn(Column):
 
     @staticmethod
     def is_class(n_unique: int, n_samples: int) -> bool:
-        return (
+        # NUM_BINS is checked first to avoid dividing by zero when there are no rows
+        return n_unique <= NUM_BINS or (
             n_unique / n_samples <= MAX_PROPORTION_STRING_LABELS and n_unique <= MAX_NUM_STRING_LABELS
-        ) or n_unique <= NUM_BINS
+        )
 
     def is_datetime(self, data: pl.DataFrame) -> bool:
         """Check if first 100 non-null samples in a column match datetime format."""
@@ -854,8 +855,8 @@ class DatetimeColumn(Column):
         nan_count, nan_proportion = nan_count_proportion(data, self.name, len(data))
         if nan_count == len(data):  # all values are None
             return DatetimeStatisticsItem(
-                nan_count=len(data),
-                nan_proportion=1.0,
+                nan_count=nan_count,
+                nan_proportion=nan_proportion,
                 min=None,
                 max=None,
                 mean=None,
