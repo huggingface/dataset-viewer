@@ -382,7 +382,9 @@
           "rows",
           "num_rows_total",
           "num_rows_per_page",
-          "partial"
+          "partial",
+          "next_offset",
+          "slice_truncated"
         ],
         "properties": {
           "features": {
@@ -405,6 +407,14 @@
           },
           "partial": {
             "type": "boolean"
+          },
+          "next_offset": {
+            "type": "integer",
+            "description": "The offset of the first row that was not returned: ask it to get the next rows."
+          },
+          "slice_truncated": {
+            "type": "boolean",
+            "description": "True if the answer has fewer rows than the requested length, while there are more rows after them: the rest of the slice is at next_offset."
           }
         }
       },

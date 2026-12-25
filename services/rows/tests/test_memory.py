@@ -10,12 +10,11 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
-from datasets import Features, Value
 
 from rows import memory
 from rows.routes import rows
 
-from .test_rows_limits import endpoint, no_auth_check, request
+from .test_rows_limits import FakeRowsIndex, endpoint, no_auth_check, request
 
 
 def write_cgroup(tmp_path: Path, current: int, limit: str) -> None:
@@ -32,12 +31,9 @@ def cgroup(tmp_path: Path) -> Any:
         yield tmp_path
 
 
-class BigRowsIndex:
+class BigRowsIndex(FakeRowsIndex):
     """A query that keeps a table of 8 MB alive while the watchdog looks at the in-flight requests."""
 
-    revision = "revision"
-    features = Features({"a": Value("int64")})
-    partial = False
     num_rows_total = 1_000_000
 
     async def scan_size(self, offset: int, length: int) -> int:

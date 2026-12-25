@@ -26,6 +26,7 @@ from libapi.request import (
     get_request_parameter_length,
     get_request_parameter_offset,
 )
+from libapi.response import slice_pagination
 from libapi.utils import (
     Endpoint,
     get_json_api_error_response,
@@ -97,6 +98,7 @@ async def create_response(
     hf_endpoint: str,
     hf_token: Optional[str],
     offset: int,
+    length: int,
     features: Features,
     num_rows_total: int,
     partial: bool,
@@ -104,25 +106,31 @@ async def create_response(
     features_without_key = features.copy()
     features_without_key.pop(ROW_IDX_COLUMN, None)
     logging.info(f"create response for {dataset=} {config=} {split=}")
+    rows = await to_rows_list(
+        pa_table=pa_table,
+        dataset=dataset,
+        revision=revision,
+        config=config,
+        split=split,
+        storage_client=storage_client,
+        hf_endpoint=hf_endpoint,
+        hf_token=hf_token,
+        offset=offset,
+        features=features,
+        row_idx_column=ROW_IDX_COLUMN,
+    )
+    next_offset, slice_truncated = slice_pagination(
+        offset=offset, length=length, num_rows=len(rows), num_rows_total=num_rows_total
+    )
 
     return PaginatedResponse(
         features=to_features_list(features_without_key),
-        rows=await to_rows_list(
-            pa_table=pa_table,
-            dataset=dataset,
-            revision=revision,
-            config=config,
-            split=split,
-            storage_client=storage_client,
-            hf_endpoint=hf_endpoint,
-            hf_token=hf_token,
-            offset=offset,
-            features=features,
-            row_idx_column=ROW_IDX_COLUMN,
-        ),
+        rows=rows,
         num_rows_total=num_rows_total,
         num_rows_per_page=MAX_NUM_ROWS_PER_PAGE,
         partial=partial,
+        next_offset=next_offset,
+        slice_truncated=slice_truncated,
     )
 
 
@@ -262,6 +270,7 @@ def create_search_endpoint(
                         hf_endpoint=hf_endpoint,
                         hf_token=hf_token,
                         offset=offset,
+                        length=length,
                         features=features or Features.from_arrow_schema(pa_table.schema),
                         num_rows_total=num_rows_total,
                         partial=partial,
