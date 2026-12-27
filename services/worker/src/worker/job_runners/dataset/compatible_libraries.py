@@ -427,7 +427,7 @@ dataset = LeRobotDataset("{dataset}")"""
 
 
 HARBOR_CODE = """harbor run \\
-    --dataset hf://datasets/{dataset} \\
+    --repo https://huggingface.co/datasets/{dataset} \\
     --agent oracle"""
 
 
