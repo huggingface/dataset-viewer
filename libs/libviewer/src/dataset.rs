@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -8,12 +9,16 @@ use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
 use object_store_opendal::OpendalStore;
 use opendal::services::Huggingface;
-use opendal::Operator;
+use parquet::errors::ParquetError;
 use thiserror::Error;
 use tokio::task;
 use url::Url;
 
-use crate::parquet::{read_batch_stream, read_metadata, write_metadata};
+use crate::hub::hub_operator;
+use crate::parquet::{
+    read_batch_stream, read_metadata, scan_size, scan_size_exceeded, write_metadata,
+    ScanSizeExceeded,
+};
 use crate::IndexedFile;
 
 #[derive(Error, Debug)]
@@ -43,7 +48,37 @@ pub enum DatasetError {
     JoinError(#[from] tokio::task::JoinError),
 }
 
+impl DatasetError {
+    /// The parquet file itself cannot be read: its footer, a page header or a page is corrupt, or it
+    /// uses a feature the reader does not support. Retrying gives the same error.
+    ///
+    /// The parquet crate returns the errors of the store and of the scan size limit as
+    /// `ParquetError::External`, and the errors of decoding the fetched bytes as the other variants.
+    pub fn is_unreadable_parquet(&self) -> bool {
+        matches!(
+            self,
+            DatasetError::Parquet(
+                ParquetError::General(_)
+                    | ParquetError::NYI(_)
+                    | ParquetError::EOF(_)
+                    | ParquetError::ArrowError(_)
+                    | ParquetError::IndexOutOfBound(_, _)
+            )
+        )
+    }
+
+    pub fn is_scan_size_exceeded(&self) -> bool {
+        matches!(self, DatasetError::Parquet(ParquetError::External(err)) if err.is::<ScanSizeExceeded>())
+    }
+}
+
 type Result<T> = std::result::Result<T, DatasetError>;
+
+fn plan_size(plan: &[ParquetScan]) -> u64 {
+    plan.iter()
+        .map(|scan| scan_size(&scan.metadata, scan.offset, scan.limit))
+        .sum()
+}
 
 #[derive(Debug)]
 struct ParquetScan {
@@ -58,8 +93,9 @@ impl ParquetScan {
         &self,
         data_store: Arc<dyn ObjectStore>,
         scan_size_limit: u64,
+        arrow_bytes: Arc<AtomicU64>,
     ) -> Result<Vec<RecordBatch>> {
-        let stream = read_batch_stream(
+        let mut stream = std::pin::pin!(read_batch_stream(
             data_store,
             self.file.path.clone(),
             self.metadata.clone(),
@@ -67,8 +103,19 @@ impl ParquetScan {
             self.limit,
             scan_size_limit,
             self.file.size,
-        )?;
-        Ok(stream.try_collect::<Vec<_>>().await?)
+        )?);
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            // nested lists of structs and dictionary strings can decode to tens of times their parquet
+            // size, which no metadata tells: the decoded batches are counted as they arrive
+            let batch_bytes = batch.get_array_memory_size() as u64;
+            let total = arrow_bytes.fetch_add(batch_bytes, Ordering::Relaxed) + batch_bytes;
+            if total > scan_size_limit {
+                return Err(scan_size_exceeded(total, scan_size_limit).into());
+            }
+            batches.push(batch);
+        }
+        Ok(batches)
     }
 }
 
@@ -115,7 +162,7 @@ impl Dataset {
         if let Some(endpoint) = hf_endpoint {
             builder = builder.endpoint(endpoint);
         }
-        let operator = Operator::new(builder)?;
+        let operator = hub_operator(builder)?;
         let data_store = Arc::new(OpendalStore::new(operator));
 
         // Initialize the metadata store from the given URI, usually a local directory
@@ -244,6 +291,11 @@ impl Dataset {
         Ok(indexed_files)
     }
 
+    /// Returns the number of bytes a scan decodes, from the metadata only: see `scan_size`.
+    pub async fn scan_size(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {
+        Ok(plan_size(&self.plan(limit, offset).await?))
+    }
+
     pub async fn scan(
         &self,
         limit: Option<u64>,
@@ -256,6 +308,12 @@ impl Dataset {
         // 4. collect the record batches into a single vector
 
         let plan = self.plan(limit, offset).await?;
+        // each file is read in parallel with its own reader: the limit is checked on the whole scan
+        // before reading anything, or many files just under the limit add up to many times the limit
+        let num_bytes = plan_size(&plan);
+        if num_bytes > scan_size_limit {
+            return Err(scan_size_exceeded(num_bytes, scan_size_limit).into());
+        }
         let files_to_index = plan
             .iter()
             .filter_map(|scan| {
@@ -267,9 +325,12 @@ impl Dataset {
             })
             .collect();
 
+        // shared by the files of the scan, which are read in parallel
+        let arrow_bytes = Arc::new(AtomicU64::new(0));
         let tasks = plan.into_iter().map(|scan| {
             let data_store = self.data_store.clone();
-            task::spawn(async move { scan.execute(data_store, scan_size_limit).await })
+            let arrow_bytes = arrow_bytes.clone();
+            task::spawn(async move { scan.execute(data_store, scan_size_limit, arrow_bytes).await })
         });
         let results = future::try_join_all(tasks).await?;
         let batches = results
@@ -280,5 +341,172 @@ impl Dataset {
             .collect::<Vec<_>>();
 
         Ok((batches, files_to_index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::WriterProperties;
+    use std::path::Path;
+
+    /// Writes `data.parquet` in `data/` and its metadata in `metadata/`, and returns the dataset
+    /// and the path of the data file
+    fn dataset(dir: &Path) -> (Dataset, std::path::PathBuf) {
+        let batch = RecordBatch::try_from_iter([(
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..1000).map(|r| format!("row {r}")),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut buffer = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        for subdir in ["data", "metadata"] {
+            std::fs::create_dir(dir.join(subdir)).unwrap();
+            std::fs::write(dir.join(subdir).join("data.parquet"), &buffer).unwrap();
+        }
+        let file = IndexedFile {
+            path: "data.parquet".to_string(),
+            size: buffer.len() as u64,
+            num_rows: Some(1000),
+            metadata_path: "data.parquet".to_string(),
+        };
+        let dataset = Dataset::from_uri(
+            "test",
+            vec![file],
+            &format!("file://{}/data", dir.display()),
+            &format!("file://{}/metadata", dir.display()),
+        )
+        .unwrap();
+        (dataset, dir.join("data").join("data.parquet"))
+    }
+
+    async fn scan_error(dataset: &Dataset, scan_size_limit: u64) -> DatasetError {
+        dataset
+            .scan(Some(10), Some(0), scan_size_limit)
+            .await
+            .expect_err("the scan should fail")
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_page_header_is_an_unreadable_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dataset, data_path) = dataset(dir.path());
+        let mut bytes = std::fs::read(&data_path).unwrap();
+        // the page header of the column chunk follows the 4 bytes of the "PAR1" magic
+        bytes[4..20].fill(0xFF);
+        std::fs::write(&data_path, bytes).unwrap();
+
+        let err = scan_error(&dataset, u64::MAX).await;
+        assert!(
+            err.to_string().contains("Unexpected struct field type"),
+            "{err}"
+        );
+        assert!(err.is_unreadable_parquet(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_compressed_page_is_an_unreadable_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dataset, data_path) = dataset(dir.path());
+        let mut bytes = std::fs::read(&data_path).unwrap();
+        // the snappy-compressed values of the page, after its header
+        let footer_start = bytes.len() - 8 - 300;
+        bytes[60..footer_start].fill(0xFF);
+        std::fs::write(&data_path, bytes).unwrap();
+
+        let err = scan_error(&dataset, u64::MAX).await;
+        assert!(err.to_string().contains("snappy: corrupt input"), "{err}");
+        assert!(err.is_unreadable_parquet(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_not_an_unreadable_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dataset, data_path) = dataset(dir.path());
+        std::fs::remove_file(data_path).unwrap();
+
+        let err = scan_error(&dataset, u64::MAX).await;
+        assert!(
+            matches!(err, DatasetError::Parquet(ParquetError::External(_))),
+            "{err}"
+        );
+        assert!(!err.is_unreadable_parquet(), "{err}");
+        assert!(!err.is_scan_size_exceeded(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_scan_over_the_size_limit_is_not_an_unreadable_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dataset, _) = dataset(dir.path());
+
+        let err = scan_error(&dataset, 1).await;
+        assert!(err.is_scan_size_exceeded(), "{err}");
+        assert!(!err.is_unreadable_parquet(), "{err}");
+    }
+
+    /// A Hub that answers every request with `response`
+    async fn hub(response: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = socket.write_all(response).await;
+                });
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_short_hub_read_is_not_an_unreadable_parquet() {
+        let failed = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n";
+        // the range of the column chunk is longer than 4 bytes
+        let short =
+            b"HTTP/1.1 206 Partial Content\r\ncontent-length: 4\r\ncontent-range: bytes 4-7/4448\r\n\r\nPAR1";
+        for response in [&failed[..], &short[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (local, _) = dataset(dir.path());
+            let dataset = Dataset::from_hub(
+                "user/dataset",
+                local.files,
+                &format!("file://{}/metadata", dir.path().display()),
+                None,
+                None,
+                Some(&hub(response).await),
+            )
+            .unwrap();
+
+            let err = scan_error(&dataset, u64::MAX).await;
+            assert!(
+                matches!(err, DatasetError::Parquet(ParquetError::External(_))),
+                "{err}"
+            );
+            assert!(!err.is_unreadable_parquet(), "{err}");
+            assert!(!err.is_scan_size_exceeded(), "{err}");
+        }
     }
 }

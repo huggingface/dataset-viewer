@@ -7,6 +7,7 @@ from typing import Optional, Union
 
 from huggingface_hub import DatasetInfo, HfApi, get_session
 from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
+from huggingface_hub.hf_api import ExpandDatasetProperty_T
 from huggingface_hub.utils._http import hf_raise_for_status
 from huggingface_hub.utils._validators import validate_hf_hub_args
 
@@ -17,6 +18,7 @@ from libcommon.exceptions import (
     NotSupportedDisabledViewerError,
     NotSupportedError,
     NotSupportedPrivateRepositoryError,
+    NotSupportedRenamedRepositoryError,
     NotSupportedRepositoryNotFoundError,
     NotSupportedTagNFAAError,
 )
@@ -102,10 +104,11 @@ def get_dataset_info(
     hf_endpoint: str,
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
+    expand: Optional[list[ExpandDatasetProperty_T]] = None,
 ) -> DatasetInfo:
     # let's the exceptions bubble up if any
     return HfApi(endpoint=hf_endpoint).dataset_info(
-        repo_id=dataset, token=hf_token, timeout=hf_timeout_seconds, files_metadata=False
+        repo_id=dataset, token=hf_token, timeout=hf_timeout_seconds, files_metadata=False, expand=expand
     )
 
 
@@ -144,6 +147,9 @@ def get_latest_dataset_revision_if_supported_or_raise(
             # is released.
             raise NotSupportedDisabledRepositoryError(f"Repository {dataset} is disabled.", e) from e
         raise
+    if dataset_info.id != dataset:
+        # the Hub redirects the old name of a renamed dataset to the new one
+        raise NotSupportedRenamedRepositoryError(f"Repository {dataset} has been renamed to {dataset_info.id}.")
     revision = dataset_info.sha
     if not revision:
         raise ValueError(f"Cannot get the git revision of dataset {dataset}.")
@@ -213,6 +219,11 @@ def delete_dataset(
     )
 
 
+def ref_branches_committer_hf_token(error: NotSupportedError, committer_hf_token: Optional[str]) -> Optional[str]:
+    # the old name of a renamed dataset redirects to the new one: deleting its ref branches deletes those of the new name
+    return None if isinstance(error, NotSupportedRenamedRepositoryError) else committer_hf_token
+
+
 def update_dataset(
     dataset: str,
     hf_endpoint: str,
@@ -239,7 +250,11 @@ def update_dataset(
         )
     except NotSupportedError as e:
         logging.warning(f"Dataset {dataset} is not supported ({type(e)}). Let's delete the dataset.")
-        delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
+        delete_dataset(
+            dataset=dataset,
+            storage_clients=storage_clients,
+            committer_hf_token=ref_branches_committer_hf_token(e, committer_hf_token),
+        )
         raise
     set_revision(
         dataset=dataset,
@@ -280,7 +295,11 @@ def smart_update_dataset(
     except NotSupportedError as e:
         logging.warning(f"Dataset {dataset} is not supported ({type(e)}). Let's delete the dataset.")
         try:
-            delete_dataset(dataset=dataset, storage_clients=storage_clients, committer_hf_token=committer_hf_token)
+            delete_dataset(
+                dataset=dataset,
+                storage_clients=storage_clients,
+                committer_hf_token=ref_branches_committer_hf_token(e, committer_hf_token),
+            )
         except Exception as err:
             logging.info(f"Couldn't delete dataset: {err}")
         raise

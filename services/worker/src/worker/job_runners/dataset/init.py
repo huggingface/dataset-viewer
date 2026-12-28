@@ -10,10 +10,8 @@ from datasets.data_files import EmptyDatasetError as _EmptyDatasetError
 from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
 )
-from datasets.exceptions import DatasetNotFoundError
 from datasets.load import dataset_module_factory, get_dataset_builder_class
 from datasets.utils.file_utils import is_relative_path
-from huggingface_hub.utils import HfHubHTTPError
 from libcommon.dtos import CachedJob
 from libcommon.exceptions import (
     ConfigNamesError,
@@ -32,7 +30,11 @@ from worker.dtos import (
     JobResult,
     ShortcutJobResult,
 )
-from worker.job_runners.dataset.config_names import DatasetConfigNamesJobRunner
+from worker.job_runners.dataset.config_names import (
+    RETRYABLE_CONFIG_NAMES_ERRORS,
+    DatasetConfigNamesJobRunner,
+    get_main_size,
+)
 from worker.job_runners.dataset.dataset_job_runner import (
     DatasetJobRunnerWithDatasetsCache,
 )
@@ -42,6 +44,7 @@ from worker.utils import resolve_hf_path
 def compute_init_responses(
     dataset: str,
     max_num_configs: int,
+    hf_endpoint: str,
     hf_token: Optional[str] = None,
 ) -> Iterator[JobResult]:
     """
@@ -54,6 +57,8 @@ def compute_init_responses(
             A namespace (user or an organization) and a repo name separated by a `/`.
         max_number (`int`):
             The maximum number of configs for a dataset.
+        hf_endpoint (`str`):
+            The Hub endpoint (for instance: "https://huggingface.co")
         hf_token (`str`, *optional*):
             An authentication token (See https://huggingface.co/settings/token)
 
@@ -83,7 +88,7 @@ def compute_init_responses(
         if "Couldn't infer the same data file format for all splits" in str(err):
             raise FileFormatMismatchBetweenSplitsError(str(err), cause=err) from err
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
-    except (HfHubHTTPError, BrokenPipeError, DatasetNotFoundError, PermissionError, ConnectionError) as err:
+    except RETRYABLE_CONFIG_NAMES_ERRORS as err:
         raise RetryableConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
     except Exception as err:
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
@@ -140,7 +145,10 @@ def compute_init_responses(
     }
     dataset_init_response["successes"].append(job)
     yield ShortcutJobResult(
-        content=DatasetConfigNamesResponse(config_names=config_name_items),
+        content=DatasetConfigNamesResponse(
+            config_names=config_name_items,
+            main_size=get_main_size(dataset=dataset, hf_endpoint=hf_endpoint, hf_token=hf_token),
+        ),
         job=job,
     )
     yield JobResult(dataset_init_response, progress=1.0)
@@ -154,6 +162,7 @@ class DatasetInitJobRunner(DatasetJobRunnerWithDatasetsCache):
     def compute(self) -> Iterator[JobResult]:
         yield from compute_init_responses(
             dataset=self.dataset,
+            hf_endpoint=self.app_config.common.hf_endpoint,
             hf_token=self.app_config.common.hf_token,
             max_num_configs=self.app_config.config_names.max_number_for_init,
         )

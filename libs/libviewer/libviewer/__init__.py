@@ -1,3 +1,8 @@
-from .dataset import Dataset, DatasetError
+from .dataset import (
+    Dataset,
+    DatasetError,
+    ScanSizeExceededError,
+    UnreadableParquetError,
+)
 
-__all__ = ["Dataset", "DatasetError"]
+__all__ = ["Dataset", "DatasetError", "ScanSizeExceededError", "UnreadableParquetError"]

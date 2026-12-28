@@ -23,6 +23,7 @@ from starlette.routing import Route
 from starlette_prometheus import PrometheusMiddleware
 
 from rows.config import AppConfig
+from rows.memory import start_memory_watchdog
 from rows.routes.rows import create_rows_endpoint
 
 
@@ -99,6 +100,8 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 cached_assets_storage_client=cached_assets_storage_client,
                 parquet_metadata_directory=parquet_metadata_directory,
                 max_arrow_data_in_memory=app_config.rows_index.max_arrow_data_in_memory,
+                max_concurrent_queries=app_config.rows_index.max_concurrent_queries,
+                max_arrow_data_per_worker=app_config.rows_index.max_arrow_data_per_worker,
                 hf_endpoint=app_config.common.hf_endpoint,
                 hf_token=app_config.common.hf_token,
                 blocked_datasets=app_config.common.blocked_datasets,
@@ -119,6 +122,8 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     @asynccontextmanager
     async def lifespan(_app: Starlette):  # type: ignore[no-untyped-def]
         # Starlette 1.0 removed on_shutdown in favor of the ASGI lifespan protocol.
+        # started here, in each uvicorn worker, and not in create_app: the workers don't share their threads
+        start_memory_watchdog()
         try:
             yield
         finally:
@@ -135,4 +140,5 @@ def start() -> None:
         host=uvicorn_config.hostname,
         port=uvicorn_config.port,
         workers=uvicorn_config.num_workers,
+        replace_fat_workers=True,
     )

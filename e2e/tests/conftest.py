@@ -11,7 +11,7 @@ from datasets import load_dataset
 from pytest import TempPathFactory
 
 from .constants import CI_HUB_ENDPOINT, CI_URL_TEMPLATE, DATA, DATA_JSON, NORMAL_USER, NORMAL_USER_TOKEN
-from .utils import poll, tmp_dataset
+from .utils import poll, retry_on_xet_index_lag, tmp_dataset
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -103,7 +103,7 @@ def normal_user_images_public_parquet_dataset() -> Iterator[str]:
     ) as dataset:
         ds_path = str(Path(__file__).resolve().parent / "data" / "images")
         ds = load_dataset(ds_path, split="train", keep_in_memory=True)
-        ds.push_to_hub(dataset, token=NORMAL_USER_TOKEN)
+        retry_on_xet_index_lag(lambda: ds.push_to_hub(dataset, token=NORMAL_USER_TOKEN))
         yield dataset
 
 

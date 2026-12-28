@@ -31,7 +31,7 @@ def create_hub_cache_endpoint(hub_cache_watcher: HubCacheWatcher) -> Endpoint:
         all = get_request_parameter(request, "all", default="false").lower() == "true"
         # ^ the values that trigger the initialization are "true", "True" and any other case-insensitive variant
 
-        uuid, event = hub_cache_watcher.subscribe()
+        uuid, subscription = hub_cache_watcher.subscribe()
         logging.info(f"/hub-cache {all=} {uuid=}")
         if all:
             init_task = hub_cache_watcher.run_initialization(uuid)
@@ -40,19 +40,16 @@ def create_hub_cache_endpoint(hub_cache_watcher: HubCacheWatcher) -> Endpoint:
             _last_time = time.time()
             _count_since_last_time = 0
             try:
-                while True:
+                async for new_value in subscription:
                     if time.time() - _last_time > SSE_EVENTS_COUNTER_LOG_INTERVAL_SECONDS:
                         logging.info(
                             f"SSE events sent in the last {SSE_EVENTS_COUNTER_LOG_INTERVAL_SECONDS}s: {_count_since_last_time} ({uuid=})"
                         )
                         _last_time = time.time()
                         _count_since_last_time = 0
-                    new_value = await event.wait_value()
-                    event.clear()
-                    if new_value is not None:
-                        logging.debug(f"Sending new value: {new_value}")
-                        _count_since_last_time += 1
-                        yield ServerSentEvent(data=json.dumps(dataclasses.asdict(new_value)), event="message")
+                    logging.debug(f"Sending new value: {new_value}")
+                    _count_since_last_time += 1
+                    yield ServerSentEvent(data=json.dumps(dataclasses.asdict(new_value)), event="message")
             finally:
                 logging.info(
                     f"SSE events sent in the last {int(time.time() - _last_time)}s: {_count_since_last_time} ({uuid=})"

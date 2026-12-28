@@ -57,10 +57,13 @@ WORKER_SLEEP_SECONDS = 15
 WORKER_STATE_FILE_PATH = None
 # After a job, free caches and memory if the pod memory is above this share of its limit (kept below max_memory_pct
 # so that a job leaving a large cache behind is cleaned up before the next job, not once the worker is blocked).
-WORKER_FREE_MEMORY_AFTER_JOB_PCT = 50
+WORKER_FREE_MEMORY_AFTER_JOB_PCT = 30
 # If the pod memory stays above max_memory_pct this long after freeing what we can, the loop exits so that the
 # container restarts with fresh memory (a blocked worker otherwise never takes another job).
 WORKER_MAX_SECONDS_BLOCKED_BY_POD_MEMORY = 5 * 60
+# Run the jobs in a child process, and kill it when the pod memory reaches this share of its limit, before the kernel
+# kills the whole pod. Set to 0 to run the jobs in the loop process.
+WORKER_KILL_JOB_MEMORY_PCT = 0
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,7 @@ class WorkerConfig:
     state_file_path: Optional[str] = WORKER_STATE_FILE_PATH
     free_memory_after_job_pct: int = WORKER_FREE_MEMORY_AFTER_JOB_PCT
     max_seconds_blocked_by_pod_memory: float = WORKER_MAX_SECONDS_BLOCKED_BY_POD_MEMORY
+    kill_job_memory_pct: int = WORKER_KILL_JOB_MEMORY_PCT
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -122,6 +126,7 @@ class WorkerConfig:
                 max_seconds_blocked_by_pod_memory=env.float(
                     name="MAX_SECONDS_BLOCKED_BY_POD_MEMORY", default=WORKER_MAX_SECONDS_BLOCKED_BY_POD_MEMORY
                 ),
+                kill_job_memory_pct=env.int(name="KILL_JOB_MEMORY_PCT", default=WORKER_KILL_JOB_MEMORY_PCT),
             )
 
 
@@ -330,6 +335,7 @@ class SplitNamesConfig:
 
 DESCRIPTIVE_STATISTICS_CACHE_DIRECTORY = None
 DESCRIPTIVE_STATISTICS_MAX_SPLIT_SIZE_BYTES = 100_000_000
+DESCRIPTIVE_STATISTICS_COLUMNS_MAX_NUMBER = 1_000
 
 
 @dataclass(frozen=True)
@@ -337,6 +343,7 @@ class DescriptiveStatisticsConfig:
     cache_directory: Optional[str] = DESCRIPTIVE_STATISTICS_CACHE_DIRECTORY
     parquet_revision: str = PARQUET_AND_INFO_TARGET_REVISION
     max_split_size_bytes: int = DESCRIPTIVE_STATISTICS_MAX_SPLIT_SIZE_BYTES
+    columns_max_number: int = DESCRIPTIVE_STATISTICS_COLUMNS_MAX_NUMBER
 
     @classmethod
     def from_env(cls) -> "DescriptiveStatisticsConfig":
@@ -355,6 +362,10 @@ class DescriptiveStatisticsConfig:
                 max_split_size_bytes=env.int(
                     name="MAX_SPLIT_SIZE_BYTES",
                     default=DESCRIPTIVE_STATISTICS_MAX_SPLIT_SIZE_BYTES,
+                ),
+                columns_max_number=env.int(
+                    name="COLUMNS_MAX_NUMBER",
+                    default=DESCRIPTIVE_STATISTICS_COLUMNS_MAX_NUMBER,
                 ),
             )
 

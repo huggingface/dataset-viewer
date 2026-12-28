@@ -11,8 +11,9 @@ from libcommon.exceptions import (
     FileSystemError,
     ParquetResponseEmptyError,
     PreviousStepFormatError,
+    UnreadableParquetFileError,
 )
-from libcommon.parquet_utils import extract_split_directory_from_parquet_url
+from libcommon.parquet_utils import UnreadableParquetError, extract_split_directory_from_parquet_url
 from libcommon.simple_cache import get_previous_step_or_raise
 from libcommon.storage import StrPath
 from libcommon.viewer_utils.parquet_metadata import create_parquet_metadata_dir, create_parquet_metadata_file
@@ -47,7 +48,7 @@ def create_parquet_metadata_file_from_remote_parquet(
         f = retry_on_arrow_invalid_open_file(
             file_url=hfh_parquet_file_path, hf_endpoint=hf_endpoint, hf_token=hf_token, revision=PARQUET_REVISION
         )
-        parquet_file_metadata = ParquetFile(f).metadata  # type: ignore
+        parquet_file_metadata = ParquetFile(f).metadata
     except Exception as e:
         raise FileSystemError(f"Could not read the parquet files: {e}") from e
     split = parquet_file_item["url"].split("/")[-2]
@@ -114,6 +115,8 @@ def compute_parquet_metadata_response(
             If the previous step provided an empty list of parquet files.
         [~`libcommon.exceptions.FileSystemError`]:
             If the HfFileSystem couldn't access the parquet files.
+        [~`libcommon.exceptions.UnreadableParquetFileError`]:
+            If the footer of a parquet file is corrupt, or uses a feature that the viewer does not support.
 
     Returns:
         `ConfigParquetMetadataResponse`: An object with the list of parquet metadata files.
@@ -178,7 +181,12 @@ def compute_parquet_metadata_response(
         data_store=data_store,
         metadata_store=f"file://{parquet_metadata_directory}",
     )
-    result = viewer.sync_index(max_parallelism=max_parallelism)
+    try:
+        result = viewer.sync_index(max_parallelism=max_parallelism)
+    except UnreadableParquetError as err:
+        raise UnreadableParquetFileError(
+            "A parquet file of the config is corrupt, or uses a feature that the viewer does not support.", cause=err
+        ) from err
 
     # construct the expected response format with num_rows from the result
     parquet_files_metadata: list[ParquetFileMetadataItem] = [

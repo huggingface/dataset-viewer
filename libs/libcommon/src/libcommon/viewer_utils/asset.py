@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import ctypes
+import ctypes.util
+import gc
 import logging
 import os
 import threading
+import traceback
 from collections import Counter
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from io import BufferedReader, BytesIO
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Optional, TypedDict, Union
@@ -13,6 +17,8 @@ from typing import TYPE_CHECKING, Any, Optional, TypedDict, Union
 import fitz
 import numpy as np
 from datasets import Audio
+
+from libcommon.utils import is_streaming_manifest
 
 if TYPE_CHECKING:
     import trimesh
@@ -35,7 +41,11 @@ SUPPORTED_AUDIO_EXTENSION_TO_MEDIA_TYPE = {
 SUPPORTED_AUDIO_CONVERSION_CODECS = {"aac", "flac", "mp3", "opus", "vorbis"}
 SUPPORTED_AUDIO_EXTENSIONS = SUPPORTED_AUDIO_EXTENSION_TO_MEDIA_TYPE.keys()
 DATASET_GIT_REVISION_PLACEHOLDER = "{dataset_git_revision}"
-LOCK = threading.Lock()
+# A 3D file of a few tens of MB takes more than 1GB to load and render, and a page of rows renders its cells in
+# parallel: one render at a time per process keeps a page of large meshes within the memory of the pod.
+MESH_RENDER_LOCK = threading.Lock()
+# glibc keeps freed memory in its arenas until asked to return it to the OS; malloc_trim is glibc-only.
+_MALLOC_TRIM = getattr(ctypes.CDLL(ctypes.util.find_library("c")), "malloc_trim", None)
 # the size of the rendered 3D thumbnails, in pixels
 MESH_THUMBNAIL_WIDTH = 800
 MESH_THUMBNAIL_HEIGHT = 600
@@ -104,9 +114,7 @@ def create_image_file(
     if storage_client.overwrite or not storage_client.exists(path):
         buffer = BytesIO()
         image.save(fp=buffer, format=format)
-        buffer.seek(0)
-        with storage_client._fs.open(storage_client.get_full_path(path), "wb") as f:
-            f.write(buffer.read())
+        storage_client.write_file(path, buffer.getvalue())
     return ImageSource(
         src=storage_client.get_url(object_path, revision=revision), height=image.height, width=image.width
     )
@@ -147,11 +155,11 @@ def create_audio_file(
 
     path = replace_dataset_git_revision_placeholder(object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(path):
-        audio_path = storage_client.get_full_path(path)
         if audio_file_extension == suffix:
-            with storage_client._fs.open(audio_path, "wb") as f:
-                f.write(audio_file_bytes)
+            storage_client.write_file(path, audio_file_bytes)
         else:  # we need to convert
+            if is_streaming_manifest(audio_file_bytes):
+                raise ValueError("Streaming manifests (DASH, HLS) are not supported for conversion to WAV.")
             # might spawn a process to convert the audio file using ffmpeg
             from torchcodec.decoders import AudioDecoder  # type: ignore[attr-defined]
             from torchcodec.encoders import AudioEncoder  # type: ignore[attr-defined]
@@ -172,8 +180,7 @@ def create_audio_file(
                 AudioEncoder(samples.data.cpu(), sample_rate=samples.sample_rate).to_file_like(
                     buffer, format="wav", num_channels=num_channels
                 )
-                with storage_client._fs.open(audio_path, "wb") as f:
-                    f.write(buffer.getvalue())
+                storage_client.write_file(path, buffer.getvalue())
     return [AudioSource(src=storage_client.get_url(object_path, revision=revision), type=media_type)]
 
 
@@ -206,8 +213,7 @@ def create_pdf_file(
     thumbnail_buffer.seek(0)
 
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(thumbnail_storage_path), "wb") as thumbnail_file:
-            thumbnail_file.write(thumbnail_buffer.read())
+        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
 
     pdf_object_path = storage_client.generate_object_path(
         dataset=dataset,
@@ -233,9 +239,8 @@ def create_pdf_file(
         raise ValueError("The provided data is not a valid PDF.")
 
     if storage_client.overwrite or not storage_client.exists(pdf_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(pdf_storage_path), "wb") as pdf_file:
-            pdf_data.seek(0)
-            pdf_file.write(pdf_data.read())
+        pdf_data.seek(0)
+        storage_client.write_file(pdf_storage_path, pdf_data.read())
 
     # Get the size of the PDF file, probably not needed
     pdf_data.seek(0, 2)
@@ -290,8 +295,7 @@ def create_video_file(
         )
         path = replace_dataset_git_revision_placeholder(object_path, revision=revision)
         if storage_client.overwrite or not storage_client.exists(path):
-            with storage_client._fs.open(storage_client.get_full_path(path), "wb") as f:
-                f.write(encoded_video["bytes"])
+            storage_client.write_file(path, encoded_video["bytes"])
     elif (
         encoded_video.get("bytes") is None
         and "path" in encoded_video
@@ -826,6 +830,58 @@ def _render_splats(point_cloud: "trimesh.PointCloud", width: int, height: int) -
     return _fit_to_frame(image, width, height)
 
 
+# The largest side of a texture in a thumbnail: the 3D files can have 8192x8192 textures, which cost about 1 GiB
+# to render, and look the same as 1024x1024 ones in a 800x600 image
+MESH_THUMBNAIL_MAX_TEXTURE_SIZE = 1024
+# The textures of the trimesh materials that pyrender renders (see pyrender.Mesh.from_trimesh)
+MESH_TEXTURE_FIELDS = (
+    "baseColorTexture",
+    "metallicRoughnessTexture",
+    "normalTexture",
+    "emissiveTexture",
+    "occlusionTexture",
+    "image",
+)
+
+
+def _shrink_textures(mesh: "trimesh.Trimesh") -> None:
+    """Shrink, in place, the textures larger than MESH_THUMBNAIL_MAX_TEXTURE_SIZE, keeping their aspect ratio."""
+    from PIL import Image as PILImage
+
+    material = getattr(mesh.visual, "material", None)
+    for field in MESH_TEXTURE_FIELDS:
+        texture = getattr(material, field, None)
+        if isinstance(texture, PILImage.Image):
+            # it does nothing to a texture already small enough, like one shared by several geometries. Without
+            # reducing_gap=None, Pillow's faster reduction step fails on the 16-bit images.
+            texture.thumbnail((MESH_THUMBNAIL_MAX_TEXTURE_SIZE, MESH_THUMBNAIL_MAX_TEXTURE_SIZE), reducing_gap=None)
+
+
+def _apply_normal_scale(material: Any, scale: float) -> None:
+    """Bake glTF's normal scale into pyrender's RGB copy, since materials can share the original image."""
+    if scale == 1 or material.normalTexture is None:
+        return
+    if scale == 0:
+        material.normalTexture = None
+        return
+
+    # pyrender normalizes the decoded vector. Scale X and Y around the encoded zero, dividing
+    # all three axes equally for strengths above one to avoid clipping.
+    factors = np.array([scale, scale, 1.0]) / max(1, abs(scale))
+    table = np.rint((np.arange(256)[:, None] - 127.5) * factors + 127.5).astype(np.uint8)
+    rgb = material.normalTexture.source
+    rgb[:] = table[rgb, np.arange(3)]
+
+
+def _apply_occlusion_strength(material: Any, strength: float) -> None:
+    """Blend pyrender's red-channel copy toward white (no occlusion) as defined by glTF."""
+    if strength == 1 or material.occlusionTexture is None:
+        return
+    table = np.rint(255 + strength * (np.arange(256) - 255)).astype(np.uint8)
+    red = material.occlusionTexture.source
+    red[...] = table[red]
+
+
 def _render_trimesh_scene_to_png(
     trimesh_scene: "trimesh.Scene",
     output_buffer: BytesIO,
@@ -878,11 +934,21 @@ def _render_trimesh_scene_to_png(
     geometries: dict[Hashable, Any] = {}
     for name, geom in trimesh_scene.geometry.items():
         try:
-            geometries[name] = (
-                _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
-                if isinstance(geom, trimesh.PointCloud)
-                else pyrender.Mesh.from_trimesh(geom)
-            )
+            if isinstance(geom, trimesh.PointCloud):
+                geometries[name] = _point_cloud_to_pyrender(geom, max(1, int(len(geom.vertices) * points_ratio)))
+            elif isinstance(geom, trimesh.Trimesh):  # pyrender doesn't draw the paths (lines and curves)
+                _shrink_textures(geom)
+                visual = geom.visual
+                if isinstance(visual, trimesh.visual.TextureVisuals) and (visual.uv is None or len(visual.uv) == 0):
+                    # the shader reads the textures at the texture coordinates: it doesn't compile without them
+                    geom.visual = trimesh.visual.ColorVisuals(geom, vertex_colors=visual.material.main_color)
+                mesh = pyrender.Mesh.from_trimesh(geom)
+                if isinstance(visual, trimesh.visual.TextureVisuals):
+                    # Read from the original material because trimesh drops custom attributes on copy.
+                    material = mesh.primitives[0].material
+                    _apply_normal_scale(material, getattr(visual.material, "normal_scale", 1))
+                    _apply_occlusion_strength(material, getattr(visual.material, "occlusion_strength", 1))
+                geometries[name] = mesh
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
             logger.warning(f"Skipping the geometry {name} while rendering a 3D thumbnail.", exc_info=True)
@@ -918,8 +984,7 @@ def _render_trimesh_scene_to_png(
 
     # 5. Initialize the offscreen renderer: an OpenGL context, and the pyrender renderer which uses
     # it. They are not managed by pyrender's OffscreenRenderer, as deleting it would terminate the
-    # EGL display shared by the whole process (see _delete_pyrender_platform), and would run a full
-    # garbage collection for every rendered row.
+    # EGL display shared by the whole process (see _delete_pyrender_platform).
     viewport_width = width * MESH_THUMBNAIL_SUPERSAMPLING
     viewport_height = height * MESH_THUMBNAIL_SUPERSAMPLING
     platform = _create_pyrender_platform(viewport_width, viewport_height)
@@ -970,13 +1035,13 @@ def create_mesh_thumbnail(
     row_idx: int,
     column: str,
     filename: str,
-    mesh: "trimesh.Scene",
+    load_mesh: Callable[[], "trimesh.Scene"],
     storage_client: "StorageClient",
 ) -> ImageSource:
     """Render a 3D scene to a PNG image, and store it on the assets storage.
 
     The image is not resized to a thumbnail size: it's rendered at the requested size, so that the
-    edges stay sharp.
+    edges stay sharp. The scene is loaded only if the thumbnail is not stored yet.
     """
     thumbnail_object_path = storage_client.generate_object_path(
         dataset=dataset,
@@ -988,20 +1053,31 @@ def create_mesh_thumbnail(
         filename=f"{filename}.png",
     )
     thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
-    thumbnail_buffer = BytesIO()
-    thumbnail_width = MESH_THUMBNAIL_WIDTH
-    thumbnail_height = MESH_THUMBNAIL_HEIGHT
-    _render_trimesh_scene_to_png(mesh, thumbnail_buffer, width=thumbnail_width, height=thumbnail_height)
-    thumbnail_buffer.seek(0)
-
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(thumbnail_storage_path), "wb") as thumbnail_file:
-            thumbnail_file.write(thumbnail_buffer.read())
+        thumbnail_buffer = BytesIO()
+        with MESH_RENDER_LOCK:
+            try:
+                _render_trimesh_scene_to_png(
+                    load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
+                )
+            except BaseException as err:
+                # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
+                traceback.clear_frames(err.__traceback__)
+                raise
+            finally:
+                # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
+                # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
+                # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
+                # request of 100 meshes, until the worker is killed for memory.
+                gc.collect()
+                if _MALLOC_TRIM is not None:
+                    _MALLOC_TRIM(0)
+        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
 
     return ImageSource(
         src=storage_client.get_url(thumbnail_object_path, revision=revision),
-        height=thumbnail_height,
-        width=thumbnail_width,
+        height=MESH_THUMBNAIL_HEIGHT,
+        width=MESH_THUMBNAIL_WIDTH,
     )
 
 
@@ -1013,8 +1089,8 @@ def create_mesh_file(
     row_idx: int,
     column: str,
     filename: str,
-    mesh: "trimesh.Scene",
     mesh_bytes: bytes,
+    load_mesh: Callable[[], "trimesh.Scene"],
     storage_client: "StorageClient",
 ) -> MeshSource:
     """Store a mesh cell on the assets storage: the mesh file, and a rendered thumbnail of it.
@@ -1023,17 +1099,6 @@ def create_mesh_file(
     display it, to download it, or to rotate it. A cell whose mesh is already available at its own
     URL does not go through this function: only its thumbnail is created (see create_mesh_thumbnail).
     """
-    thumbnail = create_mesh_thumbnail(
-        dataset=dataset,
-        revision=revision,
-        config=config,
-        split=split,
-        row_idx=row_idx,
-        column=column,
-        filename=filename,
-        mesh=mesh,
-        storage_client=storage_client,
-    )
     mesh_object_path = storage_client.generate_object_path(
         dataset=dataset,
         revision=DATASET_GIT_REVISION_PLACEHOLDER,
@@ -1045,8 +1110,18 @@ def create_mesh_file(
     )
     mesh_storage_path = replace_dataset_git_revision_placeholder(mesh_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(mesh_storage_path):
-        with storage_client._fs.open(storage_client.get_full_path(mesh_storage_path), "wb") as mesh_file:
-            mesh_file.write(mesh_bytes)
+        storage_client.write_file(mesh_storage_path, mesh_bytes)
+    thumbnail = create_mesh_thumbnail(
+        dataset=dataset,
+        revision=revision,
+        config=config,
+        split=split,
+        row_idx=row_idx,
+        column=column,
+        filename=filename,
+        load_mesh=load_mesh,
+        storage_client=storage_client,
+    )
 
     return MeshSource(
         src=storage_client.get_url(mesh_object_path, revision=revision),

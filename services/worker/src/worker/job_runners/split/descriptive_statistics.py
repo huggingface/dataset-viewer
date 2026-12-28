@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional, TypedDict, Union
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Features, LargeList, List
 from datasets.features.features import FeatureType, _ArrayXD
@@ -89,6 +90,15 @@ def get_extension_features(features: dict[str, Any]) -> set[str]:
     return {feature_name for feature_name, feature in features.items() if is_extension_feature(feature)}
 
 
+def read_column(parquet_file: pq.ParquetFile, column_names: set[str], schema: pa.Schema) -> pa.Table:
+    """Read the only column of `schema` from a parquet file, with nulls if the file does not have it."""
+    column_name = schema.names[0]
+    if column_name not in column_names:
+        return pa.Table.from_arrays([pa.nulls(parquet_file.metadata.num_rows, schema.field(0).type)], schema=schema)
+    # a struct "a" with a child "b" also matches the column "a.b"
+    return parquet_file.read(columns=[column_name]).select([column_name]).cast(schema)
+
+
 def compute_descriptive_statistics_response(
     dataset: str,
     config: str,
@@ -97,6 +107,7 @@ def compute_descriptive_statistics_response(
     hf_token: Optional[str],
     parquet_revision: str,
     max_split_size_bytes: int,
+    columns_max_number: int,
     parquet_metadata_directory: StrPath,
     revision: str,
 ) -> SplitDescriptiveStatisticsResponse:
@@ -122,6 +133,9 @@ def compute_descriptive_statistics_response(
             If raw uncompressed split data is larger than this value, the statistics are computed
             only on the first parquet files, approximately up to this size, and the `partial` field will be set
             to `True` in the response.
+        columns_max_number (`int`):
+            The maximum number of columns to compute the statistics for. If the split has more supported columns, the
+            statistics are computed for the first ones only, and the `partial` field is set to `True`.
         parquet_metadata_directory (`StrPath`):
             Path to directory on local shared storage containing parquet metadata files. Parquet metadata is needed
             to get uncompressed size of split files to determine the number of files to use if split is larger
@@ -202,7 +216,7 @@ def compute_descriptive_statistics_response(
 
     local_parquet_split_directory = Path(local_parquet_directory) / config / split_directory
 
-    pq_split_dataset = pq.ParquetDataset(local_parquet_split_directory)  # type: ignore
+    pq_split_dataset = pq.ParquetDataset(local_parquet_split_directory)
     num_examples = sum(fragment.metadata.num_rows for fragment in pq_split_dataset.fragments)
     split_extension_features = get_extension_features(features)
     features = {
@@ -210,6 +224,8 @@ def compute_descriptive_statistics_response(
         for feature_name, feature in features.items()
         if feature_name not in split_extension_features
     }
+
+    first_parquet_schema = pq.read_schema(local_parquet_split_directory / split_parquet_files[0]["filename"])
 
     def _column_from_feature(
         dataset_feature_name: str, dataset_feature: Union[dict[str, Any], list[Any]]
@@ -219,9 +235,7 @@ def compute_descriptive_statistics_response(
         ):
             # Compute only if it's internally a List! because it can also be Struct, see
             # https://huggingface.co/docs/datasets/v2.18.0/en/package_reference/main_classes#datasets.Features
-            if is_list_pa_type(
-                local_parquet_split_directory / split_parquet_files[0]["filename"], dataset_feature_name
-            ):
+            if is_list_pa_type(first_parquet_schema, dataset_feature_name):
                 return ListColumn(feature_name=dataset_feature_name)
 
         if isinstance(dataset_feature, dict):
@@ -273,6 +287,10 @@ def compute_descriptive_statistics_response(
             "No columns for statistics computation found. Currently supported feature types are: "
             f"{NUMERICAL_DTYPES}, {STRING_DTYPES}, ClassLabel, Image, Audio, List, datetime and bool. "
         )
+    if len(columns) > columns_max_number:
+        logging.info(f"Computing statistics for the first {columns_max_number} of {len(columns)} columns.")
+        columns = columns[:columns_max_number]
+        partial = True
 
     column_names_str = ", ".join([column.name for column in columns])
     column_counts = Counter([column.__class__.__name__ for column in columns])
@@ -281,16 +299,20 @@ def compute_descriptive_statistics_response(
     )
 
     local_parquet_paths = list(local_parquet_split_directory.glob("*.parquet"))
+    # each file is opened once for the non-media columns: reading a column with pq.read_table parses the footer again,
+    # which took 126 ms per column (more than 30 minutes) on a split of 16,225 columns
+    local_parquet_files = [pq.ParquetFile(path) for path in local_parquet_paths]
+    local_parquet_column_names = [set(parquet_file.schema_arrow.names) for parquet_file in local_parquet_files]
     for column in columns:
         if isinstance(column, (AudioColumn, VideoColumn, ImageColumn)):
             column_stats = column.compute_and_prepare_response(local_parquet_paths)
         else:
             try:
+                schema = Features.from_dict({column.name: features[column.name]}).arrow_schema
                 data = pl.DataFrame._from_arrow(
-                    pq.read_table(  # type: ignore
-                        local_parquet_paths,
-                        columns=[column.name],
-                        schema=Features.from_dict({column.name: features[column.name]}).arrow_schema,
+                    pa.concat_tables(
+                        read_column(parquet_file, column_names, schema)
+                        for parquet_file, column_names in zip(local_parquet_files, local_parquet_column_names)
                     )
                 )
             except Exception as error:
@@ -350,6 +372,7 @@ class SplitDescriptiveStatisticsJobRunner(SplitJobRunnerWithCache):
                 hf_token=self.app_config.common.hf_token,
                 parquet_revision=self.descriptive_statistics_config.parquet_revision,
                 max_split_size_bytes=self.descriptive_statistics_config.max_split_size_bytes,
+                columns_max_number=self.descriptive_statistics_config.columns_max_number,
                 parquet_metadata_directory=self.parquet_metadata_directory,
                 revision=self.job_info["params"]["revision"],
             )

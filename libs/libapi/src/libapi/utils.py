@@ -2,16 +2,29 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+import time
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import pyarrow as pa
 from datasets import Features
 from libcommon.dtos import Priority, RowItem
-from libcommon.exceptions import CustomError
+from libcommon.exceptions import (
+    ConfigNamesError,
+    CustomError,
+    DataFilesNotFoundError,
+    DatasetGenerationCastError,
+    DatasetGenerationError,
+    EmptyDatasetError,
+    FeaturesError,
+    FileFormatMismatchBetweenSplitsError,
+    PreviousStepStillProcessingError,
+    RowsPostProcessingError,
+    StreamingRowsError,
+)
 from libcommon.operations import update_dataset
-from libcommon.orchestrator import has_pending_ancestor_jobs
+from libcommon.orchestrator import has_pending_ancestor_jobs, promote_config_jobs, promote_preview_jobs
 from libcommon.simple_cache import (
     CachedArtifactNotFoundError,
     CacheEntry,
@@ -21,25 +34,27 @@ from libcommon.simple_cache import (
     get_response as get_cached_response,
 )
 from libcommon.storage_client import StorageClient
-from libcommon.utils import orjson_dumps
+from libcommon.utils import json_dumps
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from libapi.exceptions import (
+    ApiError,
     ResponseNotFoundError,
     ResponseNotReadyError,
+    UnexpectedApiError,
 )
 from libapi.rows_utils import transform_rows
 
 
-class OrjsonResponse(JSONResponse):
+class MeteorjsonResponse(JSONResponse):
     def render(self, content: Any) -> bytes:
-        return orjson_dumps(content=content)
+        return json_dumps(content=content)
 
 
 def get_response(content: Any, status_code: int = 200, max_age: int = 0) -> Response:
     headers = {"Cache-Control": f"max-age={max_age}"} if max_age > 0 else {"Cache-Control": "no-store"}
-    return OrjsonResponse(content=content, status_code=status_code, headers=headers)
+    return MeteorjsonResponse(content=content, status_code=status_code, headers=headers)
 
 
 def get_json_response(
@@ -57,11 +72,12 @@ def get_json_response(
         headers["X-Error-Code"] = error_code
     if revision is not None:
         headers["X-Revision"] = revision
-    return OrjsonResponse(content=content, status_code=status_code.value, headers=headers)
+    return MeteorjsonResponse(content=content, status_code=status_code.value, headers=headers)
 
 
 # these headers are exposed to the client (browser)
 EXPOSED_HEADERS = [
+    "Retry-After",
     "X-Error-Code",
     "X-Revision",
 ]
@@ -73,6 +89,28 @@ def get_json_ok_response(
     return get_json_response(content=content, max_age=max_age, revision=revision, headers=headers)
 
 
+# The cache entries written before these errors got their own status still store 500: serve them with the status
+# the error has now, so that they need no recompute.
+STATUS_BY_CACHED_ERROR_CODE: dict[str, HTTPStatus] = {
+    error.code: error.status_code
+    for error in (
+        error_class("")
+        for error_class in (
+            ConfigNamesError,
+            DataFilesNotFoundError,
+            DatasetGenerationCastError,
+            DatasetGenerationError,
+            EmptyDatasetError,
+            FeaturesError,
+            FileFormatMismatchBetweenSplitsError,
+            PreviousStepStillProcessingError,
+            RowsPostProcessingError,
+            StreamingRowsError,
+        )
+    )
+}
+
+
 def get_json_error_response(
     content: Any,
     status_code: HTTPStatus = HTTPStatus.OK,
@@ -80,18 +118,24 @@ def get_json_error_response(
     error_code: Optional[str] = None,
     revision: Optional[str] = None,
 ) -> Response:
+    if error_code is not None:
+        status_code = STATUS_BY_CACHED_ERROR_CODE.get(error_code, status_code)
     return get_json_response(
         content=content, status_code=status_code, max_age=max_age, error_code=error_code, revision=revision
     )
 
 
 def get_json_api_error_response(error: CustomError, max_age: int = 0, revision: Optional[str] = None) -> Response:
-    return get_json_error_response(
+    # UnexpectedApiError logs its cause when it is created
+    if error.status_code == HTTPStatus.INTERNAL_SERVER_ERROR and not isinstance(error, UnexpectedApiError):
+        logging.error(f"{error.code}: {error.message}", exc_info=error)
+    return get_json_response(
         content=error.as_response(),
         status_code=error.status_code,
         max_age=max_age,
         error_code=error.code,
         revision=revision,
+        headers=dict(error.headers) if isinstance(error, ApiError) else None,
     )
 
 
@@ -112,6 +156,58 @@ def are_valid_parameters(parameters: list[Any]) -> bool:
     return all(is_non_empty_string(s) for s in parameters)
 
 
+# HIGH jobs are started before all the others: in each one-minute window, each API process promotes the jobs of at
+# most this number of datasets, and tries each dataset once, so that a client that retries or asks for many datasets
+# cannot push all their jobs to the front of the queue. A try that promotes no job does not count, but the tries are
+# capped too, since each one queries the queue and the cache.
+MAX_PROMOTIONS_PER_MINUTE = 20
+MAX_PENDING_CONFIGS_TO_PROMOTE = 5
+MAX_PROMOTION_TRIES_PER_MINUTE = 5 * MAX_PROMOTIONS_PER_MINUTE
+_promotion_window_start = 0.0
+_promotion_tries: set[str] = set()
+_num_promotions = 0
+
+
+def promote_jobs_on_demand(
+    dataset: str,
+    processing_step_name: str,
+    config: Optional[str] = None,
+    split: Optional[str] = None,
+    promote_preview: bool = True,
+) -> None:
+    """Promote the preview jobs of a dataset, and the jobs of the asked config if any, within the rate limit of the
+    process."""
+    global _promotion_window_start, _num_promotions
+    now = time.monotonic()
+    if now - _promotion_window_start >= 60:
+        _promotion_window_start = now
+        _promotion_tries.clear()
+        _num_promotions = 0
+    config_key = f"{dataset}/{config}/{split}/{processing_step_name}"
+    try_dataset = promote_preview and dataset not in _promotion_tries
+    try_config = config is not None and config_key not in _promotion_tries
+    if (
+        not (try_dataset or try_config)
+        or _num_promotions >= MAX_PROMOTIONS_PER_MINUTE
+        or len(_promotion_tries) >= MAX_PROMOTION_TRIES_PER_MINUTE
+    ):
+        return
+    num_promoted = 0
+    try:
+        if try_dataset:
+            _promotion_tries.add(dataset)
+            num_promoted += promote_preview_jobs(dataset=dataset)
+        if try_config and config is not None:
+            _promotion_tries.add(config_key)
+            num_promoted += promote_config_jobs(
+                dataset=dataset, config=config, split=split, processing_step_name=processing_step_name
+            )
+    except Exception:
+        logging.exception(f"Failed to promote the jobs of {dataset} {config=} {split=}")
+    if num_promoted:
+        _num_promotions += 1
+
+
 def try_backfill_dataset_then_raise(
     processing_step_name: str,
     dataset: str,
@@ -120,15 +216,20 @@ def try_backfill_dataset_then_raise(
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
     storage_clients: Optional[list[StorageClient]] = None,
-) -> None:
+    config: Optional[str] = None,
+    split: Optional[str] = None,
+) -> NoReturn:
     """
     Tries to backfill the dataset, and then raises an error.
     """
     if has_pending_ancestor_jobs(dataset=dataset, processing_step_name=processing_step_name):
         logging.debug("Cache entry not found but some jobs are still in progress, so it could exist in the future")
+        promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name, config=config, split=split)
         raise ResponseNotReadyError(
             "The server is busier than usual and the response is not ready yet. Please retry later."
         )
+    if dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
+        raise ResponseNotFoundError("Not found.")
     logging.debug("No pending job that could create the expected cache entry")
     if has_some_cache(dataset=dataset):
         logging.debug(
@@ -187,19 +288,40 @@ def get_cache_entry_from_step(
         `CacheEntry`: the cached record
     """
     try:
-        response = get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
+        cache_entry = get_cached_response(kind=processing_step_name, dataset=dataset, config=config, split=split)
     except CachedArtifactNotFoundError:
-        if not dataset.startswith("CyberHarem/"):  # most of their datasets are nfaa
-            try_backfill_dataset_then_raise(
-                processing_step_name=processing_step_name,
-                dataset=dataset,
-                hf_endpoint=hf_endpoint,
-                blocked_datasets=blocked_datasets,
-                hf_timeout_seconds=hf_timeout_seconds,
-                hf_token=hf_token,
-                storage_clients=storage_clients,
-            )
-    return response
+        try_backfill_dataset_then_raise(
+            processing_step_name=processing_step_name,
+            dataset=dataset,
+            hf_endpoint=hf_endpoint,
+            blocked_datasets=blocked_datasets,
+            hf_timeout_seconds=hf_timeout_seconds,
+            hf_token=hf_token,
+            storage_clients=storage_clients,
+            config=config,
+            split=split,
+        )
+    if (
+        processing_step_name == "dataset-split-names"
+        and cache_entry["http_status"] == HTTPStatus.OK
+        and cache_entry["content"].get("pending")
+    ):
+        if cache_entry["content"].get("splits"):
+            # The Hub lists the pending configs in its config selector, but never asks for them: their LOW jobs would
+            # wait behind the whole queue while someone looks at them.
+            for pending in cache_entry["content"]["pending"][:MAX_PENDING_CONFIGS_TO_PROMOTE]:
+                promote_jobs_on_demand(
+                    dataset=dataset,
+                    processing_step_name="split-first-rows",
+                    config=pending["config"],
+                    promote_preview=False,
+                )
+        elif cache_entry["content"].get("failed"):
+            # The Hub shows the first config with split names, else the first pending one. The config that got the
+            # priority failed and the other ones are LOW: someone waits for one of them. While the config that got the
+            # priority still runs, nothing is promoted, else a single request would put all the configs at HIGH.
+            promote_jobs_on_demand(dataset=dataset, processing_step_name=processing_step_name)
+    return cache_entry
 
 
 Endpoint = Callable[[Request], Coroutine[Any, Any, Response]]

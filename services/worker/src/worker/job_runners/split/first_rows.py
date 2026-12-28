@@ -19,8 +19,15 @@ from libcommon.exceptions import (
     ParquetResponseEmptyError,
     SplitParquetSchemaMismatchError,
     TooBigContentError,
+    UnreadableParquetFileError,
 )
-from libcommon.parquet_utils import EmptyParquetMetadataError, RowsIndex, SchemaMismatchError, TooBigRows
+from libcommon.parquet_utils import (
+    EmptyParquetMetadataError,
+    RowsIndex,
+    SchemaMismatchError,
+    TooBigRows,
+    UnreadableParquetError,
+)
 from libcommon.simple_cache import CachedArtifactError, CachedArtifactNotFoundError
 from libcommon.storage import StrPath
 from libcommon.storage_client import StorageClient
@@ -88,6 +95,8 @@ def compute_first_rows_from_parquet_response(
           If the parquet files have different schemas.
         [~`libcommon.exceptions.TooBigContentError`]:
           If the first rows content exceeds the maximum supported size of bytes.
+        [~`libcommon.exceptions.UnreadableParquetFileError`]:
+          If a parquet file is corrupt, or uses a feature that the viewer does not support.
 
     Returns:
         `SplitFirstRowsResponse`: The list of first rows of the split.
@@ -113,12 +122,20 @@ def compute_first_rows_from_parquet_response(
     # get the rows
     def get_rows_content(rows_max_number: int) -> RowsContent:
         try:
-            # Some datasets have very long binary data that we truncate
-            queryfn = functools.partial(rows_index.query, offset=0, length=rows_max_number)
-            pa_table, truncated_columns = anyio.run(queryfn)
+            for num_rows in dict.fromkeys([rows_max_number, rows_min_number]):
+                try:
+                    # Some datasets have very long binary data that we truncate
+                    pa_table, truncated_columns = anyio.run(
+                        functools.partial(rows_index.query, offset=0, length=num_rows)
+                    )
+                    break
+                except TooBigRows:
+                    if rows_min_number >= num_rows:
+                        raise
+                    logging.info(f"The first {num_rows} rows are too big, fetching the first {rows_min_number} rows")
             return RowsContent(
                 rows=pa_table.to_pylist(),
-                all_fetched=rows_index.num_rows_total <= rows_max_number,
+                all_fetched=rows_index.num_rows_total <= num_rows,
                 truncated_columns=truncated_columns,
             )
         except TooBigRows as err:
@@ -128,6 +145,11 @@ def compute_first_rows_from_parquet_response(
                 "Split parquet files being processed have different schemas. Ensure all files have identical column names.",
                 cause=err,
             )
+        except UnreadableParquetError as err:
+            raise UnreadableParquetFileError(
+                "A parquet file of the split is corrupt, or uses a feature that the viewer does not support.",
+                cause=err,
+            ) from err
 
     return create_first_rows_response(
         dataset=dataset,

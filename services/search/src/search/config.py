@@ -19,18 +19,21 @@ from libcommon.config import (
 )
 
 DUCKDB_INDEX_CACHE_DIRECTORY = None
-DUCKDB_INDEX_CACHE_CLEAN_CACHE_PROBA = 0.05
 DUCKDB_INDEX_CACHE_EXPIRED_TIME_INTERVAL_SECONDS = 3_600  # 1 hour
+DUCKDB_INDEX_CACHE_MAX_BYTES = 0  # no limit
 
 DUCKDB_INDEX_EXTENSIONS_DIRECTORY: Optional[str] = None
+DUCKDB_INDEX_SHARED_CACHE_DIRECTORY: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class DuckDbIndexConfig:
     cache_directory: Optional[str] = DUCKDB_INDEX_CACHE_DIRECTORY
-    clean_cache_proba: float = DUCKDB_INDEX_CACHE_CLEAN_CACHE_PROBA
     expired_time_interval_seconds: int = DUCKDB_INDEX_CACHE_EXPIRED_TIME_INTERVAL_SECONDS
+    cache_max_bytes: int = DUCKDB_INDEX_CACHE_MAX_BYTES
     extensions_directory: Optional[str] = DUCKDB_INDEX_EXTENSIONS_DIRECTORY
+    # HF bucket shared by the pods through hf-mount, see search.sharedIndexCache in the chart values
+    shared_cache_directory: Optional[str] = DUCKDB_INDEX_SHARED_CACHE_DIRECTORY
 
     @classmethod
     def from_env(cls) -> "DuckDbIndexConfig":
@@ -38,14 +41,15 @@ class DuckDbIndexConfig:
         with env.prefixed("DUCKDB_INDEX_"):
             return cls(
                 cache_directory=env.str(name="CACHE_DIRECTORY", default=DUCKDB_INDEX_CACHE_DIRECTORY),
-                clean_cache_proba=env.float(
-                    name="CACHE_CLEAN_CACHE_PROBA", default=DUCKDB_INDEX_CACHE_CLEAN_CACHE_PROBA
-                ),
                 expired_time_interval_seconds=env.int(
                     name="CACHE_EXPIRED_TIME_INTERVAL_SECONDS",
                     default=DUCKDB_INDEX_CACHE_EXPIRED_TIME_INTERVAL_SECONDS,
                 ),
+                cache_max_bytes=env.int(name="CACHE_MAX_BYTES", default=DUCKDB_INDEX_CACHE_MAX_BYTES),
                 extensions_directory=env.str(name="EXTENSIONS_DIRECTORY", default=DUCKDB_INDEX_EXTENSIONS_DIRECTORY),
+                shared_cache_directory=env.str(
+                    name="SHARED_CACHE_DIRECTORY", default=DUCKDB_INDEX_SHARED_CACHE_DIRECTORY
+                ),
             )
 
 

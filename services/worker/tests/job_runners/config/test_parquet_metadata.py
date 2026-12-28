@@ -12,7 +12,7 @@ import pytest
 from datasets import Features, Value
 from fsspec.implementations.http import HTTPFile
 from libcommon.dtos import Priority, SplitHubFile
-from libcommon.exceptions import PreviousStepFormatError
+from libcommon.exceptions import PreviousStepFormatError, UnreadableParquetFileError
 from libcommon.resources import CacheMongoResource, QueueMongoResource
 from libcommon.simple_cache import CachedArtifactError, upsert_response
 from libcommon.storage import StrPath
@@ -37,7 +37,7 @@ def prepare_and_clean_mongo(app_config: AppConfig) -> None:
 
 def get_dummy_parquet_buffer(write_page_index: bool = False) -> io.BytesIO:
     dummy_parquet_buffer = io.BytesIO()
-    pq.write_table(pa.table({"a": [0, 1, 2]}), dummy_parquet_buffer, write_page_index=write_page_index)  # type: ignore
+    pq.write_table(pa.table({"a": [0, 1, 2]}), dummy_parquet_buffer, write_page_index=write_page_index)
     return dummy_parquet_buffer
 
 
@@ -308,9 +308,9 @@ def test_compute_libviewer(
             metadata_path = (
                 Path(job_runner.parquet_metadata_directory) / parquet_file_metadata_item["parquet_metadata_subpath"]
             )
-            metadata = pq.read_metadata(metadata_path)  # type: ignore
+            metadata = pq.read_metadata(metadata_path)
             data_buffer = get_dummy_parquet_buffer(write_page_index=write_page_index)
-            expected_metadata = pq.ParquetFile(data_buffer).metadata  # type: ignore
+            expected_metadata = pq.ParquetFile(data_buffer).metadata
             assert metadata.num_columns == expected_metadata.num_columns
             assert metadata.num_rows == expected_metadata.num_rows
             assert metadata.schema == expected_metadata.schema
@@ -318,6 +318,62 @@ def test_compute_libviewer(
             # metadata written by libviewer has different serialized_size
             assert metadata.serialized_size != expected_metadata.serialized_size
 
+    job_runner.post_compute()
+
+
+def test_compute_libviewer_corrupt_footer(
+    app_config: AppConfig,
+    parquet_metadata_directory: StrPath,
+    cache_mongo_resource: CacheMongoResource,
+    queue_mongo_resource: QueueMongoResource,
+    tmp_path: Path,
+) -> None:
+    dataset, config = "corrupt_footer", "config_1"
+    upsert_response(
+        kind="config-parquet",
+        dataset=dataset,
+        dataset_git_revision=REVISION_NAME,
+        config=config,
+        content=ConfigParquetResponse(
+            parquet_files=[
+                SplitHubFile(
+                    dataset=dataset,
+                    config=config,
+                    split="train",
+                    url="https://url1/train/0000.parquet",
+                    filename="filename1",
+                    size=0,
+                ),
+            ],
+            partial=False,
+            features=None,
+        ),
+        http_status=HTTPStatus.OK,
+    )
+    data = bytearray(get_dummy_parquet_buffer().getvalue())
+    footer_length = int.from_bytes(data[-8:-4], "little")
+    data[-8 - footer_length : -8] = b"\xff" * footer_length
+    path = tmp_path / config / "train" / "filename1"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+
+    job_runner = ConfigParquetMetadataJobRunner(
+        job_info={
+            "type": ConfigParquetMetadataJobRunner.get_job_type(),
+            "params": {"dataset": dataset, "revision": REVISION_NAME, "config": config, "split": None},
+            "job_id": "job_id",
+            "priority": Priority.NORMAL,
+            "difficulty": 50,
+            "started_at": None,
+        },
+        app_config=app_config,
+        data_store=f"file://{tmp_path}",
+        parquet_metadata_directory=parquet_metadata_directory,
+    )
+    job_runner.pre_compute()
+    with pytest.raises(UnreadableParquetFileError) as error_info:
+        list(job_runner.compute())
+    assert error_info.value.status_code == HTTPStatus.NOT_IMPLEMENTED
     job_runner.post_compute()
 
 

@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 The HuggingFace Authors.
 
+from http import HTTPStatus
 from unittest.mock import patch
 
 import pytest
+from libcommon.constants import PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE
 from libcommon.operations import OperationsStatistics
+from libcommon.simple_cache import upsert_response
 
-from cache_maintenance.backfill import backfill_datasets, try_backfill_dataset
+from cache_maintenance.backfill import backfill_datasets, backfill_retryable_errors, try_backfill_dataset
 
 from .constants import CI_APP_TOKEN, CI_HUB_ENDPOINT
 
@@ -81,3 +84,17 @@ def test_backfill_datasets() -> None:
     assert statistics.operations.num_backfilled_datasets == num_datasets
     assert statistics.operations.num_untouched_datasets == 0
     assert statistics.operations.num_deleted_datasets == 0
+
+
+def test_backfill_retryable_errors_with_no_selected_dataset() -> None:
+    upsert_response(
+        kind="dataset-config-names",
+        dataset="dataset",
+        dataset_git_revision="revision",
+        content={},
+        http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+        error_code=PREVIOUS_STEP_STILL_PROCESSING_ERROR_CODE,
+    )
+    with patch("cache_maintenance.backfill.backfill_dataset") as mock_backfill_dataset:
+        backfill_retryable_errors(hf_endpoint=CI_HUB_ENDPOINT, blocked_datasets=[], hf_token=CI_APP_TOKEN)
+    mock_backfill_dataset.assert_not_called()

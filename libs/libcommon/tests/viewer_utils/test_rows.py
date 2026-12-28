@@ -3,6 +3,7 @@
 
 from collections.abc import Mapping
 from typing import Literal
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -10,9 +11,9 @@ from datasets import Dataset
 from datasets.table import embed_table_storage
 
 from libcommon.constants import MAX_NUM_ROWS_PER_PAGE
-from libcommon.exceptions import TooBigContentError
-from libcommon.storage_client import StorageClient
-from libcommon.viewer_utils.rows import create_first_rows_response
+from libcommon.exceptions import RowsPostProcessingError, TooBigContentError
+from libcommon.storage_client import StorageClient, StorageClientError
+from libcommon.viewer_utils.rows import create_first_rows_response, transform_rows
 
 from ..constants import (
     CI_HUB_ENDPOINT,
@@ -201,3 +202,26 @@ def test_create_first_rows_response_truncation_on_audio_or_image(
         assert not response["truncated"]
         # ^ no rows have been deleted
         assert len(response["rows"][0]["truncated_cells"]) == (1 if (expected == "truncated_cells") else 0), response
+
+
+def test_transform_rows_does_not_wrap_storage_errors(
+    storage_client: StorageClient, datasets_fixtures: Mapping[str, DatasetFixture]
+) -> None:
+    dataset = datasets_fixtures["image"].dataset.with_format("arrow").map(embed_table_storage)
+    rows = get_dataset_rows_content(dataset=dataset)(rows_max_number=1).rows
+    with (
+        patch.object(storage_client._fs, "open", side_effect=OSError("S3 is unavailable")),
+        pytest.raises(StorageClientError) as exc_info,
+    ):
+        transform_rows(
+            dataset="image",
+            revision=DEFAULT_REVISION,
+            config=DEFAULT_CONFIG,
+            split=DEFAULT_SPLIT,
+            rows=rows,
+            features=dataset.features,
+            storage_client=storage_client,
+            hf_endpoint=CI_HUB_ENDPOINT,
+            hf_token=None,
+        )
+    assert not isinstance(exc_info.value, RowsPostProcessingError)

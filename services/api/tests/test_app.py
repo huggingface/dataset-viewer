@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+from http import HTTPStatus
 from typing import Optional
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from libcommon.simple_cache import upsert_response
 from starlette.testclient import TestClient
 
 from api.app import create_app_with_config
@@ -110,3 +113,21 @@ def test_metrics(client: TestClient) -> None:
     for name in [starlette_requests_metric, steps_processing_time_metric]:
         assert name in metrics, metrics
         assert metrics[name] > 0, metrics
+
+
+def test_cached_dataset_error_stored_as_500_is_served_as_501(client: TestClient) -> None:
+    dataset = "empty-dataset"
+    content = {"error": "The dataset is empty."}
+    upsert_response(
+        kind="dataset-split-names",
+        dataset=dataset,
+        dataset_git_revision="revision",
+        content=content,
+        http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+        error_code="EmptyDatasetError",
+    )
+    with patch("api.routes.endpoint.auth_check", new=AsyncMock()):
+        response = client.get("/splits", params={"dataset": dataset})
+    assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+    assert response.headers["X-Error-Code"] == "EmptyDatasetError"
+    assert response.json() == content

@@ -2,6 +2,7 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
+import ssl
 from collections.abc import Generator
 from typing import Literal, Optional
 
@@ -16,6 +17,11 @@ from libapi.exceptions import (
     RenamedDatasetError,
 )
 from libapi.jwt_token import validate_jwt
+
+# httpx defaults to a truststore.SSLContext, and anyio runs the TLS setup of any SSLContext subclass in its thread
+# pool: when the DuckDB queries hold all its threads, the auth check times out before its connection starts.
+# Building a context costs about 10ms, so it is built once.
+AUTH_CHECK_SSL_CONTEXT = ssl.create_default_context()
 
 
 class RequestAuth(httpx.Auth):
@@ -132,7 +138,7 @@ async def auth_check(
                     f"Checking authentication on the Hugging Face Hub for dataset {dataset}, url: {url}, timeout:"
                     f" {hf_timeout_seconds}, authorization: {auth.authorization}"
                 )
-                async with httpx.AsyncClient() as client:
+                async with httpx.AsyncClient(verify=AUTH_CHECK_SSL_CONTEXT) as client:
                     response = await client.get(url, auth=auth, timeout=hf_timeout_seconds)
             except Exception as err:
                 raise AuthCheckHubRequestError(
