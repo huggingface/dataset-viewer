@@ -189,11 +189,10 @@ def create_webhook_endpoint(
             with StepProfiler(method="webhook_endpoint", step="authenticate"):
                 if has_signature_headers(request.headers):
                     if signature_verifier is None:
-                        logging.warning("/webhook: received signed webhook but WEBHOOK_URL is not configured.")
+                        logging.warning("/webhook: received signed webhook but WEBHOOK_ENDPOINT_ID is not configured.")
                         return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
                     try:
                         await signature_verifier.verify(
-                            method=request.method,
                             headers=request.headers,
                             body=body,
                         )

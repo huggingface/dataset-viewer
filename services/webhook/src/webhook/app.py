@@ -79,9 +79,9 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     signature_verifier = (
         WebhookSignatureVerifier(
             hf_endpoint=app_config.common.hf_endpoint,
-            expected_target_uri=app_config.webhook.url,
+            endpoint_id=app_config.webhook.endpoint_id,
         )
-        if app_config.webhook.url
+        if app_config.webhook.endpoint_id
         else None
     )
 

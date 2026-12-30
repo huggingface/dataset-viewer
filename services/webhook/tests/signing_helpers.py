@@ -10,7 +10,7 @@ from typing import Any, Optional
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from webhook.signature import EXPECTED_ALG, EXPECTED_COVERED_COMPONENTS, EXPECTED_TAG
+from webhook.signature import V3H_CONTEXT, V3H_SIGNATURE_PREFIX
 
 
 def _b64url_nopad(data: bytes) -> str:
@@ -56,52 +56,52 @@ class SigningKeyPair:
             "pub": self.pub_b64url,
         }
 
+    def sign_token(
+        self,
+        *,
+        body: bytes,
+        endpoint_id: str,
+        webhook_id: str = "msg_delivery_1",
+        timestamp: int = 1_700_000_050,
+        context: Optional[bytes] = V3H_CONTEXT,
+        prefix: str = V3H_SIGNATURE_PREFIX,
+        sig_bytes_override: Optional[bytes] = None,
+    ) -> str:
+        content = f"{endpoint_id}.{webhook_id}.{timestamp}.".encode("utf-8") + body
+        if sig_bytes_override is not None:
+            sig_bytes = sig_bytes_override
+        elif context is None:
+            sig_bytes = self.private_key.sign(content)
+        else:
+            sig_bytes = self.private_key.sign(content, context=context)
+        sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+        return f"{prefix}{sig_b64}"
+
     def sign_headers(
         self,
         *,
         body: bytes,
-        target_uri: str,
-        webhook_id: str = "wh_delivery_1",
-        created: int = 1_700_000_000,
-        expires: int = 1_700_000_300,
-        method: str = "POST",
-        alg: str = EXPECTED_ALG,
-        tag: Optional[str] = EXPECTED_TAG,
-        keyid: Optional[str] = None,
-        label: str = "sig1",
-        covered_components: tuple[str, ...] = EXPECTED_COVERED_COMPONENTS,
-        content_digest: Optional[str] = None,
-        extra_params: str = "",
+        endpoint_id: str,
+        webhook_id: str = "msg_delivery_1",
+        timestamp: int = 1_700_000_050,
+        context: Optional[bytes] = V3H_CONTEXT,
+        prefix: str = V3H_SIGNATURE_PREFIX,
         sig_bytes_override: Optional[bytes] = None,
+        extra_tokens: tuple[str, ...] = (),
+        prepend_tokens: tuple[str, ...] = (),
     ) -> dict[str, str]:
-        if content_digest is None:
-            digest_b64 = base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
-            content_digest = f"sha-256=:{digest_b64}:"
-        effective_kid = self.kid if keyid is None else keyid
-        components_str = " ".join(f'"{c}"' for c in covered_components)
-        param_parts = [
-            f"created={created}",
-            f"expires={expires}",
-            f'keyid="{effective_kid}"',
-            f'alg="{alg}"',
-        ]
-        if tag is not None:
-            param_parts.append(f'tag="{tag}"')
-        sig_params = f"({components_str});" + ";".join(param_parts) + extra_params
-        signature_base = "\n".join(
-            (
-                f'"@method": {method}',
-                f'"@target-uri": {target_uri}',
-                f'"content-digest": {content_digest}',
-                f'"webhook-id": {webhook_id}',
-                f'"@signature-params": {sig_params}',
-            )
-        ).encode("ascii")
-        sig_bytes = sig_bytes_override if sig_bytes_override is not None else self.private_key.sign(signature_base)
-        sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+        token = self.sign_token(
+            body=body,
+            endpoint_id=endpoint_id,
+            webhook_id=webhook_id,
+            timestamp=timestamp,
+            context=context,
+            prefix=prefix,
+            sig_bytes_override=sig_bytes_override,
+        )
+        all_tokens = (*prepend_tokens, token, *extra_tokens)
         return {
-            "Content-Digest": content_digest,
             "Webhook-Id": webhook_id,
-            "Signature-Input": f"{label}={sig_params}",
-            "Signature": f"{label}=:{sig_b64}:",
+            "Webhook-Timestamp": str(timestamp),
+            "Webhook-Signature": " ".join(all_tokens),
         }

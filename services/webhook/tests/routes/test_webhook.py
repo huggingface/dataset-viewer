@@ -284,7 +284,7 @@ def test_process_payload_convert_refs(
         assert mock_update_dataset.call_count == int(does_update)
 
 
-EXPECTED_WEBHOOK_URL = "https://datasets-server.huggingface.co/webhook"
+EXPECTED_ENDPOINT_ID = "ep_datasets_server_prod"
 FIXED_NOW = 1_700_000_050.0
 VALID_WEBHOOK_PAYLOAD: dict[str, Any] = {
     "event": "add",
@@ -319,7 +319,7 @@ def _create_verifier_with_keys(
     keys: list[dict[str, Any]],
     *,
     status_code: int = 200,
-    expected_target_uri: str = EXPECTED_WEBHOOK_URL,
+    endpoint_id: str = EXPECTED_ENDPOINT_ID,
 ) -> WebhookSignatureVerifier:
     def handler(_request: httpx.Request) -> httpx.Response:
         if status_code != 200:
@@ -328,7 +328,7 @@ def _create_verifier_with_keys(
 
     return WebhookSignatureVerifier(
         hf_endpoint="https://huggingface.co",
-        expected_target_uri=expected_target_uri,
+        endpoint_id=endpoint_id,
         transport=httpx.MockTransport(handler),
         wall_clock=lambda: FIXED_NOW,
         monotonic_clock=lambda: 1000.0,
@@ -340,7 +340,12 @@ def test_webhook_route_valid_mldsa65_signature_and_replay() -> None:
     verifier = _create_verifier_with_keys([key.to_jwk()])
     client = _create_route_client(hf_webhook_secret="legacy-secret", signature_verifier=verifier)
     raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD, separators=(",", ":")).encode("utf-8")
-    headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL, webhook_id="wh-route-1")
+    headers = key.sign_headers(
+        body=raw_body,
+        endpoint_id=EXPECTED_ENDPOINT_ID,
+        webhook_id="msg-route-1",
+        timestamp=int(FIXED_NOW),
+    )
 
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
@@ -361,20 +366,26 @@ def test_webhook_route_valid_mldsa65_signature_and_replay() -> None:
         assert mock_process.call_count == 1
 
 
-def test_webhook_route_ignores_spoofed_host_and_forwarded_proto() -> None:
+def test_webhook_route_binds_configured_endpoint_id_never_request_headers() -> None:
     key = SigningKeyPair.generate()
     verifier = _create_verifier_with_keys([key.to_jwk()])
     client = _create_route_client(signature_verifier=verifier)
     raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
 
-    # Signature bound to configured WEBHOOK_URL succeeds even when Host/X-Forwarded-Proto are spoofed
-    good_headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL, webhook_id="wh-host-1")
+    # Signature bound to configured WEBHOOK_ENDPOINT_ID succeeds even with spoofed headers
+    good_headers = key.sign_headers(
+        body=raw_body,
+        endpoint_id=EXPECTED_ENDPOINT_ID,
+        webhook_id="msg-ep-1",
+        timestamp=int(FIXED_NOW),
+    )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
             "/webhook",
             content=raw_body,
             headers={
                 **good_headers,
+                "X-Webhook-Endpoint-Id": "ep_attacker",
                 "Host": "evil.example.com",
                 "X-Forwarded-Proto": "http",
                 "content-type": "application/json",
@@ -383,9 +394,12 @@ def test_webhook_route_ignores_spoofed_host_and_forwarded_proto() -> None:
         assert resp.status_code == 200, resp.text
         assert mock_process.call_count == 1
 
-    # Signature bound to spoofed Host header must be rejected
+    # Signature bound to a different endpoint_id (even if advertised in request headers) is rejected
     evil_headers = key.sign_headers(
-        body=raw_body, target_uri="http://evil.example.com/webhook", webhook_id="wh-host-2"
+        body=raw_body,
+        endpoint_id="ep_attacker",
+        webhook_id="msg-ep-2",
+        timestamp=int(FIXED_NOW),
     )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
@@ -393,8 +407,7 @@ def test_webhook_route_ignores_spoofed_host_and_forwarded_proto() -> None:
             content=raw_body,
             headers={
                 **evil_headers,
-                "Host": "evil.example.com",
-                "X-Forwarded-Proto": "http",
+                "X-Webhook-Endpoint-Id": "ep_attacker",
                 "content-type": "application/json",
             },
         )
@@ -408,8 +421,14 @@ def test_webhook_route_no_downgrade_to_secret_when_signature_present() -> None:
     client = _create_route_client(hf_webhook_secret="legacy-secret", signature_verifier=verifier)
     raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
 
-    # Invalid signature (wrong tag) + valid x-webhook-secret must NOT fall back to secret
-    bad_headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL, tag="hf-webhook")
+    # Invalid signature (wrong FIPS 204 context) + valid x-webhook-secret must NOT fall back to secret
+    bad_headers = key.sign_headers(
+        body=raw_body,
+        endpoint_id=EXPECTED_ENDPOINT_ID,
+        webhook_id="msg-bad-ctx",
+        timestamp=int(FIXED_NOW),
+        context=b"",
+    )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
             "/webhook",
@@ -419,13 +438,27 @@ def test_webhook_route_no_downgrade_to_secret_when_signature_present() -> None:
         assert resp.status_code == 401, resp.text
         assert mock_process.call_count == 0
 
-    # Partial signature headers + valid x-webhook-secret must NOT fall back to secret
+    # Partial signature headers (Webhook-Signature without Webhook-Id/Timestamp) must NOT fall back to secret
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
             "/webhook",
             content=raw_body,
             headers={
-                "Signature-Input": bad_headers["Signature-Input"],
+                "Webhook-Signature": bad_headers["Webhook-Signature"],
+                "x-webhook-secret": "legacy-secret",
+                "content-type": "application/json",
+            },
+        )
+        assert resp.status_code == 401, resp.text
+        assert mock_process.call_count == 0
+
+    # Empty Webhook-Signature header must NOT fall back to secret
+    with patch("webhook.routes.webhook.process_payload") as mock_process:
+        resp = client.post(
+            "/webhook",
+            content=raw_body,
+            headers={
+                "Webhook-Signature": "",
                 "x-webhook-secret": "legacy-secret",
                 "content-type": "application/json",
             },
@@ -434,11 +467,11 @@ def test_webhook_route_no_downgrade_to_secret_when_signature_present() -> None:
         assert mock_process.call_count == 0
 
 
-def test_webhook_route_signed_request_fails_closed_when_webhook_url_unset() -> None:
+def test_webhook_route_signed_request_fails_closed_when_endpoint_id_unset() -> None:
     key = SigningKeyPair.generate()
     client = _create_route_client(hf_webhook_secret="legacy-secret", signature_verifier=None)
     raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-    headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL)
+    headers = key.sign_headers(body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, timestamp=int(FIXED_NOW))
 
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
@@ -457,7 +490,9 @@ def test_webhook_route_tampered_body_expired_and_jwks_unavailable() -> None:
     # Tampered body
     verifier = _create_verifier_with_keys([key.to_jwk()])
     client = _create_route_client(signature_verifier=verifier)
-    headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL, webhook_id="wh-tamper")
+    headers = key.sign_headers(
+        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-tamper", timestamp=int(FIXED_NOW)
+    )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
             "/webhook",
@@ -467,13 +502,12 @@ def test_webhook_route_tampered_body_expired_and_jwks_unavailable() -> None:
         assert resp.status_code == 401, resp.text
         assert mock_process.call_count == 0
 
-    # Expired signature
+    # Expired signature (> 5 minutes old)
     expired_headers = key.sign_headers(
         body=raw_body,
-        target_uri=EXPECTED_WEBHOOK_URL,
-        created=int(FIXED_NOW) - 400,
-        expires=int(FIXED_NOW) - 1,
-        webhook_id="wh-expired",
+        endpoint_id=EXPECTED_ENDPOINT_ID,
+        timestamp=int(FIXED_NOW) - 301,
+        webhook_id="msg-expired",
     )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = client.post(
@@ -487,7 +521,9 @@ def test_webhook_route_tampered_body_expired_and_jwks_unavailable() -> None:
     # JWKS unavailable -> 503
     unavail_verifier = _create_verifier_with_keys([], status_code=503)
     unavail_client = _create_route_client(signature_verifier=unavail_verifier)
-    valid_headers = key.sign_headers(body=raw_body, target_uri=EXPECTED_WEBHOOK_URL, webhook_id="wh-unavail")
+    valid_headers = key.sign_headers(
+        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-unavail", timestamp=int(FIXED_NOW)
+    )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
         resp = unavail_client.post(
             "/webhook",
@@ -534,11 +570,11 @@ def test_webhook_route_legacy_secret_fallback_and_unconfigured_rejection() -> No
 
 
 def test_webhook_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("WEBHOOK_URL", raising=False)
-    assert WebhookConfig.from_env().url is None
+    monkeypatch.delenv("WEBHOOK_ENDPOINT_ID", raising=False)
+    assert WebhookConfig.from_env().endpoint_id is None
 
-    monkeypatch.setenv("WEBHOOK_URL", "   ")
-    assert WebhookConfig.from_env().url is None
+    monkeypatch.setenv("WEBHOOK_ENDPOINT_ID", "   ")
+    assert WebhookConfig.from_env().endpoint_id is None
 
-    monkeypatch.setenv("WEBHOOK_URL", f" {EXPECTED_WEBHOOK_URL} ")
-    assert WebhookConfig.from_env().url == EXPECTED_WEBHOOK_URL
+    monkeypatch.setenv("WEBHOOK_ENDPOINT_ID", f" {EXPECTED_ENDPOINT_ID} ")
+    assert WebhookConfig.from_env().endpoint_id == EXPECTED_ENDPOINT_ID

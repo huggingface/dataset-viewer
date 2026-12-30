@@ -14,7 +14,7 @@ See [../../libs/libcommon/README.md](../../libs/libcommon/README.md) for more in
 
 ### Webhook
 
-- `WEBHOOK_URL`: the expected webhook URL used as `@target-uri` when verifying RFC 9421 + RFC 9530 ML-DSA-65 Hub system webhook signatures (public keys are fetched lazily from `{COMMON_HF_ENDPOINT}/api/keys/webhooks`). During rollout, unsigned requests fall back to `API_HF_WEBHOOK_SECRET` when configured; requests carrying `Signature` or `Signature-Input` headers always require valid signature verification and never fall back to `X-Webhook-Secret`. Defaults to empty.
+- `WEBHOOK_ENDPOINT_ID`: the configured Hub webhook `_id` bound into the signed content (`{endpoint_id}.{msg_id}.{timestamp}.{raw_body}`) when verifying Standard Webhooks `v3h` (ML-DSA-65) Hub system webhook signatures (public keys are fetched lazily from `{COMMON_HF_ENDPOINT}/api/keys/webhooks`). During rollout, unsigned requests fall back to `API_HF_WEBHOOK_SECRET` when configured; requests carrying a `Webhook-Signature` header always require valid `v3h` verification and never fall back to `X-Webhook-Secret`. Defaults to empty.
 
 ### Committer
 
