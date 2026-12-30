@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import hmac
+import json
 import logging
 from typing import Any, Literal, Optional, TypedDict
 
@@ -13,6 +15,13 @@ from libcommon.prometheus import StepProfiler
 from libcommon.storage_client import StorageClient
 from starlette.requests import Request
 from starlette.responses import Response
+
+from webhook.signature import (
+    WebhookSignatureError,
+    WebhookSignatureUnavailableError,
+    WebhookSignatureVerifier,
+    has_signature_headers,
+)
 
 schema = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -170,41 +179,69 @@ def create_webhook_endpoint(
     hf_webhook_secret: Optional[str] = None,
     storage_clients: Optional[list[StorageClient]] = None,
     committer_hf_token: Optional[str] = None,
+    signature_verifier: Optional[WebhookSignatureVerifier] = None,
 ) -> Endpoint:
     async def webhook_endpoint(request: Request) -> Response:
         with StepProfiler(method="webhook_endpoint", step="all"):
+            with StepProfiler(method="webhook_endpoint", step="read body"):
+                body = await request.body()
+
+            with StepProfiler(method="webhook_endpoint", step="authenticate"):
+                if has_signature_headers(request.headers):
+                    if signature_verifier is None:
+                        logging.warning("/webhook: received signed webhook but WEBHOOK_URL is not configured.")
+                        return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
+                    try:
+                        await signature_verifier.verify(
+                            method=request.method,
+                            headers=request.headers,
+                            body=body,
+                        )
+                    except WebhookSignatureUnavailableError as e:
+                        logging.warning(f"/webhook: webhook signature verification unavailable: {e}")
+                        return get_response(
+                            {
+                                "status": "error",
+                                "error": "Webhook signature verification is temporarily unavailable.",
+                            },
+                            503,
+                        )
+                    except WebhookSignatureError as e:
+                        logging.info(f"/webhook: invalid webhook signature: {e}")
+                        return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
+                elif hf_webhook_secret:
+                    secret = request.headers.get("x-webhook-secret")
+                    if secret is None or not hmac.compare_digest(
+                        secret.encode("utf-8"), hf_webhook_secret.encode("utf-8")
+                    ):
+                        logging.info("/webhook: the sender is not trusted.")
+                        return get_response(
+                            {"status": "error", "error": "The sender is not trusted. Retry with a valid secret."}, 400
+                        )
+                else:
+                    logging.info("/webhook: the sender is not trusted (no webhook authentication configured).")
+                    return get_response({"status": "error", "error": "The sender is not trusted."}, 400)
+
             with StepProfiler(method="webhook_endpoint", step="get JSON"):
                 try:
-                    json = await request.json()
+                    json_body = json.loads(body)
                 except Exception:
                     content = {"status": "error", "error": "the body could not be parsed as a JSON"}
                     logging.info("/webhook: the body could not be parsed as a JSON.")
                     return get_response(content, 400)
-            logging.info(f"/webhook: {json}")
+            logging.info(f"/webhook: {json_body}")
             with StepProfiler(method="webhook_endpoint", step="parse payload and headers"):
                 try:
-                    payload = parse_payload(json)
+                    payload = parse_payload(json_body)
                 except ValidationError as e:
                     content = {"status": "error", "error": "the JSON payload is invalid"}
-                    logging.info(f"/webhook: the JSON body is invalid. JSON: {json}. Error: {e}")
+                    logging.info(f"/webhook: the JSON body is invalid. JSON: {json_body}. Error: {e}")
                     return get_response(content, 400)
                 except Exception as e:
                     logging.exception("Unexpected error", exc_info=e)
                     content = {"status": "error", "error": "unexpected error"}
                     logging.warning(f"/webhook: unexpected error while parsing the JSON body is invalid. Error: {e}")
                     return get_response(content, 500)
-
-                HEADER = "x-webhook-secret"
-                trust_sender = (
-                    hf_webhook_secret is not None
-                    and (secret := request.headers.get(HEADER)) is not None
-                    and secret == hf_webhook_secret
-                )
-                if not trust_sender:
-                    logging.info(f"/webhook: the sender is not trusted. JSON: {json}")
-                    return get_response(
-                        {"status": "error", "error": "The sender is not trusted. Retry with a valid secret."}, 400
-                    )
 
             with StepProfiler(method="webhook_endpoint", step="process payload"):
                 try:
@@ -220,7 +257,7 @@ def create_webhook_endpoint(
                 except CustomError as e:
                     content = {"status": "error", "error": "the dataset is not supported"}
                     dataset = payload["repo"]["name"]
-                    logging.debug(f"/webhook: the dataset {dataset} is not supported. JSON: {json}. Error: {e}")
+                    logging.debug(f"/webhook: the dataset {dataset} is not supported. JSON: {json_body}. Error: {e}")
                     return get_response(content, 400)
                 content = {"status": "ok"}
                 return get_response(content, 200)

@@ -746,6 +746,9 @@ workers:
     tolerations: []
 
 webhook:
+  # Expected webhook URL used as RFC 9421 @target-uri when verifying signed Hub webhooks
+  # (e.g. "https://datasets-server.huggingface.co/webhook"). Leave empty until configured.
+  url: ""
   # Number of seconds to set in the `max-age` header on data endpoints
   maxAgeLong: "120"
   # Number of seconds to set in the `max-age` header on technical endpoints

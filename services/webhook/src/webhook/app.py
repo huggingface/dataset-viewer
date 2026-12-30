@@ -22,6 +22,7 @@ from starlette_prometheus import PrometheusMiddleware
 
 from webhook.config import AppConfig
 from webhook.routes.webhook import create_webhook_endpoint
+from webhook.signature import WebhookSignatureVerifier
 
 
 def create_app() -> Starlette:
@@ -75,6 +76,15 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
     if not queue_resource.is_available():
         raise RuntimeError("The connection to the queue database could not be established. Exiting.")
 
+    signature_verifier = (
+        WebhookSignatureVerifier(
+            hf_endpoint=app_config.common.hf_endpoint,
+            expected_target_uri=app_config.webhook.url,
+        )
+        if app_config.webhook.url
+        else None
+    )
+
     routes = [
         Route("/healthcheck", endpoint=healthcheck_endpoint),
         Route("/metrics", endpoint=create_metrics_endpoint()),
@@ -89,6 +99,7 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
                 hf_timeout_seconds=app_config.api.hf_timeout_seconds,
                 storage_clients=storage_clients,
                 committer_hf_token=app_config.committer.hf_token,
+                signature_verifier=signature_verifier,
             ),
             methods=["POST"],
         ),
