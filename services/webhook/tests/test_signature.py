@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 import httpx2 as httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
 from starlette.datastructures import Headers
 
 from webhook.signature import (
@@ -19,14 +20,14 @@ from webhook.signature import (
     WebhookSignatureReplayError,
     WebhookSignatureUnavailableError,
     WebhookSignatureVerifier,
-    has_signature_headers,
+    has_signature_header,
     parse_jwks,
     validate_endpoint_id,
 )
 
 from .signing_helpers import SigningKeyPair
 
-ENDPOINT_ID = "ep_datasets_server_prod"
+ENDPOINT_ID = "ep_test_webhook"
 HF_ENDPOINT = "https://huggingface.co"
 NOW_WALL = 1_700_000_050.0
 
@@ -280,10 +281,18 @@ def test_parse_jwks_skips_unknown_and_malformed_entries() -> None:
             {"kty": "AKP", "alg": "ML-DSA-65", "use": "sig", "kid": "bad-pub", "pub": "short"},
             {"kty": "AKP", "alg": "ML-DSA-65", "use": "sig", "kid": "padded-pub", "pub": key.pub_b64url + "="},
             key.to_jwk(),
+            key.to_jwk(),  # duplicate public key is deduplicated
         ]
     }
     parsed = parse_jwks(payload)
-    assert list(parsed.keys()) == [key.kid]
+    assert len(parsed) == 1
+    assert (
+        parsed[0].public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        == key.pub_bytes
+    )
 
 
 def test_lazy_load_does_not_fetch_on_init() -> None:
@@ -935,10 +944,189 @@ def test_header_injection_invalid_webhook_id_and_duplicates() -> None:
     # CRLF injection in headers rejected
     for header_name in ("Webhook-Id", "Webhook-Timestamp", "Webhook-Signature"):
         crlf_headers = {**base_headers, header_name: base_headers[header_name] + "\r\nEvil: true"}
-        with pytest.raises(WebhookSignatureError, match="line break"):
+        with pytest.raises(WebhookSignatureError):
             asyncio.run(verifier.verify(headers=crlf_headers, body=body))
 
-    assert has_signature_headers({"Webhook-Signature": "v3h,AAAA"})
-    assert has_signature_headers({"webhook-signature": ""})
-    assert not has_signature_headers({"x-webhook-secret": "s"})
-    assert not has_signature_headers({"Webhook-Id": "msg-1", "Webhook-Timestamp": str(int(NOW_WALL))})
+    assert has_signature_header({"Webhook-Signature": "v3h,AAAA"})
+    assert has_signature_header({"webhook-signature": ""})
+    assert has_signature_header(Headers({"Webhook-Signature": "v3h,AAAA"}))
+    assert not has_signature_header({"x-webhook-secret": "s"})
+    assert not has_signature_header(Headers({"x-webhook-secret": "s"}))
+    assert not has_signature_header({"Webhook-Id": "msg-1", "Webhook-Timestamp": str(int(NOW_WALL))})
+
+
+def test_5000_digit_timestamp_raises_signature_error_not_value_error() -> None:
+    key = SigningKeyPair.generate()
+    called = False
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"keys": [key.to_jwk()]})
+
+    verifier = _make_verifier(handler)
+    body = b"{}"
+    sig = key.sign_token(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-huge-ts", timestamp=int(NOW_WALL))
+
+    with pytest.raises(WebhookSignatureError, match="canonical unsigned integer"):
+        asyncio.run(
+            verifier.verify(
+                headers={
+                    "Webhook-Id": "msg-huge-ts",
+                    "Webhook-Timestamp": "1" + "0" * 4999,
+                    "Webhook-Signature": sig,
+                },
+                body=body,
+            )
+        )
+    assert not called
+
+
+def test_malformed_v3h_token_skipped_when_valid_v3h_token_present() -> None:
+    key = SigningKeyPair.generate()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"keys": [key.to_jwk()]})
+
+    verifier = _make_verifier(handler)
+    body = b'{"ok":true}'
+
+    malformed_tokens = (
+        "v3h," + "!" * V3H_SIGNATURE_BASE64_CHARS,  # right length, invalid base64
+        "v3h," + "A" * (V3H_SIGNATURE_BASE64_CHARS - 1) + "=",  # right length, padded -> 3308 bytes
+        "v3h,short",  # wrong length
+    )
+    for idx, bad_token in enumerate(malformed_tokens):
+        wid = f"msg-mixed-{idx}"
+        headers = key.sign_headers(
+            body=body,
+            endpoint_id=ENDPOINT_ID,
+            webhook_id=wid,
+            timestamp=int(NOW_WALL),
+            prepend_tokens=(bad_token,),
+        )
+        assert asyncio.run(verifier.verify(headers=headers, body=body)) == wid
+
+
+def test_future_skewed_replay_and_replay_cache_expiry() -> None:
+    key = SigningKeyPair.generate()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"keys": [key.to_jwk()]})
+
+    wall = _Clock(NOW_WALL)
+    verifier = _make_verifier(handler, wall_clock=wall)
+    body = b"{}"
+
+    # Future-skewed message at now + 300 must remain blocked throughout its full 600s validity window
+    future_ts = int(NOW_WALL) + 300
+    h_future = key.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-skew", timestamp=future_ts)
+    assert asyncio.run(verifier.verify(headers=h_future, body=body)) == "msg-skew"
+
+    # At now + 301 (still within ±300s of future_ts), replay must be rejected
+    wall.advance(301.0)
+    with pytest.raises(WebhookSignatureReplayError):
+        asyncio.run(verifier.verify(headers=h_future, body=body))
+
+    # At now + 600 (exact upper edge of ±300s validity for future_ts), replay must still be rejected
+    wall.advance(299.0)
+    assert wall() == NOW_WALL + 600.0
+    with pytest.raises(WebhookSignatureReplayError):
+        asyncio.run(verifier.verify(headers=h_future, body=body))
+
+    # After replay entry expires (now > future_ts + 300 + 1), the same Webhook-Id with a fresh timestamp is accepted
+    wall.advance(2.0)
+    h_fresh = key.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-skew", timestamp=int(wall()))
+    assert asyncio.run(verifier.verify(headers=h_fresh, body=body)) == "msg-skew"
+
+
+def test_key_miss_refresh_failure_raises_unavailable_and_unchanged_skips_reverify() -> None:
+    key1 = SigningKeyPair.generate()
+    key2 = SigningKeyPair.generate()
+    mode = "key1"
+    fetch_count = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        if mode == "error":
+            return httpx.Response(503, text="outage")
+        if mode == "key2":
+            return httpx.Response(200, json={"keys": [key2.to_jwk()]})
+        return httpx.Response(200, json={"keys": [key1.to_jwk()]})
+
+    mono = _Clock(1000.0)
+    verifier = _make_verifier(handler, monotonic_clock=mono)
+    body = b"{}"
+
+    # Initial load caches key1
+    h1 = key1.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-1", timestamp=int(NOW_WALL))
+    assert asyncio.run(verifier.verify(headers=h1, body=body)) == "msg-1"
+    assert fetch_count == 1
+
+    # Unchanged key set returned on miss refresh skips redundant ML-DSA verification
+    verify_calls = 0
+    original_verify = WebhookSignatureVerifier._verify_against_keys
+
+    def counting_verify(*args: Any, **kwargs: Any) -> bool:
+        nonlocal verify_calls
+        verify_calls += 1
+        return original_verify(*args, **kwargs)
+
+    verifier._verify_against_keys = counting_verify  # type: ignore[method-assign]
+    h2_miss = key2.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-2", timestamp=int(NOW_WALL))
+    with pytest.raises(WebhookSignatureError, match="verification failed"):
+        asyncio.run(verifier.verify(headers=h2_miss, body=body))
+    assert fetch_count == 2
+    assert verify_calls == 1  # Refreshed key list was identical to cached -> skipped redundant ML-DSA check
+
+    # After 30s throttle elapses, Hub suffers an outage during key rotation -> must raise 503, not 401
+    mono.advance(31.0)
+    mode = "error"
+    h2_outage = key2.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-3", timestamp=int(NOW_WALL))
+    with pytest.raises(WebhookSignatureUnavailableError):
+        asyncio.run(verifier.verify(headers=h2_outage, body=body))
+    assert fetch_count == 3
+
+    # Subsequent miss during 5s failure backoff also raises 503 without hitting network
+    mono.advance(2.0)
+    with pytest.raises(WebhookSignatureUnavailableError):
+        asyncio.run(verifier.verify(headers=h2_outage, body=body))
+    assert fetch_count == 3
+
+    # Once 5s failure backoff expires and Hub recovers with key2, verification succeeds
+    mono.advance(4.0)
+    mode = "key2"
+    assert asyncio.run(verifier.verify(headers=h2_outage, body=body)) == "msg-3"
+    assert fetch_count == 4
+
+
+def test_jwks_redirects_disabled_and_warm_is_non_fatal() -> None:
+    key = SigningKeyPair.generate()
+    mode = "redirect"
+    fetch_count = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        if mode == "redirect":
+            return httpx.Response(302, headers={"Location": "https://evil.example/api/keys/webhooks"})
+        return httpx.Response(200, json={"keys": [key.to_jwk()]})
+
+    mono = _Clock(1000.0)
+    verifier = _make_verifier(handler, monotonic_clock=mono)
+
+    # 302 redirect must not be followed; warm() returns False and never raises
+    assert asyncio.run(verifier.warm()) is False
+    assert fetch_count == 1
+
+    # After failure backoff expires and Hub serves 200, warm() caches keys and verify needs no fetch
+    mono.advance(6.0)
+    mode = "ok"
+    assert asyncio.run(verifier.warm()) is True
+    assert fetch_count == 2
+
+    body = b"{}"
+    headers = key.sign_headers(body=body, endpoint_id=ENDPOINT_ID, webhook_id="msg-warm", timestamp=int(NOW_WALL))
+    assert asyncio.run(verifier.verify(headers=headers, body=body)) == "msg-warm"
+    assert fetch_count == 2

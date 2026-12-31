@@ -29,9 +29,8 @@ class WebhookConfig:
     def from_env(cls) -> "WebhookConfig":
         env = Env(expand_vars=True)
         with env.prefixed("WEBHOOK_"):
-            raw_endpoint_id = env.str(name="ENDPOINT_ID", default=WEBHOOK_ENDPOINT_ID)
-            endpoint_id = raw_endpoint_id.strip() if isinstance(raw_endpoint_id, str) else None
-            return cls(endpoint_id=endpoint_id or None)
+            endpoint_id = env.str(name="ENDPOINT_ID", default=WEBHOOK_ENDPOINT_ID or "").strip() or None
+            return cls(endpoint_id=endpoint_id)
 
 
 @dataclass(frozen=True)
