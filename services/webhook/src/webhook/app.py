@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import logging
 from contextlib import asynccontextmanager
 
 from libapi.config import UvicornConfig
@@ -84,6 +85,8 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
         if app_config.webhook.endpoint_id
         else None
     )
+    if signature_verifier is None:
+        logging.warning("WEBHOOK_ENDPOINT_ID is not configured; all /webhook requests will be rejected.")
 
     routes = [
         Route("/healthcheck", endpoint=healthcheck_endpoint),
@@ -92,7 +95,6 @@ def create_app_with_config(app_config: AppConfig) -> Starlette:
         Route(
             "/webhook",
             endpoint=create_webhook_endpoint(
-                hf_webhook_secret=app_config.api.hf_webhook_secret,
                 blocked_datasets=app_config.common.blocked_datasets,
                 hf_endpoint=app_config.common.hf_endpoint,
                 hf_token=app_config.common.hf_token,

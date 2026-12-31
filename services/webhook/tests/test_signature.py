@@ -20,7 +20,6 @@ from webhook.signature import (
     WebhookSignatureReplayError,
     WebhookSignatureUnavailableError,
     WebhookSignatureVerifier,
-    has_signature_header,
     parse_jwks,
     validate_endpoint_id,
 )
@@ -946,13 +945,6 @@ def test_header_injection_invalid_webhook_id_and_duplicates() -> None:
         crlf_headers = {**base_headers, header_name: base_headers[header_name] + "\r\nEvil: true"}
         with pytest.raises(WebhookSignatureError):
             asyncio.run(verifier.verify(headers=crlf_headers, body=body))
-
-    assert has_signature_header({"Webhook-Signature": "v3h,AAAA"})
-    assert has_signature_header({"webhook-signature": ""})
-    assert has_signature_header(Headers({"Webhook-Signature": "v3h,AAAA"}))
-    assert not has_signature_header({"x-webhook-secret": "s"})
-    assert not has_signature_header(Headers({"x-webhook-secret": "s"}))
-    assert not has_signature_header({"Webhook-Id": "msg-1", "Webhook-Timestamp": str(int(NOW_WALL))})
 
 
 def test_5000_digit_timestamp_raises_signature_error_not_value_error() -> None:

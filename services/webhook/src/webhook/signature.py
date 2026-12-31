@@ -87,13 +87,6 @@ class ParsedSignatureHeaders:
     verified_at: float
 
 
-def has_signature_header(headers: Union[Headers, Mapping[str, str]]) -> bool:
-    """Return True if the `Webhook-Signature` header is present."""
-    if isinstance(headers, Headers):
-        return "webhook-signature" in headers
-    return any(key.lower() == "webhook-signature" for key in headers)
-
-
 def validate_endpoint_id(endpoint_id: str) -> str:
     """Validate a configured Hub webhook endpoint ID for Standard Webhooks `v3h` binding."""
     if not endpoint_id or endpoint_id != endpoint_id.strip():

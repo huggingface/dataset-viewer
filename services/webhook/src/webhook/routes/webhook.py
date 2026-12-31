@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
-import hmac
 import json
 import logging
 from typing import Any, Literal, Optional, TypedDict
@@ -17,11 +16,9 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from webhook.signature import (
-    ParsedSignatureHeaders,
     WebhookSignatureError,
     WebhookSignatureUnavailableError,
     WebhookSignatureVerifier,
-    has_signature_header,
 )
 
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -202,7 +199,6 @@ def create_webhook_endpoint(
     hf_endpoint: str,
     hf_token: Optional[str] = None,
     hf_timeout_seconds: Optional[float] = None,
-    hf_webhook_secret: Optional[str] = None,
     storage_clients: Optional[list[StorageClient]] = None,
     committer_hf_token: Optional[str] = None,
     signature_verifier: Optional[WebhookSignatureVerifier] = None,
@@ -210,28 +206,15 @@ def create_webhook_endpoint(
 ) -> Endpoint:
     async def webhook_endpoint(request: Request) -> Response:
         with StepProfiler(method="webhook_endpoint", step="all"):
-            parsed_signature: Optional[ParsedSignatureHeaders] = None
             with StepProfiler(method="webhook_endpoint", step="authenticate headers"):
-                if signature_verifier is not None and has_signature_header(request.headers):
-                    # When WEBHOOK_ENDPOINT_ID is configured, requests carrying Webhook-Signature
-                    # must pass v3h verification and never downgrade to X-Webhook-Secret.
-                    try:
-                        parsed_signature = signature_verifier.parse_headers(request.headers)
-                    except WebhookSignatureError as e:
-                        logging.info(f"/webhook: invalid webhook signature headers: {e}")
-                        return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
-                elif hf_webhook_secret:
-                    secret = request.headers.get("x-webhook-secret")
-                    if secret is None or not hmac.compare_digest(
-                        secret.encode("utf-8"), hf_webhook_secret.encode("utf-8")
-                    ):
-                        logging.info("/webhook: the sender is not trusted.")
-                        return get_response(
-                            {"status": "error", "error": "The sender is not trusted. Retry with a valid secret."}, 400
-                        )
-                else:
-                    logging.info("/webhook: the sender is not trusted (no webhook authentication configured).")
-                    return get_response({"status": "error", "error": "The sender is not trusted."}, 400)
+                if signature_verifier is None:
+                    logging.info("/webhook: the sender is not trusted (WEBHOOK_ENDPOINT_ID is not configured).")
+                    return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
+                try:
+                    parsed_signature = signature_verifier.parse_headers(request.headers)
+                except WebhookSignatureError as e:
+                    logging.info(f"/webhook: invalid webhook signature headers: {e}")
+                    return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
 
             with StepProfiler(method="webhook_endpoint", step="read body"):
                 try:
@@ -240,22 +223,21 @@ def create_webhook_endpoint(
                     logging.info(f"/webhook: request body exceeds {max_body_bytes} bytes.")
                     return get_response({"status": "error", "error": "Request body too large"}, 413)
 
-            if signature_verifier is not None and parsed_signature is not None:
-                with StepProfiler(method="webhook_endpoint", step="verify signature"):
-                    try:
-                        await signature_verifier.verify_body(parsed_signature, body, record_replay=False)
-                    except WebhookSignatureUnavailableError as e:
-                        logging.warning(f"/webhook: webhook signature verification unavailable: {e}")
-                        return get_response(
-                            {
-                                "status": "error",
-                                "error": "Webhook signature verification is temporarily unavailable.",
-                            },
-                            503,
-                        )
-                    except WebhookSignatureError as e:
-                        logging.info(f"/webhook: invalid webhook signature: {e}")
-                        return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
+            with StepProfiler(method="webhook_endpoint", step="verify signature"):
+                try:
+                    await signature_verifier.verify_body(parsed_signature, body, record_replay=False)
+                except WebhookSignatureUnavailableError as e:
+                    logging.warning(f"/webhook: webhook signature verification unavailable: {e}")
+                    return get_response(
+                        {
+                            "status": "error",
+                            "error": "Webhook signature verification is temporarily unavailable.",
+                        },
+                        503,
+                    )
+                except WebhookSignatureError as e:
+                    logging.info(f"/webhook: invalid webhook signature: {e}")
+                    return get_response({"status": "error", "error": "The sender is not trusted."}, 401)
 
             with StepProfiler(method="webhook_endpoint", step="get JSON"):
                 try:
@@ -294,8 +276,7 @@ def create_webhook_endpoint(
                     dataset = payload["repo"]["name"]
                     logging.debug(f"/webhook: the dataset {dataset} is not supported. JSON: {json_body}. Error: {e}")
                     return get_response(content, 400)
-                if signature_verifier is not None and parsed_signature is not None:
-                    signature_verifier.record_delivery(parsed_signature)
+                signature_verifier.record_delivery(parsed_signature)
                 content = {"status": "ok"}
                 return get_response(content, 200)
 

@@ -67,3 +67,16 @@ def test_metrics(client: TestClient) -> None:
     for name in [starlette_requests_metric, steps_processing_time_metric]:
         assert name in metrics, metrics
         assert metrics[name] > 0, metrics
+
+
+def test_webhook_rejects_unsigned_and_legacy_secret(client: TestClient) -> None:
+    payload = {
+        "event": "add",
+        "repo": {"type": "dataset", "name": "org/dataset", "private": False},
+        "scope": "repo",
+    }
+    response_unsigned = client.post("/webhook", json=payload)
+    assert response_unsigned.status_code == 401, response_unsigned.text
+
+    response_legacy = client.post("/webhook", json=payload, headers={"x-webhook-secret": "legacy-secret"})
+    assert response_legacy.status_code == 401, response_legacy.text
