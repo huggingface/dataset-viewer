@@ -23,7 +23,7 @@ from webhook.routes.webhook import (
 )
 from webhook.signature import WebhookSignatureVerifier
 
-from ..signing_helpers import SigningKeyPair
+from ..signing_helpers import DEFAULT_ENDPOINT_ID, FIXED_NOW, SigningKeyPair, make_verifier
 
 
 @pytest.mark.parametrize(
@@ -285,458 +285,172 @@ def test_process_payload_convert_refs(
         assert mock_update_dataset.call_count == int(does_update)
 
 
-EXPECTED_ENDPOINT_ID = "ep_test_webhook"
-FIXED_NOW = 1_700_000_050.0
-VALID_WEBHOOK_PAYLOAD: dict[str, Any] = {
-    "event": "add",
-    "repo": {"type": "dataset", "name": "org/dataset", "private": False},
-    "scope": "repo",
-}
+_KEY1 = SigningKeyPair.generate()
+_KEY2 = SigningKeyPair.generate()
+RAW_PAYLOAD = json.dumps(
+    {"event": "add", "repo": {"type": "dataset", "name": "org/dataset", "private": False}, "scope": "repo"},
+    separators=(",", ":"),
+).encode("utf-8")
 
 
-def _create_route_client(
+def _route_client(
+    verifier: Optional[WebhookSignatureVerifier],
     *,
-    signature_verifier: Optional[WebhookSignatureVerifier] = None,
     max_body_bytes: Optional[int] = None,
     raise_server_exceptions: bool = True,
 ) -> TestClient:
-    endpoint_kwargs: dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "blocked_datasets": [],
         "hf_endpoint": "https://huggingface.co",
-        "signature_verifier": signature_verifier,
+        "signature_verifier": verifier,
     }
     if max_body_bytes is not None:
-        endpoint_kwargs["max_body_bytes"] = max_body_bytes
-    app = Starlette(
-        routes=[
-            Route(
-                "/webhook",
-                endpoint=create_webhook_endpoint(**endpoint_kwargs),
-                methods=["POST"],
-            )
-        ]
-    )
-    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
-
-
-def _create_verifier_with_keys(
-    keys: list[dict[str, Any]],
-    *,
-    status_code: int = 200,
-    endpoint_id: str = EXPECTED_ENDPOINT_ID,
-) -> WebhookSignatureVerifier:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        if status_code != 200:
-            return httpx.Response(status_code, text="error")
-        return httpx.Response(200, json={"keys": keys})
-
-    return WebhookSignatureVerifier(
-        hf_endpoint="https://huggingface.co",
-        endpoint_id=endpoint_id,
-        transport=httpx.MockTransport(handler),
-        wall_clock=lambda: FIXED_NOW,
-        monotonic_clock=lambda: 1000.0,
+        kwargs["max_body_bytes"] = max_body_bytes
+    return TestClient(
+        Starlette(routes=[Route("/webhook", endpoint=create_webhook_endpoint(**kwargs), methods=["POST"])]),
+        raise_server_exceptions=raise_server_exceptions,
     )
 
 
-def test_webhook_route_valid_mldsa65_signature_and_replay() -> None:
-    key = SigningKeyPair.generate()
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    client = _create_route_client(signature_verifier=verifier)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD, separators=(",", ":")).encode("utf-8")
-    headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-route-1",
-        timestamp=int(FIXED_NOW),
-    )
+def test_webhook_route_valid_signature_replay_and_endpoint_id_binding() -> None:
+    client = _route_client(make_verifier([_KEY1.to_jwk()]))
+    headers = {**_KEY1.sign_headers(body=RAW_PAYLOAD, webhook_id="m-1"), "content-type": "application/json"}
 
     with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**headers, "content-type": "application/json"},
-        )
-        assert resp.status_code == 200, resp.text
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=headers).status_code == 200
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=headers).status_code == 401
         assert mock_process.call_count == 1
 
-        # Replaying the exact same delivery must fail with 401 and not re-process
-        resp_replay = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**headers, "content-type": "application/json"},
-        )
-        assert resp_replay.status_code == 401, resp_replay.text
-        assert mock_process.call_count == 1
+        # Succeeds with spoofed request headers when signed for configured endpoint_id
+        good = _KEY1.sign_headers(body=RAW_PAYLOAD, webhook_id="m-ep-1")
+        spoofed = {**good, "X-Webhook-Endpoint-Id": "ep_attacker", "Host": "evil.example", "X-Forwarded-Proto": "http"}
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=spoofed).status_code == 200
+        assert mock_process.call_count == 2
+
+        # Rejects signature bound to attacker endpoint_id even if advertised in headers
+        evil = _KEY1.sign_headers(body=RAW_PAYLOAD, endpoint_id="ep_attacker", webhook_id="m-ep-2")
+        resp = client.post("/webhook", content=RAW_PAYLOAD, headers={**evil, "X-Webhook-Endpoint-Id": "ep_attacker"})
+        assert resp.status_code == 401 and mock_process.call_count == 2
 
 
-def test_webhook_route_binds_configured_endpoint_id_never_request_headers() -> None:
-    key = SigningKeyPair.generate()
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    client = _create_route_client(signature_verifier=verifier)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-
-    # Signature bound to configured WEBHOOK_ENDPOINT_ID succeeds even with spoofed headers
-    good_headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-ep-1",
-        timestamp=int(FIXED_NOW),
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={
-                **good_headers,
-                "X-Webhook-Endpoint-Id": "ep_attacker",
-                "Host": "evil.example.com",
-                "X-Forwarded-Proto": "http",
-                "content-type": "application/json",
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        assert mock_process.call_count == 1
-
-    # Signature bound to a different endpoint_id (even if advertised in request headers) is rejected
-    evil_headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id="ep_attacker",
-        webhook_id="msg-ep-2",
-        timestamp=int(FIXED_NOW),
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={
-                **evil_headers,
-                "X-Webhook-Endpoint-Id": "ep_attacker",
-                "content-type": "application/json",
-            },
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-
-def test_webhook_route_rejects_unsigned_legacy_secret_and_invalid_signatures() -> None:
-    key = SigningKeyPair.generate()
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    client = _create_route_client(signature_verifier=verifier)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-
-    # Unsigned request is rejected with 401
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post("/webhook", json=VALID_WEBHOOK_PAYLOAD)
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # Legacy X-Webhook-Secret-only request is rejected with 401
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            json=VALID_WEBHOOK_PAYLOAD,
-            headers={"x-webhook-secret": "legacy-secret"},
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # Invalid signature (wrong FIPS 204 context), even with x-webhook-secret, is rejected with 401
-    bad_headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-bad-ctx",
-        timestamp=int(FIXED_NOW),
-        context=b"",
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**bad_headers, "x-webhook-secret": "legacy-secret", "content-type": "application/json"},
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # Partial signature headers (Webhook-Signature without Webhook-Id/Timestamp) are rejected with 401
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={
-                "Webhook-Signature": bad_headers["Webhook-Signature"],
-                "x-webhook-secret": "legacy-secret",
-                "content-type": "application/json",
-            },
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # Empty Webhook-Signature header is rejected with 401
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={
-                "Webhook-Signature": "",
-                "x-webhook-secret": "legacy-secret",
-                "content-type": "application/json",
-            },
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-
-def test_webhook_route_rejects_all_requests_when_endpoint_id_unset() -> None:
-    key = SigningKeyPair.generate()
-    unconfigured_client = _create_route_client(signature_verifier=None)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-    headers = key.sign_headers(body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, timestamp=int(FIXED_NOW))
-
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp_signed = unconfigured_client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**headers, "content-type": "application/json"},
-        )
-        assert resp_signed.status_code == 401, resp_signed.text
-
-        resp_secret = unconfigured_client.post(
-            "/webhook",
-            content=raw_body,
-            headers={"x-webhook-secret": "legacy-secret", "content-type": "application/json"},
-        )
-        assert resp_secret.status_code == 401, resp_secret.text
-
-        resp_unsigned = unconfigured_client.post("/webhook", json=VALID_WEBHOOK_PAYLOAD)
-        assert resp_unsigned.status_code == 401, resp_unsigned.text
-        assert mock_process.call_count == 0
-
-
-def test_webhook_route_tampered_body_expired_and_jwks_unavailable() -> None:
-    key = SigningKeyPair.generate()
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-
-    # Tampered body
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    client = _create_route_client(signature_verifier=verifier)
-    headers = key.sign_headers(
-        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-tamper", timestamp=int(FIXED_NOW)
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body + b" ",
-            headers={**headers, "content-type": "application/json"},
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # Expired signature (> 5 minutes old)
-    expired_headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        timestamp=int(FIXED_NOW) - 301,
-        webhook_id="msg-expired",
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**expired_headers, "content-type": "application/json"},
-        )
-        assert resp.status_code == 401, resp.text
-        assert mock_process.call_count == 0
-
-    # JWKS unavailable -> 503
-    unavail_verifier = _create_verifier_with_keys([], status_code=503)
-    unavail_client = _create_route_client(signature_verifier=unavail_verifier)
-    valid_headers = key.sign_headers(
-        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-unavail", timestamp=int(FIXED_NOW)
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp = unavail_client.post(
-            "/webhook",
-            content=raw_body,
-            headers={**valid_headers, "content-type": "application/json"},
-        )
-        assert resp.status_code == 503, resp.text
-        assert mock_process.call_count == 0
-
-
-def test_webhook_route_process_payload_failure_allows_redelivery() -> None:
-    key = SigningKeyPair.generate()
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    client = _create_route_client(signature_verifier=verifier, raise_server_exceptions=False)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD, separators=(",", ":")).encode("utf-8")
-    headers = key.sign_headers(
-        body=raw_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-transient-500",
-        timestamp=int(FIXED_NOW),
-    )
-
-    # First delivery fails transiently in process_payload -> 500 and must NOT poison replay cache
-    with patch("webhook.routes.webhook.process_payload", side_effect=RuntimeError("transient error")) as mock_fail:
-        resp_err = client.post("/webhook", content=raw_body, headers={**headers, "content-type": "application/json"})
-        assert resp_err.status_code == 500
-        assert mock_fail.call_count == 1
-
-    # Redelivery with the exact same Webhook-Id succeeds -> 200 and now records replay
-    with patch("webhook.routes.webhook.process_payload") as mock_ok:
-        resp_ok = client.post("/webhook", content=raw_body, headers={**headers, "content-type": "application/json"})
-        assert resp_ok.status_code == 200, resp_ok.text
-        assert mock_ok.call_count == 1
-
-        # Subsequent replay after successful processing is rejected with 401
-        resp_replay = client.post(
-            "/webhook", content=raw_body, headers={**headers, "content-type": "application/json"}
-        )
-        assert resp_replay.status_code == 401, resp_replay.text
-        assert mock_ok.call_count == 1
-
-
-def test_webhook_route_oversized_body_413_and_headers_validated_before_body() -> None:
-    key = SigningKeyPair.generate()
-    verifier = _create_verifier_with_keys([key.to_jwk()])
-    max_bytes = 256
-    client = _create_route_client(
-        signature_verifier=verifier,
-        max_body_bytes=max_bytes,
-    )
-    oversized_body = b"{" + b" " * (max_bytes + 64) + b"}"
-
-    # Valid headers + oversized body (Content-Length and chunked stream) -> 413
-    valid_headers = key.sign_headers(
-        body=oversized_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-oversized",
-        timestamp=int(FIXED_NOW),
-    )
-    valid_stream_headers = key.sign_headers(
-        body=b"a" * 300,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-oversized-stream",
-        timestamp=int(FIXED_NOW),
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp_413 = client.post(
-            "/webhook",
-            content=oversized_body,
-            headers={**valid_headers, "content-type": "application/json"},
-        )
-        assert resp_413.status_code == 413, resp_413.text
-
-        resp_stream_413 = client.post(
-            "/webhook",
-            content=iter([b"a" * 100, b"a" * 100, b"a" * 100]),
-            headers={**valid_stream_headers, "content-type": "application/json"},
-        )
-        assert resp_stream_413.status_code == 413, resp_stream_413.text
-        assert mock_process.call_count == 0
-
-    # Invalid or missing signature headers + oversized body -> 401 (headers rejected BEFORE reading body)
-    expired_headers = key.sign_headers(
-        body=oversized_body,
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        webhook_id="msg-oversized-expired",
-        timestamp=int(FIXED_NOW) - 301,
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp_401 = client.post(
-            "/webhook",
-            content=oversized_body,
-            headers={**expired_headers, "content-type": "application/json"},
-        )
-        assert resp_401.status_code == 401, resp_401.text
-
-        resp_secret_401 = client.post(
-            "/webhook",
-            content=oversized_body,
-            headers={"x-webhook-secret": "legacy-secret", "content-type": "application/json"},
-        )
-        assert resp_secret_401.status_code == 401, resp_secret_401.text
-        assert mock_process.call_count == 0
-
-
-def test_webhook_route_5000_digit_timestamp_returns_401_and_key_miss_outage_returns_503() -> None:
-    key1 = SigningKeyPair.generate()
-    key2 = SigningKeyPair.generate()
-    outage = False
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        if outage:
-            return httpx.Response(503, text="unavailable")
-        return httpx.Response(200, json={"keys": [key1.to_jwk()]})
-
-    verifier = WebhookSignatureVerifier(
-        hf_endpoint="https://huggingface.co",
-        endpoint_id=EXPECTED_ENDPOINT_ID,
-        transport=httpx.MockTransport(handler),
-        wall_clock=lambda: FIXED_NOW,
-        monotonic_clock=lambda: 1000.0,
-    )
-    client = _create_route_client(signature_verifier=verifier, raise_server_exceptions=False)
-    raw_body = json.dumps(VALID_WEBHOOK_PAYLOAD).encode("utf-8")
-
-    # 5,000-digit Webhook-Timestamp must return 401 (never 500)
-    sig_token = key1.sign_token(
-        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-5000", timestamp=int(FIXED_NOW)
-    )
-    with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp_huge = client.post(
-            "/webhook",
-            content=raw_body,
-            headers={
-                "Webhook-Id": "msg-5000",
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unsigned",
+        "legacy_secret",
+        "wrong_context",
+        "partial_headers",
+        "empty_sig",
+        "tampered_body",
+        "expired",
+        "ts_5000",
+    ],
+)
+def test_webhook_route_401_rejections(case: str) -> None:
+    client = _route_client(make_verifier([_KEY1.to_jwk()]), raise_server_exceptions=False)
+    body = RAW_PAYLOAD
+    headers: dict[str, str] = {"content-type": "application/json"}
+    if case == "legacy_secret":
+        headers["x-webhook-secret"] = "legacy-secret"
+    elif case == "wrong_context":
+        headers.update(_KEY1.sign_headers(body=body, webhook_id="m-ctx", context=b""))
+        headers["x-webhook-secret"] = "legacy-secret"
+    elif case == "partial_headers":
+        headers["Webhook-Signature"] = _KEY1.sign_token(body=body, webhook_id="m-partial")
+    elif case == "empty_sig":
+        headers["Webhook-Signature"] = ""
+    elif case == "tampered_body":
+        headers.update(_KEY1.sign_headers(body=body, webhook_id="m-tamper"))
+        body = body + b" "
+    elif case == "expired":
+        headers.update(_KEY1.sign_headers(body=body, webhook_id="m-exp", timestamp=int(FIXED_NOW) - 301))
+    elif case == "ts_5000":
+        headers.update(
+            {
+                "Webhook-Id": "m-5000",
                 "Webhook-Timestamp": "1" + "0" * 4999,
-                "Webhook-Signature": sig_token,
-                "content-type": "application/json",
-            },
+                "Webhook-Signature": _KEY1.sign_token(body=body, webhook_id="m-5000"),
+            }
         )
-        assert resp_huge.status_code == 401, resp_huge.text
+    with patch("webhook.routes.webhook.process_payload") as mock_process:
+        assert client.post("/webhook", content=body, headers=headers).status_code == 401
         assert mock_process.call_count == 0
 
-    # Seed cache with key1, then simulate Hub JWKS outage and a request signed with rotated key2 -> 503
-    h1 = key1.sign_headers(
-        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-seed", timestamp=int(FIXED_NOW)
-    )
-    with patch("webhook.routes.webhook.process_payload"):
-        assert client.post("/webhook", content=raw_body, headers=h1).status_code == 200
 
-    outage = True
-    h2 = key2.sign_headers(
-        body=raw_body, endpoint_id=EXPECTED_ENDPOINT_ID, webhook_id="msg-key2", timestamp=int(FIXED_NOW)
+def test_webhook_route_unconfigured_and_process_failure_redelivery() -> None:
+    unconf = _route_client(None)
+    with patch("webhook.routes.webhook.process_payload") as mock_process:
+        assert (
+            unconf.post("/webhook", content=RAW_PAYLOAD, headers=_KEY1.sign_headers(body=RAW_PAYLOAD)).status_code
+            == 401
+        )
+        assert unconf.post("/webhook", content=RAW_PAYLOAD).status_code == 401
+        assert mock_process.call_count == 0
+
+    client = _route_client(make_verifier([_KEY1.to_jwk()]), raise_server_exceptions=False)
+    headers = {**_KEY1.sign_headers(body=RAW_PAYLOAD, webhook_id="msg-500"), "content-type": "application/json"}
+    with patch("webhook.routes.webhook.process_payload", side_effect=RuntimeError("transient")) as mock_fail:
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=headers).status_code == 500
+        assert mock_fail.call_count == 1
+    with patch("webhook.routes.webhook.process_payload") as mock_ok:
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=headers).status_code == 200
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=headers).status_code == 401
+        assert mock_ok.call_count == 1
+
+
+def test_webhook_route_oversized_body_413_and_header_check_before_body() -> None:
+    client = _route_client(make_verifier([_KEY1.to_jwk()]), max_body_bytes=256)
+    big = b"{" + b" " * 320 + b"}"
+    with patch("webhook.routes.webhook.process_payload") as mock_process:
+        resp_big = client.post("/webhook", content=big, headers=_KEY1.sign_headers(body=big, webhook_id="m-big"))
+        assert resp_big.status_code == 413
+        stream_h = _KEY1.sign_headers(body=b"a" * 300, webhook_id="m-stream")
+        assert client.post("/webhook", content=iter([b"a" * 100] * 3), headers=stream_h).status_code == 413
+        # Invalid/missing headers fail with 401 BEFORE body limit check
+        expired = _KEY1.sign_headers(body=big, webhook_id="m-big-exp", timestamp=int(FIXED_NOW) - 301)
+        assert client.post("/webhook", content=big, headers=expired).status_code == 401
+        assert client.post("/webhook", content=big).status_code == 401
+        assert mock_process.call_count == 0
+
+
+def test_webhook_route_jwks_unavailable_and_key_miss_outage_503() -> None:
+    unavail = _route_client(make_verifier([], status_code=503))
+    with patch("webhook.routes.webhook.process_payload") as mock_process:
+        resp = unavail.post("/webhook", content=RAW_PAYLOAD, headers=_KEY1.sign_headers(body=RAW_PAYLOAD))
+        assert resp.status_code == 503 and mock_process.call_count == 0
+
+    outage = False
+    client = _route_client(
+        make_verifier(
+            lambda _req: httpx.Response(503) if outage else httpx.Response(200, json={"keys": [_KEY1.to_jwk()]})
+        )
     )
     with patch("webhook.routes.webhook.process_payload") as mock_process:
-        resp_503 = client.post("/webhook", content=raw_body, headers=h2)
-        assert resp_503.status_code == 503, resp_503.text
-        assert mock_process.call_count == 0
+        h1 = _KEY1.sign_headers(body=RAW_PAYLOAD, webhook_id="m1")
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=h1).status_code == 200
+        outage = True
+        h2 = _KEY2.sign_headers(body=RAW_PAYLOAD, webhook_id="m2")
+        assert client.post("/webhook", content=RAW_PAYLOAD, headers=h2).status_code == 503
+        assert mock_process.call_count == 1
 
 
-def test_app_lifespan_prewarms_jwks_non_fatally() -> None:
-    app_config = AppConfig(webhook=WebhookConfig(endpoint_id=EXPECTED_ENDPOINT_ID))
+def test_app_lifespan_prewarms_jwks_non_fatally_and_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_resource = MagicMock()
     mock_resource.is_available.return_value = True
-
     with (
         patch("webhook.app.CacheMongoResource", return_value=mock_resource),
         patch("webhook.app.QueueMongoResource", return_value=mock_resource),
         patch("webhook.app.StorageClient"),
         patch.object(WebhookSignatureVerifier, "warm", new_callable=AsyncMock, return_value=False) as mock_warm,
     ):
-        app = create_app_with_config(app_config=app_config)
+        app = create_app_with_config(AppConfig(webhook=WebhookConfig(endpoint_id=DEFAULT_ENDPOINT_ID)))
         with TestClient(app) as client:
             assert client.get("/healthcheck").status_code == 200
         mock_warm.assert_awaited_once()
 
-
-def test_webhook_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("WEBHOOK_ENDPOINT_ID", raising=False)
     assert WebhookConfig.from_env().endpoint_id is None
-
     monkeypatch.setenv("WEBHOOK_ENDPOINT_ID", "   ")
     assert WebhookConfig.from_env().endpoint_id is None
-
-    monkeypatch.setenv("WEBHOOK_ENDPOINT_ID", f" {EXPECTED_ENDPOINT_ID} ")
-    assert WebhookConfig.from_env().endpoint_id == EXPECTED_ENDPOINT_ID
+    monkeypatch.setenv("WEBHOOK_ENDPOINT_ID", f" {DEFAULT_ENDPOINT_ID} ")
+    assert WebhookConfig.from_env().endpoint_id == DEFAULT_ENDPOINT_ID

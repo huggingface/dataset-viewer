@@ -55,6 +55,3 @@ def test_webhook_untrusted(
     }
     response = real_client.post("/webhook", json=payload)
     assert response.status_code == 401, response.text
-
-    response_legacy = real_client.post("/webhook", json=payload, headers={"x-webhook-secret": "some secret"})
-    assert response_legacy.status_code == 401, response_legacy.text
