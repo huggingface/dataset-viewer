@@ -2,9 +2,10 @@
 # Copyright 2023 The HuggingFace Authors.
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from datasets import Dataset, Image, Pdf
+from datasets import Dataset, Features, Image, Mesh, Pdf
 from datasets.table import embed_table_storage
 from libcommon.constants import ROW_IDX_COLUMN
 from libcommon.storage_client import StorageClient
@@ -12,6 +13,7 @@ from libcommon.url_preparator import URLPreparator
 from pdfplumber import open as open_pdf
 from PIL import Image as PILImage
 
+from libapi import rows_utils
 from libapi.response import create_response
 
 pytestmark = pytest.mark.anyio
@@ -153,3 +155,32 @@ async def test_create_response_with_document(document_path: str, storage_client:
     assert pdf is not None
     thumbnail = PILImage.open(f"{storage_client.storage_root}/{thumbnail_key}")
     assert thumbnail is not None
+
+
+async def test_create_response_with_meshes_after_the_time_of_the_page(storage_client: StorageClient) -> None:
+    """The page has placeholders for the thumbnails that there is no time to render."""
+    cells = [{"path": f"{i}.glb", "bytes": b"glb"} for i in range(3)]
+    ds = Dataset.from_dict({"mesh": cells}, features=Features({"mesh": Mesh()}))
+
+    async def get_thumbnails() -> list[str]:
+        response = await create_response(
+            dataset="ds",
+            revision="revision",
+            config="default",
+            split="train",
+            storage_client=storage_client,
+            hf_endpoint="not-needed",
+            hf_token=None,
+            pa_table=ds.with_format("arrow")[:],
+            offset=0,
+            features=ds.features,
+            num_rows_total=3,
+            partial=False,
+        )
+        return [row["row"]["mesh"]["thumbnail"]["src"].rsplit("/", 1)[-1] for row in response["rows"]]
+
+    with patch("libcommon.viewer_utils.features.render_mesh", return_value=b"png") as render_mesh:
+        with patch.object(rows_utils, "MESH_RENDER_SECONDS_PER_PAGE", 0):
+            assert await get_thumbnails() == ["mesh.glb.placeholder.png"] * 3
+        render_mesh.assert_not_called()
+        assert await get_thumbnails() == ["mesh.glb.png"] * 3

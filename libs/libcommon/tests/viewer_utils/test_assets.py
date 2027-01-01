@@ -29,12 +29,14 @@ from libcommon.viewer_utils.asset import (
     _patch_pyrender_texture_formatting,
     _render_trimesh_scene_to_png,
     _robust_format_texture_source,
+    _shade_creases,
     create_audio_file,
     create_image_file,
     create_mesh_file,
     create_mesh_thumbnail,
     create_pdf_file,
     create_video_file,
+    render_mesh,
 )
 
 from ..constants import (
@@ -320,7 +322,7 @@ def test_create_mesh_thumbnail_file_types(file_type: str, storage_client_with_ur
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename=f"mesh.{file_type}",
-        load_mesh=lambda: trimesh.Scene(mesh),
+        render_thumbnail=lambda: render_mesh(lambda: trimesh.Scene(mesh)),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename=f"mesh.{file_type}")
@@ -350,7 +352,7 @@ def test_create_mesh_thumbnail_scene(storage_client_with_url_preparator: Storage
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
@@ -385,7 +387,7 @@ def test_create_mesh_thumbnail_frees_the_render_memory(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     assert calls[-2:] == ["gc.collect", "malloc_trim"]
@@ -426,7 +428,7 @@ def test_create_mesh_thumbnail_frees_the_memory_of_a_failed_render(
             row_idx=MESH_ROW_IDX,
             column=DEFAULT_COLUMN_NAME,
             filename="mesh.glb",
-            load_mesh=load_mesh,  # type: ignore[arg-type]
+            render_thumbnail=lambda: render_mesh(load_mesh),  # type: ignore[arg-type]
             storage_client=storage_client_with_url_preparator,
         )
     assert alive_at_collect == [False]
@@ -448,11 +450,35 @@ def test_create_mesh_thumbnail_skips_unsupported_geometry(
         row_idx=MESH_ROW_IDX,
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
-        load_mesh=lambda: scene,
+        render_thumbnail=lambda: render_mesh(lambda: scene),
         storage_client=storage_client_with_url_preparator,
     )
     pixels = assert_thumbnail(value, storage_client_with_url_preparator, filename="mesh.glb")
     assert float((pixels[:, :, 3] > 0).mean()) > 0.01, "the mesh of the scene is still rendered"
+
+
+def test_shade_creases() -> None:
+    """Only the crease between two slopes is darkened: not the slopes, nor the ridge, nor the edges of the object."""
+    x = np.abs(np.arange(200) - 100.0)
+    background = np.full((200, 40), np.inf)
+    ridge, crease = (np.hstack([background, np.tile(depth, (200, 1)), background]) for depth in (x, 200 - x))
+    color = np.full((200, 280, 4), 200, dtype=np.uint8)
+    np.testing.assert_array_equal(_shade_creases(color, ridge, pixel_size=1, strength=0.5), color)
+    shaded = _shade_creases(color, crease, pixel_size=1, strength=0.5)
+    assert (shaded[20:-20, 138:142, :3] < 170).all()
+    np.testing.assert_array_equal(shaded[:, :110], color[:, :110])
+    np.testing.assert_array_equal(shaded[:, :, 3], color[:, :, 3])
+
+
+def test_render_mesh_fails_when_a_geometry_exhausts_the_memory() -> None:
+    """Without this geometry, the thumbnail would show another object than the one of the file."""
+    scene = trimesh.Scene([trimesh.creation.box(), trimesh.creation.icosphere()])
+    with (
+        patch("pyrender.Mesh.from_trimesh", side_effect=[Mock(), MemoryError]) as convert,
+        pytest.raises(MemoryError),
+    ):
+        render_mesh(lambda: scene)
+    assert convert.call_count == 2
 
 
 def test_create_mesh_thumbnail_without_geometry(storage_client_with_url_preparator: StorageClient) -> None:
@@ -467,7 +493,7 @@ def test_create_mesh_thumbnail_without_geometry(storage_client_with_url_preparat
             row_idx=MESH_ROW_IDX,
             column=DEFAULT_COLUMN_NAME,
             filename="mesh.ply",
-            load_mesh=lambda: trimesh.Scene(),
+            render_thumbnail=lambda: render_mesh(lambda: trimesh.Scene()),
             storage_client=storage_client_with_url_preparator,
         )
 
@@ -489,7 +515,7 @@ def test_create_mesh_file_stores_mesh_and_thumbnail(
         column=DEFAULT_COLUMN_NAME,
         filename="mesh.glb",
         mesh_bytes=mesh_bytes,
-        load_mesh=lambda: mesh,
+        render_thumbnail=lambda: render_mesh(lambda: mesh),
         storage_client=storage_client_with_url_preparator,
     )
     assert value["src"] == f"{ASSETS_BASE_URL}/{MESH_ASSET_PATH}/mesh.glb"
@@ -528,6 +554,24 @@ def test_render_trimesh_scene_to_png_shrinks_large_textures() -> None:
     pixels = np.array(PILImage.open(output_buffer))
     red, green, blue = pixels[pixels[:, :, 3] > 0][:, :3].astype(int).mean(axis=0)
     assert red > 2 * max(green, blue), "the box is red, the color of its texture"
+
+
+def test_render_mesh_loads_a_shared_texture_once() -> None:
+    """The geometries of a scene can share an image: a copy for each of them would exhaust the memory."""
+    ensure_mesh_rendering()
+    from pyrender.texture import Texture
+
+    scene = trimesh.Scene()
+    images = [PILImage.new("RGB", (4, 4), color) for color in ("red", "blue")]
+    for index, image in enumerate([images[0], images[1], images[0], images[0]]):
+        box = trimesh.creation.box(bounds=[[2 * index, 0, 0], [2 * index + 1, 1, 1]])
+        material = trimesh.visual.material.PBRMaterial(baseColorTexture=image)  # type: ignore[no-untyped-call]
+        uv = np.zeros((len(box.vertices), 2))
+        box.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)  # type: ignore[no-untyped-call]
+        scene.add_geometry(box)
+    with patch.object(Texture, "_add_to_context", autospec=True, side_effect=Texture._add_to_context) as load:
+        render_mesh(lambda: scene)
+    assert len([call for call in load.call_args_list if call.args[0].source is not None]) == 2
 
 
 def test_render_trimesh_scene_to_png_texture_without_texture_coordinates() -> None:

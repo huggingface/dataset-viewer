@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2023 The HuggingFace Authors.
 
+import time
 from collections.abc import Callable
 from functools import partial
 from typing import Any, Optional
@@ -16,6 +17,10 @@ from libcommon.viewer_utils.features import get_cell_value
 
 from libapi.exceptions import TransformRowsProcessingError
 
+# The 3D thumbnails are rendered one at a time, in up to several seconds each, and the Hub waits for a page for 60
+# seconds. The ones which are not started by then are placeholders, and are rendered by the next requests of the page.
+MESH_RENDER_SECONDS_PER_PAGE = 40
+
 
 def _transform_row(
     row_idx_and_row: tuple[int, Row],
@@ -29,6 +34,7 @@ def _transform_row(
     hf_token: Optional[str],
     offset: int,
     row_idx_column: Optional[str],
+    mesh_render_deadline: float,
 ) -> Row:
     row_idx, row = row_idx_and_row
     transformed_row = {}
@@ -46,6 +52,7 @@ def _transform_row(
                 storage_client=storage_client,
                 hf_endpoint=hf_endpoint,
                 hf_token=hf_token,
+                mesh_render_deadline=mesh_render_deadline,
             )
         except Exception as err:
             suggestion_messages: dict[type[Exception], str] = {
@@ -86,6 +93,7 @@ async def transform_rows(
         hf_token=hf_token,
         offset=offset,
         row_idx_column=row_idx_column,
+        mesh_render_deadline=time.monotonic() + MESH_RENDER_SECONDS_PER_PAGE,
     )
     if require_storage_embed(features):
         # Use multithreading to parallelize image/audio/video files uploads.

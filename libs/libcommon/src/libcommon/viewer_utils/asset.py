@@ -7,12 +7,15 @@ import gc
 import logging
 import os
 import threading
+import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
+from functools import cache
 from io import BufferedReader, BytesIO
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, Optional, TypedDict, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, TypedDict, Union
 
 import fitz
 import numpy as np
@@ -54,6 +57,10 @@ MESH_THUMBNAIL_HEIGHT = 600
 PYRENDER_TEXTURES_ARE_PATCHED = False
 
 logger = logging.getLogger(__name__)
+
+
+class MeshRenderError(ValueError):
+    """The thumbnail of a mesh cell could not be rendered: the cell gets a placeholder instead."""
 
 
 class ImageSource(TypedDict):
@@ -442,6 +449,17 @@ MESH_THUMBNAIL_MARGIN = 0.05
 MESH_THUMBNAIL_AMBIENT_LIGHT = 0.3
 
 
+class MeshLighting(NamedTuple):
+    # directions in the camera space, and intensities
+    lights: list[tuple[tuple[float, float, float], float]] = MESH_THUMBNAIL_LIGHTS
+    ambient: float = MESH_THUMBNAIL_AMBIENT_LIGHT
+    # how much the creases are darkened, from 0 to 1 (see _shade_creases)
+    creases: float = 0.0
+
+
+DEFAULT_MESH_LIGHTING = MeshLighting()
+
+
 def _fit_to_frame(image: "Image.Image", width: int, height: int) -> "Image.Image":
     """Crop the image to its non-transparent pixels, and center them in a transparent frame of the given size."""
     from PIL import Image as PILImage
@@ -460,6 +478,53 @@ def _fit_to_frame(image: "Image.Image", width: int, height: int) -> "Image.Image
     frame = PILImage.new("RGBA", (width, height), (0, 0, 0, 0))
     frame.paste(resized, ((width - resized.width) // 2, (height - resized.height) // 2))
     return frame
+
+
+def _shade_creases(color: np.ndarray, depth: np.ndarray, pixel_size: float, strength: float) -> np.ndarray:
+    """Darken the pixels which are deeper than their surroundings, where less of the ambient light arrives.
+
+    Args:
+        color (`np.ndarray`): the RGBA image, of shape (height, width, 4).
+        depth (`np.ndarray`): the distance of its pixels to the camera, infinite for the background.
+        pixel_size (`float`): the size of a pixel, in the unit of the depth.
+        strength (`float`): from 0 (nothing is darkened) to 1 (the deepest creases are black).
+    """
+    from scipy.ndimage import gaussian_filter
+
+    # half of the resolution is enough for soft shades, and four times faster
+    depth, pixel_size = depth[::2, ::2], pixel_size * 2
+    drawn = np.isfinite(depth)
+    rows, columns = np.nonzero(drawn)
+    if len(rows) == 0:
+        return color
+    object_size = max(np.ptp(rows), np.ptp(columns))
+    depth = np.where(drawn, depth, depth[drawn].max() + 1e3 * object_size * pixel_size)
+
+    occlusion = np.zeros(depth.shape)
+    radiuses = [max(1.0, object_size * ratio) for ratio in (0.008, 0.02, 0.045)]
+    angles = np.arange(6) * np.pi / 6
+    for radius in radiuses:
+        margin = int(radius) + 2
+        padded = np.pad(depth, margin, mode="edge")
+        for angle in angles:
+            dy, dx = round(radius * np.sin(angle)), round(radius * np.cos(angle))
+            distance = np.hypot(dy, dx) * pixel_size
+            slopes = np.zeros(depth.shape)
+            # on a flat surface the slopes to two opposite pixels cancel out, in a crease both are positive
+            for sign in (1, -1):
+                y, x = margin + sign * dy, margin + sign * dx
+                slope = (depth - padded[y : y + depth.shape[0], x : x + depth.shape[1]]) / distance
+                # a pixel much closer to the camera is another part of the object, in front of this one
+                slopes += np.where(slope > 4, 0, np.clip(slope, -1.5, 1.5)) / 2
+            occlusion += np.clip(slopes - 0.05, 0, 1)
+    occlusion /= len(radiuses) * len(angles)
+
+    # blur without the background, which would lighten the edges of the object
+    weights = np.maximum(gaussian_filter(drawn.astype(float), 1.2), 0.3)
+    occlusion = gaussian_filter(np.where(drawn, occlusion, 0), 1.2) / weights
+    light = 1 - strength * np.clip(1.6 * occlusion, 0, 1)
+    light = light.repeat(2, axis=0).repeat(2, axis=1)[: color.shape[0], : color.shape[1], None]
+    return np.concatenate([color[:, :, :3] * light, color[:, :, 3:]], axis=2).astype(np.uint8)
 
 
 def _patch_pyrender_texture_formatting() -> None:
@@ -887,6 +952,7 @@ def _render_trimesh_scene_to_png(
     output_buffer: BytesIO,
     width: int = MESH_THUMBNAIL_WIDTH,
     height: int = MESH_THUMBNAIL_HEIGHT,
+    lighting: MeshLighting = DEFAULT_MESH_LIGHTING,
 ) -> None:
     """
     Converts a trimesh Scene to pyrender, applies the camera heuristic,
@@ -932,6 +998,7 @@ def _render_trimesh_scene_to_png(
     )
     points_ratio = min(1.0, MESH_THUMBNAIL_MAX_POINTS / max(total_points, 1))
     geometries: dict[Hashable, Any] = {}
+    color_textures: dict[int, Any] = {}
     for name, geom in trimesh_scene.geometry.items():
         try:
             if isinstance(geom, trimesh.PointCloud):
@@ -948,7 +1015,14 @@ def _render_trimesh_scene_to_png(
                     material = mesh.primitives[0].material
                     _apply_normal_scale(material, getattr(visual.material, "normal_scale", 1))
                     _apply_occlusion_strength(material, getattr(visual.material, "occlusion_strength", 1))
+                    if material.baseColorTexture is not None:
+                        # Load an image once: hundreds of geometries can share it, at 5 MB per copy.
+                        image = getattr(visual.material, "baseColorTexture", None) or visual.material.image
+                        material.baseColorTexture = color_textures.setdefault(id(image), material.baseColorTexture)
                 geometries[name] = mesh
+        except MemoryError:
+            # without its largest geometry, the thumbnail would show another object than the one of the file
+            raise
         except Exception:
             # a geometry we cannot render must not prevent us from rendering the rest of the scene
             logger.warning(f"Skipping the geometry {name} while rendering a 3D thumbnail.", exc_info=True)
@@ -956,7 +1030,7 @@ def _render_trimesh_scene_to_png(
         raise ValueError("The 3D scene doesn't contain any renderable geometry.")
 
     # create the pyrender scene object
-    pyrender_scene = pyrender.Scene(ambient_light=[MESH_THUMBNAIL_AMBIENT_LIGHT] * 3)
+    pyrender_scene = pyrender.Scene(ambient_light=[lighting.ambient] * 3)
 
     # add every node with a renderable geometry to the pyrender scene
     for node in trimesh_scene.graph.nodes_geometry:
@@ -977,7 +1051,7 @@ def _render_trimesh_scene_to_png(
     pyrender_scene.add(camera, pose=camera_pose)
 
     # 4. Add the key, fill and rim lights
-    for direction, intensity in MESH_THUMBNAIL_LIGHTS:
+    for direction, intensity in lighting.lights:
         world_direction = camera_pose[:3, :3] @ np.array(direction)
         light = pyrender.DirectionalLight(color=[1.0, 1.0, 1.0], intensity=intensity)
         pyrender_scene.add(light, pose=_pose_looking_along(world_direction, camera_pose[:3, 3]))
@@ -1000,7 +1074,13 @@ def _render_trimesh_scene_to_png(
             flags = pyrender.RenderFlags.RGBA
             if platform.supports_framebuffers():
                 # EGL renders to an offscreen framebuffer, and returns the color and depth buffers
-                color_image, _ = renderer.render(pyrender_scene, flags=flags | pyrender.RenderFlags.OFFSCREEN)
+                color_image, depth = renderer.render(pyrender_scene, flags=flags | pyrender.RenderFlags.OFFSCREEN)
+                if lighting.creases:
+                    # pyrender returns the depth of a perspective camera: get the one of our orthographic camera
+                    with np.errstate(divide="ignore"):
+                        depth = np.where(depth > 0, (zfar - znear * zfar / depth) / (zfar - znear), np.inf)
+                    depth = depth * (zfar - znear)
+                    color_image = _shade_creases(color_image, depth, 2 * half_size / viewport_height, lighting.creases)
             else:
                 # OSMesa renders to the buffer attached to its context, which is read afterwards
                 renderer.render(pyrender_scene, flags=flags)
@@ -1027,6 +1107,60 @@ def _render_trimesh_scene_to_png(
         _delete_pyrender_platform(platform)
 
 
+def render_mesh(
+    load_mesh: Callable[[], "trimesh.Scene"],
+    lighting: MeshLighting = DEFAULT_MESH_LIGHTING,
+) -> bytes:
+    """Load a 3D scene and render it to a PNG image, then return the memory of the render to the OS."""
+    thumbnail_buffer = BytesIO()
+    try:
+        _render_trimesh_scene_to_png(load_mesh(), thumbnail_buffer, lighting=lighting)
+    except BaseException as err:
+        # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
+        traceback.clear_frames(err.__traceback__)
+        raise
+    finally:
+        # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
+        # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
+        # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
+        # request of 100 meshes, until the worker is killed for memory.
+        gc.collect()
+        if _MALLOC_TRIM is not None:
+            _MALLOC_TRIM(0)
+    return thumbnail_buffer.getvalue()
+
+
+@cache
+def _placeholder_thumbnail() -> bytes:
+    """Draw the outline of a cube, in a gray that is visible in the light and dark modes."""
+    from PIL import Image as PILImage
+    from PIL import ImageDraw
+
+    image = PILImage.new("RGBA", (MESH_THUMBNAIL_WIDTH, MESH_THUMBNAIL_HEIGHT))
+    draw = ImageDraw.Draw(image)
+    x, y, w, h = MESH_THUMBNAIL_WIDTH // 2, MESH_THUMBNAIL_HEIGHT // 2, 156, 90
+    outline = [(x, y - 2 * h), (x + w, y - h), (x + w, y + h), (x, y + 2 * h), (x - w, y + h), (x - w, y - h)]
+    draw.line([*outline, *outline[:2]], fill=(128, 128, 128, 255), width=20, joint="curve")
+    for corner in (outline[1], outline[3], outline[5]):
+        draw.line([(x, y), corner], fill=(128, 128, 128, 255), width=20)
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+@contextmanager
+def _mesh_render_turn(deadline: Optional[float]) -> Iterator[None]:
+    """Wait for the turn to render a mesh (see MESH_RENDER_LOCK), until the deadline."""
+    # -1 waits without a limit
+    timeout = -1 if deadline is None else max(deadline - time.monotonic(), 0)
+    if timeout == 0 or not MESH_RENDER_LOCK.acquire(timeout=timeout):
+        raise MeshRenderError("no time left to render it in this request")
+    try:
+        yield
+    finally:
+        MESH_RENDER_LOCK.release()
+
+
 def create_mesh_thumbnail(
     dataset: str,
     revision: str,
@@ -1035,44 +1169,43 @@ def create_mesh_thumbnail(
     row_idx: int,
     column: str,
     filename: str,
-    load_mesh: Callable[[], "trimesh.Scene"],
+    render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
+    mesh_render_deadline: Optional[float] = None,
 ) -> ImageSource:
     """Render a 3D scene to a PNG image, and store it on the assets storage.
 
     The image is not resized to a thumbnail size: it's rendered at the requested size, so that the
     edges stay sharp. The scene is loaded only if the thumbnail is not stored yet.
+
+    If the renderer raises a MeshRenderError, or if the render cannot start before the deadline (a value of
+    time.monotonic()), the image is a placeholder: the cell still has the URL of its 3D file. Its name is
+    different, so the next request tries to render the thumbnail again.
     """
-    thumbnail_object_path = storage_client.generate_object_path(
-        dataset=dataset,
-        revision=DATASET_GIT_REVISION_PLACEHOLDER,
-        config=config,
-        split=split,
-        row_idx=row_idx,
-        column=column,
-        filename=f"{filename}.png",
-    )
+
+    def get_object_path(thumbnail_filename: str) -> str:
+        return storage_client.generate_object_path(
+            dataset=dataset,
+            revision=DATASET_GIT_REVISION_PLACEHOLDER,
+            config=config,
+            split=split,
+            row_idx=row_idx,
+            column=column,
+            filename=thumbnail_filename,
+        )
+
+    thumbnail_object_path = get_object_path(f"{filename}.png")
     thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
     if storage_client.overwrite or not storage_client.exists(thumbnail_storage_path):
-        thumbnail_buffer = BytesIO()
-        with MESH_RENDER_LOCK:
-            try:
-                _render_trimesh_scene_to_png(
-                    load_mesh(), thumbnail_buffer, width=MESH_THUMBNAIL_WIDTH, height=MESH_THUMBNAIL_HEIGHT
-                )
-            except BaseException as err:
-                # the traceback holds the frames of the failed render, with the scene: else it outlives the trim
-                traceback.clear_frames(err.__traceback__)
-                raise
-            finally:
-                # The meshes of a render stay in reference cycles (PyOpenGL keeps the traceback of the EGL library
-                # it fails to load, with the render frame), and the garbage collector seldom runs during renders.
-                # Freed, their memory stays in glibc's arenas: about 600 MiB per mesh, 6.7 GiB after a /rows
-                # request of 100 meshes, until the worker is killed for memory.
-                gc.collect()
-                if _MALLOC_TRIM is not None:
-                    _MALLOC_TRIM(0)
-        storage_client.write_file(thumbnail_storage_path, thumbnail_buffer.getvalue())
+        try:
+            with _mesh_render_turn(mesh_render_deadline):
+                thumbnail = render_thumbnail()
+        except MeshRenderError as err:
+            logger.warning(f"No thumbnail for the mesh of {dataset}, {config}, {split}, row {row_idx}: {err}")
+            thumbnail = _placeholder_thumbnail()
+            thumbnail_object_path = get_object_path(f"{filename}.placeholder.png")
+            thumbnail_storage_path = replace_dataset_git_revision_placeholder(thumbnail_object_path, revision=revision)
+        storage_client.write_file(thumbnail_storage_path, thumbnail)
 
     return ImageSource(
         src=storage_client.get_url(thumbnail_object_path, revision=revision),
@@ -1090,8 +1223,9 @@ def create_mesh_file(
     column: str,
     filename: str,
     mesh_bytes: bytes,
-    load_mesh: Callable[[], "trimesh.Scene"],
+    render_thumbnail: Callable[[], bytes],
     storage_client: "StorageClient",
+    mesh_render_deadline: Optional[float] = None,
 ) -> MeshSource:
     """Store a mesh cell on the assets storage: the mesh file, and a rendered thumbnail of it.
 
@@ -1119,8 +1253,9 @@ def create_mesh_file(
         row_idx=row_idx,
         column=column,
         filename=filename,
-        load_mesh=load_mesh,
+        render_thumbnail=render_thumbnail,
         storage_client=storage_client,
+        mesh_render_deadline=mesh_render_deadline,
     )
 
     return MeshSource(
