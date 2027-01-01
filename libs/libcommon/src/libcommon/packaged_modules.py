@@ -28,6 +28,17 @@ def _refuse_lance(*args: Any, **kwargs: Any) -> NoReturn:
 # metadata files.
 setattr(lance_module.Lance, "_split_generators", _refuse_lance)
 
+PTH_DISABLED_MESSAGE = "The PyTorch .pth format is not supported."
+
+webdataset_module = importlib.import_module("datasets.packaged_modules.webdataset.webdataset")
+
+
+def _refuse_pth(*args: Any, **kwargs: Any) -> NoReturn:
+    raise NotImplementedError(PTH_DISABLED_MESSAGE)
+
+
+webdataset_module.WebDataset.DECODERS["pth"] = _refuse_pth
+
 
 class _BrotliRefusingParquetFileFormat(ds.ParquetFileFormat):  # type: ignore
     def make_fragment(self, *args: Any, **kwargs: Any) -> Any:
