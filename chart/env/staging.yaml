@@ -74,9 +74,6 @@ secrets:
   appParquetConverterHfToken:
     fromSecret: true
     secretName: ""
-  hfWebhookSecret:
-    fromSecret: false
-    secretName: ""
   hfJwtAdditionalPublicKeys:
     fromSecret: true
     secretName: ""

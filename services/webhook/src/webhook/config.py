@@ -2,7 +2,9 @@
 # Copyright 2022 The HuggingFace Authors.
 
 from dataclasses import dataclass, field
+from typing import Optional
 
+from environs import Env
 from libapi.config import ApiConfig
 from libcommon.config import (
     AssetsConfig,
@@ -15,6 +17,20 @@ from libcommon.config import (
     QueueConfig,
     S3Config,
 )
+
+WEBHOOK_ENDPOINT_ID: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class WebhookConfig:
+    endpoint_id: Optional[str] = WEBHOOK_ENDPOINT_ID
+
+    @classmethod
+    def from_env(cls) -> "WebhookConfig":
+        env = Env(expand_vars=True)
+        with env.prefixed("WEBHOOK_"):
+            endpoint_id = env.str(name="ENDPOINT_ID", default=WEBHOOK_ENDPOINT_ID or "").strip() or None
+            return cls(endpoint_id=endpoint_id)
 
 
 @dataclass(frozen=True)
@@ -29,6 +45,7 @@ class AppConfig:
     queue: QueueConfig = field(default_factory=QueueConfig)
     s3: S3Config = field(default_factory=S3Config)
     committer: CommitterConfig = field(default_factory=CommitterConfig)
+    webhook: WebhookConfig = field(default_factory=WebhookConfig)
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -44,4 +61,5 @@ class AppConfig:
             api=ApiConfig.from_env(hf_endpoint=common_config.hf_endpoint),
             s3=S3Config.from_env(),
             committer=CommitterConfig.from_env(),
+            webhook=WebhookConfig.from_env(),
         )

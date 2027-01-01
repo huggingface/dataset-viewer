@@ -164,7 +164,7 @@ secrets:
                  API_HF_JWT_ADDITIONAL_PUBLIC_KEYS]
         sse-api: [MONGO_URL, HF_TOKEN, API_HF_JWT_ADDITIONAL_PUBLIC_KEYS]
         webhook: [MONGO_URL, HF_TOKEN, CLOUDFRONT_KEY_PAIR_ID, CLOUDFRONT_PRIVATE_KEY,
-                  WEBHOOK_SECRET, API_HF_JWT_ADDITIONAL_PUBLIC_KEYS, PARQUET_CONVERTER_HF_TOKEN]
+                  API_HF_JWT_ADDITIONAL_PUBLIC_KEYS, PARQUET_CONVERTER_HF_TOKEN]
         worker: [MONGO_URL, HF_TOKEN, PARQUET_CONVERTER_HF_TOKEN, SPAWNING_TOKEN]
         backfill: [MONGO_URL, HF_TOKEN]
         backfill-retryable-errors: [MONGO_URL, HF_TOKEN]
@@ -183,10 +183,6 @@ secrets:
   appParquetConverterHfToken:
     fromSecret: true
     secretName: ""
-    value: ""
-  hfWebhookSecret:
-    fromSecret: false
-    secretName: "webhook-secret"
     value: ""
   # a comma-separated list of additional public keys to use to decode the JWT sent by the Hugging Face Hub.
   # The public keys must be in PEM format and include "\n" for line breaks
@@ -746,6 +742,9 @@ workers:
     tolerations: []
 
 webhook:
+  # Configured Hub webhook endpoint ID required to verify Standard Webhooks v3h (ML-DSA-65)
+  # signatures on Hub system webhooks. When empty, all /webhook requests are rejected with 401.
+  endpointId: ""
   # Number of seconds to set in the `max-age` header on data endpoints
   maxAgeLong: "120"
   # Number of seconds to set in the `max-age` header on technical endpoints

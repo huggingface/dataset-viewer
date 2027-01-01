@@ -28,16 +28,4 @@
   value: {{ .Values.hf.hubOrigins | quote }}
 - name: API_HUB_NETWORKS
   value: {{ .Values.hf.hubNetworks | quote }}
-{{- if not (and .Values.secrets.infisical.csi.enabled .Values.secrets.hfWebhookSecret.fromSecret) }}
-- name: API_HF_WEBHOOK_SECRET
-  {{- if .Values.secrets.hfWebhookSecret.fromSecret }}
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.secrets.hfWebhookSecret.secretName | default (include "datasetsServer.infisical.secretName" $) | quote }}
-      key: WEBHOOK_SECRET
-      optional: false
-  {{- else }}
-  value: {{ .Values.secrets.hfWebhookSecret.value | quote }}
-  {{- end }}
-{{- end }}
 {{- end -}}

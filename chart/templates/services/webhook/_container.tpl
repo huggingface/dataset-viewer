@@ -20,6 +20,8 @@
   {{ include "envCachedAssets" . | nindent 2 }}
   {{ include "envCommitter" . | nindent 2 }}
   # service
+  - name: WEBHOOK_ENDPOINT_ID
+    value: {{ .Values.webhook.endpointId | quote }}
   - name: API_MAX_AGE_LONG
     value: {{ .Values.webhook.maxAgeLong | quote }}
   - name: API_MAX_AGE_SHORT
