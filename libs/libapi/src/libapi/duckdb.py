@@ -74,6 +74,8 @@ INDEX_BUILD_WAIT_SECONDS = 20
 # builds get their own threads, so they never take the default ones the queries and the Hub auth check need
 MAX_CONCURRENT_INDEX_BUILDS = 6
 _index_build_limiter = anyio.CapacityLimiter(MAX_CONCURRENT_INDEX_BUILDS)
+# Keep filters moving when all full-text build slots are occupied.
+_filter_build_limiter = anyio.CapacityLimiter(1)
 # copies from and to the shared index cache are I/O: they don't take a build slot
 _shared_cache_limiter = anyio.CapacityLimiter(4)
 # bump when the build changes the content of an index: indexes shared by older builds are then ignored
@@ -152,6 +154,7 @@ def build_index_file(
     parquet_metadata_directory: StrPath,
     split_parquet_files: list[ParquetFileMetadataItem],
     features: dict[str, Any],
+    filter_only: bool = False,
 ) -> bool:
     """Returns False when the index was built without its transformed columns (string lengths, audio durations...)."""
     logging.info(f"compute and cache duckdb index on-the-fly for {dataset=} {config=} {split=}")
@@ -174,7 +177,7 @@ def build_index_file(
     column_names_sql = ",".join(key_sql(column) for column in features)
 
     # look for indexable columns (= possibly nested columns containing string data)
-    indexable_columns = get_indexable_columns(Features.from_dict(features))
+    indexable_columns = [] if filter_only else get_indexable_columns(Features.from_dict(features))
 
     all_split_parquets: list[Path] = []
     for parquet_file in parquet_file_names:
@@ -391,7 +394,10 @@ async def _share_index_file(
 
 
 async def _build_index_file_once(
-    index_file_location: str, shared_index_file_location: Optional[str], *build_args: Any
+    index_file_location: str,
+    shared_index_file_location: Optional[str],
+    *build_args: Any,
+    limiter: Optional[anyio.CapacityLimiter] = None,
 ) -> None:
     # The lock is held for the whole build, so that the other uvicorn workers of the pod wait for it (in their event
     # loop, without holding a thread) instead of building again.
@@ -421,7 +427,10 @@ async def _build_index_file_once(
             marking = asyncio.create_task(_keep_marking_shared_index_building(shared_index_file_location))
         try:
             built = await anyio.to_thread.run_sync(
-                _build_index_file_unless_stale, index_file_location, *build_args, limiter=_index_build_limiter
+                _build_index_file_unless_stale,
+                index_file_location,
+                *build_args,
+                limiter=limiter or _index_build_limiter,
             )
         finally:
             if marking is not None and shared_index_file_location:
@@ -450,6 +459,7 @@ async def get_index_file_location_and_build_if_missing(
     split_parquet_files: list[ParquetFileMetadataItem],
     features: dict[str, Any],
     shared_index_directory: Optional[StrPath] = None,
+    for_filter: bool = False,
 ) -> tuple[str, bool]:
     with StepProfiler(method="get_index_file_location_and_build_if_missing", step="all"):
         # For directories like "partial-train" for the file at "en/partial-train/0000.parquet" in the C4 dataset.
@@ -474,7 +484,6 @@ async def get_index_file_location_and_build_if_missing(
             else DUCKDB_DEFAULT_INDEX_FILENAME
         )
         partial = partial_parquet_export or (num_parquet_files_to_index < len(split_parquet_files))
-        repo_file_location = f"{config}/{split_directory}/{index_filename}"
 
         # We can expect the duckdb index to be around the same size as the num_bytes.
         # But we apply a factor since we also add the full-text-search index and additional columns
@@ -482,18 +491,24 @@ async def get_index_file_location_and_build_if_missing(
         index_folder = get_download_folder(
             duckdb_index_file_directory, size_factor * num_bytes, dataset, config, split, revision
         )
+        # Reuse a full local index as soon as it exists. The filter copy then expires through normal cleanup.
+        repo_file_location = f"{config}/{split_directory}/{index_filename}"
+        exists = await (anyio.Path(index_folder) / repo_file_location).is_file()
+        filter_only = for_filter and not exists
+        if filter_only:
+            repo_file_location = f"{config}/{split_directory}/filter/{index_filename}"
+            exists = await (anyio.Path(index_folder) / repo_file_location).is_file()
         index_file_location = f"{index_folder}/{repo_file_location}"
-        index_path = anyio.Path(index_file_location)
 
         shared_index_file_location = None
-        if shared_index_directory:
+        if shared_index_directory and not filter_only:
             shared_index_file_location = os.path.join(
                 shared_index_directory,
                 f"v{SHARED_INDEX_FORMAT_VERSION}-duckdb{duckdb_version}",
                 os.path.relpath(index_file_location, duckdb_index_file_directory),
             )
         Path(index_file_location).parent.mkdir(exist_ok=True, parents=True)
-        if not await index_path.is_file():
+        if not exists:
             await anyio.Path(index_file_location + ".requested").touch()
             # One build per index: the requests that come while it runs wait for the same task instead of starting
             # another build. The task is shielded, so it goes on after a request gives up waiting.
@@ -524,6 +539,8 @@ async def get_index_file_location_and_build_if_missing(
                         parquet_metadata_directory,
                         split_parquet_files,
                         features,
+                        filter_only,
+                        limiter=_filter_build_limiter if filter_only else None,
                     )
                 )
                 _index_builds[index_file_location] = build
