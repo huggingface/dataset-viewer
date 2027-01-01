@@ -15,6 +15,7 @@ import pytest
 from duckdb import OutOfMemoryException
 from libcommon.exceptions import ParquetBrotliCompressionNotSupportedError
 from libcommon.parquet_utils import ParquetFileMetadataItem
+from libcommon.storage import clean_dir
 from pytest import TempPathFactory
 
 from libapi import duckdb
@@ -64,7 +65,7 @@ async def test_reading_the_parquet_footers_does_not_block_the_event_loop(tmp_pat
             ticks += 1
             await asyncio.sleep(0.05)
 
-    async def build_index_file_once(index_file_location: str, *args: Any) -> None:
+    async def build_index_file_once(index_file_location: str, *args: Any, **kwargs: Any) -> None:
         Path(index_file_location).touch()
 
     heartbeat_task = asyncio.create_task(heartbeat())
@@ -626,3 +627,77 @@ def test_index_build_of_unreadable_parquet_files_is_not_an_unexpected_error(
     ):
         _build_index_file(tmp_path, table, features)
     assert not list((tmp_path / "index").rglob("*.duckdb*"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_filter_does_not_wait_for_full_text_builds(tmp_path: Path, partial: bool) -> None:
+    files: list[ParquetFileMetadataItem] = []
+    for name, text in [("0000.parquet", "cat"), ("0001.parquet", "dog")]:
+        pq.write_table(pa.table({"text": [text]}), tmp_path / name)
+        files.append(
+            {
+                "dataset": "ds",
+                "config": "default",
+                "split": "train",
+                "url": f"https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/train/{name}",
+                "filename": name,
+                "size": (tmp_path / name).stat().st_size,
+                "num_rows": 1,
+                "parquet_metadata_subpath": name,
+            }
+        )
+
+    def download_file(filename: str, **kwargs: Any) -> str:
+        return str(tmp_path / Path(filename).name)
+
+    async def request(for_filter: bool) -> str:
+        path, is_partial = await duckdb.get_index_file_location_and_build_if_missing(
+            duckdb_index_file_directory=tmp_path / "cache",
+            dataset="ds",
+            revision="revision",
+            config="default",
+            split="train",
+            hf_token=None,
+            max_split_size_bytes=1 if partial else 10**9,
+            extensions_directory=None,
+            parquet_metadata_directory=tmp_path,
+            split_parquet_files=files,
+            features={"text": {"dtype": "string", "_type": "Value"}},
+            for_filter=for_filter,
+        )
+        assert is_partial == partial
+        return path
+
+    limiter = anyio.CapacityLimiter(1)
+    with (
+        patch.object(duckdb, "_index_build_limiter", limiter),
+        patch.object(duckdb, "download_file_from_hub", side_effect=download_file) as download,
+        patch.object(duckdb, "HfApi") as hub,
+        patch.object(duckdb, "create_index", wraps=duckdb.create_index) as create,
+    ):
+        hub.return_value.dataset_info.return_value.card_data = None
+        async with limiter:
+            with anyio.fail_after(5):
+                first, second = await asyncio.gather(request(True), request(True))
+            assert first == second
+            assert download.call_count == (1 if partial else 2)
+            create.assert_not_called()
+            with duckdb_lib.connect(first, read_only=True) as con:
+                rows = con.sql("SELECT text FROM data ORDER BY text DESC").fetchall()
+                assert rows == ([("cat",)] if partial else [("dog",), ("cat",)])
+
+        full = await request(False)
+        assert full != first
+        create.assert_called_once()
+        with duckdb_lib.connect(full, read_only=True) as con:
+            con.sql("LOAD fts;")
+            assert con.sql(
+                "SELECT text FROM data WHERE fts_main_data.match_bm25(__hf_index_id, 'cat') IS NOT NULL"
+            ).fetchall() == [("cat",)]
+        # Once the full index is available, filtering stops refreshing the filter-only file.
+        os.utime(first, (0, 0))
+        assert await request(True) == full
+        clean_dir(tmp_path / "cache", expired_time_interval_seconds=3600)
+        assert not Path(first).exists()
+        assert Path(full).exists()
