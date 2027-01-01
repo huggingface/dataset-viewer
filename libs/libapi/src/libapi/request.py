@@ -67,6 +67,25 @@ def get_request_ip(request: Request) -> Optional[str]:
     return request.client.host if request.client else None
 
 
+def get_request_client(request: Request) -> Optional[str]:
+    """The address of the caller, to share a resource between the callers. It's not an authentication.
+
+    The public calls go through CloudFront, then the load balancer: CloudFront appends the address of the caller to
+    the "X-Forwarded-For" header, and the load balancer appends the address of CloudFront. The caller can write
+    anything before these two, so the address it gets is the one before the last. A call to the internal load
+    balancer has only one address, the caller's.
+
+    Args:
+        request (`Request`): the incoming request.
+
+    Returns: `str` or `None` - the address, as a string, or None if it's unknown.
+    """
+    forwarded = [
+        address.strip() for address in request.headers.get("x-forwarded-for", "").split(",") if address.strip()
+    ]
+    return forwarded[-2:][0] if forwarded else get_request_ip(request)
+
+
 # how a request reached the service, used by get_caller_debug_info: which URL it was sent to, and what the proxies
 # said about where it came from. The headers carrying credentials are deliberately left out of the list.
 CALLER_HEADERS = ("host", "forwarded", "x-forwarded-for", "x-real-ip", "x-envoy-external-address", "via")

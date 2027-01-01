@@ -19,7 +19,12 @@ from pytest import TempPathFactory
 
 from libapi import duckdb
 from libapi.duckdb import check_available_disk_space
-from libapi.exceptions import ParquetSchemaMismatchError, ResponseNotReadyError, UnreadableParquetFileError
+from libapi.exceptions import (
+    ParquetSchemaMismatchError,
+    ResponseNotReadyError,
+    TooManyIndexBuildsError,
+    UnreadableParquetFileError,
+)
 
 # TODO(QL): test duckdb indexing
 
@@ -87,6 +92,71 @@ async def test_reading_the_parquet_footers_does_not_block_the_event_loop(tmp_pat
         )
     heartbeat_task.cancel()
     assert ticks >= 5
+
+
+@pytest.mark.anyio
+async def test_a_client_waits_for_a_limited_number_of_index_builds(tmp_path: Path) -> None:
+    parquet_metadata_directory = tmp_path / "parquet-metadata"
+    for split in ["a", "b", "c", "d"]:
+        (parquet_metadata_directory / f"ds/default/{split}").mkdir(parents=True)
+        pq.write_table(pa.table({"a": [1]}), parquet_metadata_directory / f"ds/default/{split}/0000.parquet")
+    release = asyncio.Event()
+
+    async def build_index_file_once(index_file_location: str, *args: Any) -> None:
+        await release.wait()
+        Path(index_file_location).touch()
+
+    async def request(split: str, client: str) -> str:
+        try:
+            await duckdb.get_index_file_location_and_build_if_missing(
+                duckdb_index_file_directory=tmp_path / "duckdb-index",
+                dataset="ds",
+                revision="revision",
+                config="default",
+                split=split,
+                hf_token=None,
+                max_split_size_bytes=10**9,
+                extensions_directory=None,
+                parquet_metadata_directory=parquet_metadata_directory,
+                split_parquet_files=[
+                    {
+                        "dataset": "ds",
+                        "config": "default",
+                        "split": split,
+                        "url": f"https://huggingface.co/datasets/ds/resolve/refs%2Fconvert%2Fparquet/default/{split}/0000.parquet",
+                        "filename": "0000.parquet",
+                        "size": 1,
+                        "num_rows": 1,
+                        "parquet_metadata_subpath": f"ds/default/{split}/0000.parquet",
+                    }
+                ],
+                features={"a": {"dtype": "int64", "_type": "Value"}},
+                client=client,
+            )
+        except ResponseNotReadyError:
+            return "not ready"
+        except TooManyIndexBuildsError:
+            return "too many"
+        return "ok"
+
+    with (
+        patch.object(duckdb, "_build_index_file_once", build_index_file_once),
+        patch.object(duckdb, "_index_build_limiter", anyio.CapacityLimiter(1)),
+        patch.object(duckdb, "INDEX_BUILD_WAIT_SECONDS", 0.1),
+    ):
+        # while a build slot is free, the caller is not limited
+        for split in ["a", "b", "c"]:
+            assert await request(split, client="greedy") == "not ready"
+        async with duckdb._index_build_limiter:
+            # every build slot is taken: its next build is refused, but the same split for another caller is built,
+            # and it still waits for the builds it started, as any other caller
+            assert await request("d", client="greedy") == "too many"
+            assert await request("d", client="other") == "not ready"
+            assert await request("a", client="greedy") == "not ready"
+        release.set()
+        assert await request("a", client="greedy") == "ok"
+        assert await request("d", client="greedy") == "ok"
+        assert duckdb._index_build_clients == {}
 
 
 @pytest.mark.anyio
