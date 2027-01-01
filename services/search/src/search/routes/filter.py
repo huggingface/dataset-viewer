@@ -260,6 +260,7 @@ def execute_filter_query(
             database=index_file_location,
             extensions_directory=extensions_directory,
             read_only=True,
+            load_fts=False,
             config={**DUCKDB_QUERY_CONFIG, "temp_directory": spill_directory},
         ) as con,
     ):

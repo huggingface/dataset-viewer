@@ -180,6 +180,7 @@ def test_execute_filter_query_limits_duckdb_resources(index_file_location: str) 
 
     def recording_connect(*args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
         con = duckdb_connect(*args, **kwargs)
+        assert not con.sql("SELECT 1 FROM duckdb_functions() WHERE function_name = 'stem'").fetchall()
         settings.append(
             con.sql(
                 "SELECT current_setting('threads'), current_setting('async_threads'), current_setting('memory_limit'),"
