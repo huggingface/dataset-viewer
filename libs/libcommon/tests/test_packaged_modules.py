@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The HuggingFace Authors.
 
+import io
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Union
 
@@ -32,6 +34,17 @@ def test_lance_data_is_refused(tmp_path: Path, as_dataset_dir: bool) -> None:
             writer.write_batch(table)
 
     with pytest.raises(NotImplementedError, match="Lance format is not supported"):
+        datasets.load_dataset(str(tmp_path), split="train")
+
+
+def test_pth_data_is_refused(tmp_path: Path) -> None:
+    content = b"a member that never reaches torch"
+    with tarfile.open(tmp_path / "data.tar", "w") as tar:
+        member = tarfile.TarInfo("000000.pth")
+        member.size = len(content)
+        tar.addfile(member, io.BytesIO(content))
+
+    with pytest.raises(NotImplementedError, match="PyTorch .pth format is not supported"):
         datasets.load_dataset(str(tmp_path), split="train")
 
 
