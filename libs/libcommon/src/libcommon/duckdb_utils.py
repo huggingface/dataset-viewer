@@ -657,9 +657,10 @@ def duckdb_connect(
     tmp_subprocess_job_databases_read_only: bool = False,
     tmp_subprocess_job_database_ranks: Optional[list[int]] = None,
     tmp_subprocess_job_database_field_ids: Optional[list[int]] = None,
+    load_fts: bool = True,
     **kwargs: Any,
 ) -> duckdb.DuckDBPyConnection:
-    """In-memory session with the current database attached with read-only and fts extension
+    """In-memory session with the current database attached and optional full-text search support
 
     For read-only connections, the database file is validated before attachment.
     If validation fails, the file is removed and an OSError is raised.
@@ -737,7 +738,8 @@ def duckdb_connect(
         )
     if transformed_df is not None:
         con.sql(CREATE_TRANSFORMED_DF_TABLE_COMMAND)
-    con.sql(LOAD_FTS_COMMAND)
+    if load_fts:
+        con.sql(LOAD_FTS_COMMAND)
     con.sql(DISABLE_EXTERNAL_ACCESS_COMMAND)
     con.sql(LOCK_CONFIG_COMMAND)
     return con
