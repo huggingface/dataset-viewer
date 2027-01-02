@@ -1,4 +1,4 @@
-gradio>=6.17.3,<7
+gradio[oauth]>=6.17.3,<7
 altair==5.0.1
 aiobotocore==2.7.0
 botocore==1.31.64

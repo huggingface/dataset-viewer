@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import networkx as nx
 import pandas as pd
 import requests
+from auth import authenticate_with_oauth, authenticate_with_token
 from libcommon.processing_graph import processing_graph
 from tqdm.contrib.concurrent import thread_map
 
@@ -28,6 +29,8 @@ ADMIN_HF_ORGANIZATION = os.environ.get(
     "ADMIN_HF_ORGANIZATION", "DVAdminsOrg" if DEV else "datasets-maintainers"
 )
 HF_TOKEN = os.environ.get("HF_TOKEN")
+# OAuth is only available in a Space with `hf_oauth: true` in its metadata (see README.md)
+HF_OAUTH = os.environ.get("OAUTH_CLIENT_ID") is not None
 
 DV_ENDPOINT = DEV_DV_ENDPOINT if DEV else PROD_DV_ENDPOINT
 
@@ -64,17 +67,27 @@ with gr.Blocks() as demo:
     gr.Markdown("## Datasets-server admin page")
     gr.Markdown(healthcheck)
 
-    with gr.Row(visible=HF_TOKEN is None) as auth_page:
+    with gr.Row() as auth_page:
         with gr.Column():
-            auth_title = gr.Markdown(
-                "Enter your token ([settings](https://huggingface.co/settings/tokens)):"
-            )
-            token_box = gr.Textbox(
-                HF_TOKEN or "", label="token", placeholder="hf_xxx", type="password"
-            )
+            if HF_OAUTH:
+                gr.LoginButton()
+            else:
+                auth_title = gr.Markdown(
+                    "Enter your token ([settings](https://huggingface.co/settings/tokens)):"
+                )
+                token_box = gr.Textbox(
+                    HF_TOKEN or "", label="token", placeholder="hf_xxx", type="password"
+                )
             auth_error = gr.Markdown("", visible=False)
 
-    with gr.Row(visible=HF_TOKEN is not None) as main_page:
+    if HF_OAUTH:
+        # The OAuth token cannot be used to call the admin API (it's not a fine-grained token with write access to
+        # the organization), so the token stored in the Space secrets is used instead. gr.State keeps it server-side.
+        api_token = gr.State(HF_TOKEN)
+    else:
+        api_token = token_box
+
+    with gr.Row(visible=False) as main_page:
         with gr.Column():
             welcome_title = gr.Markdown("### Welcome")
             with gr.Tab("Home dashboard"):
@@ -282,7 +295,7 @@ with gr.Blocks() as demo:
 
                 home_dashboard_fetch_button.click(
                     fetch_home_dashboard,
-                    inputs=[token_box],
+                    inputs=[api_token],
                     outputs=[
                         home_dashboard_trending_datasets_infos_by_builder_name_table,
                         home_dashboard_trending_datasets_coverage_stats_table,
@@ -406,7 +419,7 @@ with gr.Blocks() as demo:
 
                 fetch_pending_jobs_button.click(
                     view_jobs,
-                    inputs=token_box,
+                    inputs=api_token,
                     outputs=[recent_pending_jobs_table, pending_jobs_summary_table],
                 )
                 query_pending_jobs_button.click(
@@ -523,7 +536,7 @@ with gr.Blocks() as demo:
                 refresh_dataset_button.click(
                     refresh_dataset,
                     inputs=[
-                        token_box,
+                        api_token,
                         refresh_type,
                         refresh_dataset_name,
                         refresh_config_name,
@@ -582,7 +595,7 @@ with gr.Blocks() as demo:
                 delete_and_recreate_dataset_button.click(
                     delete_and_recreate_dataset,
                     inputs=[
-                        token_box,
+                        api_token,
                         delete_and_recreate_dataset_name,
                         delete_and_recreate_priority,
                     ],
@@ -674,7 +687,7 @@ with gr.Blocks() as demo:
 
                 dataset_status_button.click(
                     get_dataset_status,
-                    inputs=[token_box, dataset_name],
+                    inputs=[api_token, dataset_name],
                     outputs=[cached_responses_table, jobs_table],
                 )
 
@@ -877,7 +890,7 @@ with gr.Blocks() as demo:
 
                 jobs_manager_fetch_button.click(
                     fetch_jobs,
-                    inputs=[token_box, jobs_manager_dataset_name],
+                    inputs=[api_token, jobs_manager_dataset_name],
                     outputs=[jobs_manager_jobs_table, jobs_manager_job_id],
                 )
                 jobs_manager_job_id.change(
@@ -888,7 +901,7 @@ with gr.Blocks() as demo:
                 jobs_manager_update_button.click(
                     update_job,
                     inputs=[
-                        token_box,
+                        api_token,
                         jobs_manager_dataset_name,
                         jobs_manager_job_id,
                         jobs_manager_priority,
@@ -902,7 +915,7 @@ with gr.Blocks() as demo:
                 )
                 jobs_manager_delete_button.click(
                     delete_job,
-                    inputs=[token_box, jobs_manager_dataset_name, jobs_manager_job_id],
+                    inputs=[api_token, jobs_manager_dataset_name, jobs_manager_job_id],
                     outputs=[
                         jobs_manager_output,
                         jobs_manager_jobs_table,
@@ -924,32 +937,33 @@ with gr.Blocks() as demo:
                 draw_button = gr.Button("Plot processing graph")
                 draw_button.click(draw_graph, inputs=[width, height], outputs=output)
 
-    def auth(token):
-        if not token:
-            return {auth_error: gr.Markdown(value="", visible=False)}
-        try:
-            user = hfh.HfApi(endpoint=HF_ENDPOINT).whoami(token=token)
-        except requests.HTTPError as err:
-            return {auth_error: gr.Markdown(value=f"❌ Error ({err})", visible=True)}
-        orgs = [org["name"] for org in user.get("orgs", [])]
-        if ADMIN_HF_ORGANIZATION is None or ADMIN_HF_ORGANIZATION in orgs:
-            return {
-                auth_page: gr.Row(visible=False),
-                welcome_title: gr.Markdown(value=f"### Welcome {user['name']}"),
-                main_page: gr.Row(visible=True),
-            }
-        else:
-            return {
-                auth_error: gr.Markdown(
-                    value=f"❌ Unauthorized (user '{user['name']} is not a member of '{ADMIN_HF_ORGANIZATION}')"
-                )
-            }
+    def auth_outputs(result):
+        return {
+            auth_error: gr.Markdown(value=result.error or "", visible=result.error is not None),
+            welcome_title: gr.Markdown(value=f"### Welcome {result.user_name}" if result.user_name else "### Welcome"),
+            auth_page: gr.Row(visible=not result.authorized),
+            main_page: gr.Row(visible=result.authorized),
+        }
 
-    token_box.change(
-        auth,
-        inputs=token_box,
-        outputs=[auth_error, welcome_title, auth_page, main_page],
-    )
+    def auth_with_token(token):
+        return auth_outputs(
+            authenticate_with_token(
+                token=token,
+                organization=ADMIN_HF_ORGANIZATION,
+                whoami=lambda token: hfh.HfApi(endpoint=HF_ENDPOINT).whoami(token=token),
+            )
+        )
+
+    def auth_with_oauth(profile: gr.OAuthProfile | None = None):
+        # The organization restriction is enforced by the Space OAuth configuration (hf_oauth_authorized_org)
+        return auth_outputs(authenticate_with_oauth(user_name=profile.name if profile else None, hf_token=HF_TOKEN))
+
+    auth_outputs_list = [auth_error, welcome_title, auth_page, main_page]
+    if HF_OAUTH:
+        demo.load(auth_with_oauth, inputs=None, outputs=auth_outputs_list)
+    else:
+        token_box.change(auth_with_token, inputs=token_box, outputs=auth_outputs_list)
+        demo.load(auth_with_token, inputs=token_box, outputs=auth_outputs_list)
 
 if __name__ == "__main__":
     demo.launch()
