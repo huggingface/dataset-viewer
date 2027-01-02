@@ -27,6 +27,14 @@ The `/rows` endpoint accepts five query parameters:
 - `offset`: the offset of the slice, for example `150`
 - `length`: the length of the slice, for example `10` (maximum: `100`)
 
+If the requested rows exceed the scan-size limit, `/rows` retries at the same offset with 10 rows
+and reports `num_rows_per_page: 10` on success. If the smaller request also exceeds the limit, the
+endpoint returns `TooBigContentError`. Requests for 10 rows or fewer are not retried.
+
+When paging through a split, start the next request at the last returned `row_idx + 1`, not at
+`offset + length`. For example, if a request at offset 100 returns rows 100–109, resume at 110.
+A short page is not necessarily the end: stop when there are no rows or the next offset reaches `num_rows_total`.
+
 <inferencesnippet>
 <python>
 ```python
@@ -67,7 +75,7 @@ curl https://datasets-server.huggingface.co/rows?dataset=ibm/duorc&config=SelfRC
 </curl>
 </inferencesnippet>
 
-The endpoint response is a JSON containing two keys:
+The JSON response includes:
 
 - The [`features`](https://huggingface.co/docs/datasets/about_dataset_features) of a dataset, including the column's name and data type.
 - The slice of `rows` of a dataset and the content contained in each column of a specific row.
