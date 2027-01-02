@@ -23,6 +23,7 @@ from worker.config import AppConfig
 from worker.job_runners.dataset.compatible_libraries import (
     LOGIN_COMMENT,
     DatasetCompatibleLibrariesJobRunner,
+    compute_compatible_libraries_response,
     get_builder_configs,
     get_compatible_libraries_for_environment_tags,
     get_compatible_libraries_for_json,
@@ -572,6 +573,24 @@ def test_get_compatible_libraries_for_lerobot(
     assert get_compatible_libraries_for_lerobot(PARQUET_DATASET, hf_token=None, login_required=False) == []
 
 
+def expected_harbor_code(dataset: str) -> str:
+    return f"""harbor run \\
+    --repo https://huggingface.co/datasets/{dataset} \\
+    --agent oracle"""
+
+
+def test_harbor_builder_without_environment_tags(mock_hffs: fsspec.AbstractFileSystem) -> None:
+    dataset = "dummy/harbor-tasks"
+    mock_hffs.mkdir(f"datasets/{dataset}")
+    info = {"config_name": "default", "builder_name": "harbor"}
+    response = {"http_status": HTTPStatus.OK, "content": {"dataset_info": {"default": info}, "partial": False}}
+    with patch("worker.job_runners.dataset.compatible_libraries.get_previous_step_or_raise", return_value=response):
+        result = compute_compatible_libraries_response(dataset)
+    [harbor] = [library for library in result["libraries"] if library["library"] == "harbor"]
+    assert harbor["language"] == "shell"
+    assert harbor["loading_codes"][0]["code"] == expected_harbor_code(dataset)
+
+
 def test_get_compatible_libraries_for_environment_tags(
     mock_hffs: fsspec.AbstractFileSystem,
 ) -> None:
@@ -584,7 +603,8 @@ def test_get_compatible_libraries_for_environment_tags(
         "agentenv",
     ]
     assert compatible_libraries[0]["language"] == "shell"
-    assert f"hf://datasets/{ENVIRONMENT_DATASET}" in compatible_libraries[0]["loading_codes"][0]["code"]
+    assert compatible_libraries[0]["loading_codes"][0]["code"] == expected_harbor_code(ENVIRONMENT_DATASET)
+    assert f"hf://datasets/{ENVIRONMENT_DATASET}" in compatible_libraries[1]["loading_codes"][0]["code"]
     assert "HarborTasksetConfig" in compatible_libraries[1]["loading_codes"][0]["code"]
     assert "AutoEnv.from_env" in compatible_libraries[2]["loading_codes"][0]["code"]
     assert "gym eval run" in compatible_libraries[3]["loading_codes"][0]["code"]
