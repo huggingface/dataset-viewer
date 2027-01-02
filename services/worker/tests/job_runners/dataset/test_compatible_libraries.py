@@ -47,6 +47,7 @@ PARQUET_DATASET_LOGIN_REQUIRED = "dummy/parquet-dataset-login_required"
 WEBDATASET_DATASET = "dummy/webdataset-dataset"
 LANCE_DATASET = "dummy/lance-dataset"
 LEROBOT_DATASET = "dummy/lerobot-dataset"
+JSON_DATASET = "dummy/json-dataset"
 ENVIRONMENT_DATASET = "dummy/environment-dataset"
 ERROR_DATASET = "dummy/error-dataset"
 
@@ -421,6 +422,33 @@ def mock_hffs(tmp_path_factory: TempPathFactory) -> Iterator[fsspec.AbstractFile
         "---\n"
     )
 
+    (hf / "datasets" / JSON_DATASET).mkdir(parents=True)
+    for file_name in ["lines.jsonl", "lines_train.jsonl", "lines_test.jsonl"]:
+        (hf / "datasets" / JSON_DATASET / file_name).write_text('{"a": 1}\n{"a": 2}\n')
+    for file_name in ["array.json", "array_train.json", "array_test.json"]:
+        (hf / "datasets" / JSON_DATASET / file_name).write_text('[{"a": 1}, {"a": 2}]')
+    (hf / "datasets" / JSON_DATASET / "README.md").write_text(
+        "---\n"
+        "configs:\n"
+        "- config_name: lines\n"
+        "  data_files: lines.jsonl\n"
+        "- config_name: array\n"
+        "  data_files: array.json\n"
+        "- config_name: lines_splits\n"
+        "  data_files:\n"
+        "  - split: train\n"
+        "    path: lines_train.jsonl\n"
+        "  - split: test\n"
+        "    path: lines_test.jsonl\n"
+        "- config_name: array_splits\n"
+        "  data_files:\n"
+        "  - split: train\n"
+        "    path: array_train.json\n"
+        "  - split: test\n"
+        "    path: array_test.json\n"
+        "---\n"
+    )
+
     (hf / "datasets" / ENVIRONMENT_DATASET).mkdir(parents=True)
     (hf / "datasets" / ENVIRONMENT_DATASET / "README.md").write_text(
         "---\ntags:\n- rl-environment\n- Harbor\n- verifiers\n- openenv\n- nemo-gym\n- AgentEnv\n---\n"
@@ -757,6 +785,41 @@ def test_get_builder_configs_with_simplified_data_files(
     compatible_libraries = get_compatible_library_for_builder[module_name](dataset, hf_token, login_required)
     compatible_library = compatible_libraries[0]
     assert compatible_library["library"] == expected_library
+
+
+@pytest.mark.parametrize("login_required", [False, True])
+def test_get_compatible_libraries_for_json_polars_code(
+    mock_hffs: fsspec.AbstractFileSystem, login_required: bool
+) -> None:
+    libraries = get_compatible_libraries_for_json(dataset=JSON_DATASET, hf_token=None, login_required=login_required)
+    polars_library = next(library for library in libraries if library["library"] == "polars")
+    comment = LOGIN_COMMENT if login_required else ""
+    assert {code["config_name"]: code["code"] for code in polars_library["loading_codes"]} == {
+        "lines": (
+            f'import polars as pl\n{comment}\ndf = pl.read_ndjson("hf://datasets/dummy/json-dataset/lines.jsonl")'
+        ),
+        "array": (
+            "import polars as pl\n"
+            "from huggingface_hub import HfFileSystem\n"
+            f"{comment}\n"
+            "fs = HfFileSystem()\n"
+            'df = pl.read_json(fs.open("hf://datasets/dummy/json-dataset/array.json"))'
+        ),
+        "lines_splits": (
+            "import polars as pl\n"
+            f"{comment}\n"
+            "splits = {'train': 'lines_train.jsonl', 'test': 'lines_test.jsonl'}\n"
+            'df = pl.read_ndjson("hf://datasets/dummy/json-dataset/" + splits["train"])'
+        ),
+        "array_splits": (
+            "import polars as pl\n"
+            "from huggingface_hub import HfFileSystem\n"
+            f"{comment}\n"
+            "splits = {'train': 'array_train.json', 'test': 'array_test.json'}\n"
+            "fs = HfFileSystem()\n"
+            'df = pl.read_json(fs.open("hf://datasets/dummy/json-dataset/" + splits["train"]))'
+        ),
+    }
 
 
 @pytest.mark.real_dataset
