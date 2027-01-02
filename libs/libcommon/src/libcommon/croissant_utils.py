@@ -8,7 +8,7 @@ from typing import Any, Optional, Union
 from datasets import Audio, ClassLabel, Image, LargeList, List, Value, Video
 
 NAME_PATTERN_REGEX = "[^a-zA-Z0-9\\-_\\.]"
-JSONPATH_PATTERN_REGEX = re.compile(r"^[a-zA-Z0-9_]+$")
+JSONPATH_PATTERN_REGEX = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
 def escape_ids(id_to_escape: str, ids: set[str]) -> str:
@@ -93,12 +93,11 @@ HF_TO_CROISSANT_VALUE_TYPE = {
 
 
 def escape_jsonpath_key(feature_name: str) -> str:
-    """Escape single quotes and brackets in the feature name so that it constitutes a valid JSONPath."""
-    if JSONPATH_PATTERN_REGEX.match(feature_name):
+    """Convert a literal feature name to a JSONPath key selector."""
+    # jsonpath-rw parses leading digits and "where" as tokens, not field names.
+    if JSONPATH_PATTERN_REGEX.fullmatch(feature_name) and feature_name != "where":
         return feature_name
-    escaped_name = re.sub(r"(?<!\\)'", r"\'", feature_name)
-    escaped_name = re.sub(r"(?<!\\)\[", r"\[", escaped_name)
-    escaped_name = re.sub(r"(?<!\\)\]", r"\]", escaped_name)
+    escaped_name = feature_name.replace("\\", "\\\\").replace("'", r"\'").replace("[", r"\[").replace("]", r"\]")
     return f"['{escaped_name}']"
 
 

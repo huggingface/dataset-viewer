@@ -57,11 +57,19 @@ def test_escape_ids(id_to_escape: str, ids: set[str], expected_id: str) -> None:
     "feature_name, expected_output",
     [
         ("simple_feature", "simple_feature"),
+        ("123", "['123']"),
+        ("123abc", "['123abc']"),
+        ("where", "['where']"),
+        ("feature\n", "['feature\n']"),
         ("feature/with/slash", "['feature/with/slash']"),
         ("feature'with'quote", r"['feature\'with\'quote']"),
         ("feature[with]brackets", r"['feature\[with\]brackets']"),
         ("feature[with/slash]'and'quote", r"['feature\[with/slash\]\'and\'quote']"),
-        (r"feature\'already\'escaped", r"['feature\'already\'escaped']"),
+        (r"feature\'literal\'quote", r"['feature\\\'literal\\\'quote']"),
+        (r"directory\name", r"['directory\\name']"),
+        ("trailing\\", r"['trailing\\']"),
+        (r"feature\[literal\]", r"['feature\\\[literal\\\]']"),
+        (r"two\\slashes", r"['two\\\\slashes']"),
         ("feature with spaces", "['feature with spaces']"),
     ],
 )
@@ -140,3 +148,10 @@ def test_feature_to_croissant_field(hf_datasets_feature: Any, croissant_field: A
         )
         == croissant_field
     )
+
+
+def test_croissant_field_preserves_literal_nested_name() -> None:
+    feature_name = r"directory\'item"
+    field = feature_to_croissant_field("distribution", "field", "column", {feature_name: Value("string")}, set())
+    assert field is not None
+    assert field["subField"][0]["source"]["transform"] == {"jsonPath": r"['directory\\\'item']"}
