@@ -21,7 +21,9 @@ def test_search_endpoint(normal_user_public_dataset: str) -> None:
         dataset=dataset,
     )
     content = search_response.json()
-    assert sorted(content) == sorted(["rows", "features", "num_rows_total", "num_rows_per_page", "partial"])
+    assert sorted(content) == sorted(
+        ["rows", "features", "num_rows_total", "num_rows_per_page", "partial", "next_offset", "slice_truncated"]
+    )
     rows = content["rows"]
     features = content["features"]
     num_rows_total = content["num_rows_total"]
@@ -32,6 +34,9 @@ def test_search_endpoint(normal_user_public_dataset: str) -> None:
     assert num_rows_total == 3
     assert num_rows_per_page == 100
     assert partial is False
+    # the three matching rows are all returned: the slice is complete, and the next one would be empty
+    assert content["next_offset"] == offset + length == 3
+    assert content["slice_truncated"] is False
     assert rows[0] == {
         "row_idx": 2,
         "row": {

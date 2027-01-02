@@ -301,6 +301,48 @@ class RowsIndex:
             )
         return size
 
+    async def fit_scan(self, offset: int, length: int) -> tuple[int, int]:
+        """How many rows, among `length` rows from `offset`, query() can read at once, and the size of that scan.
+
+        The size of a scan is estimated from the parquet metadata, before reading any row: it is cheap. Some datasets
+        have very long rows (e.g. full-resolution page images), and a page of their rows is over max_scan_size even
+        with small row groups and a page index: then it's better to read the first rows of the page than to fail.
+
+        Args:
+            offset (`int`): The first row to read.
+            length (`int`): The number of rows to read, as long as they fit.
+
+        Raises:
+            [~`libcommon.parquet_utils.TooBigRows`]:
+              if one row alone is above max_scan_size: no number of rows fits.
+
+        Returns:
+            `tuple[int, int]`: The number of rows that fit, at most `length` (the first rows of the requested range),
+              and the size of the scan of those rows.
+        """
+        max_scan_size = self.max_scan_size
+        size: int = await self.viewer_index.scan_size(offset=offset, limit=length)
+        if max_scan_size is None or size <= max_scan_size:
+            return length, size
+        # one row is the smallest scan that query() does: see if it fits at all, before searching for more rows
+        one_row_size: int = await self.viewer_index.scan_size(offset=offset, limit=1)
+        if one_row_size > max_scan_size:
+            raise too_big_rows(
+                f"Scan size limit exceeded: the rows of {self.dataset}/{self.config}/{self.split} are so long that"
+                f" reading one row alone decodes {one_row_size} bytes, limit is {max_scan_size} bytes."
+            )
+        # the more rows are read, the more bytes are decoded: search the most rows that fit, in [1, length[
+        low, high, size = 1, length, one_row_size  # low fits, high does not fit
+        while low + 1 < high:
+            mid = (low + high) // 2
+            mid_size: int = await self.viewer_index.scan_size(offset=offset, limit=mid)
+            if mid_size <= max_scan_size:
+                low, size = mid, mid_size
+            else:
+                high = mid
+        logging.info(f"Reading {low} rows of {size} bytes instead of {length} rows from {offset} of {self.dataset}.")
+        return low, size
+
     # note that this cache size is global for the class, not per instance
     @alru_cache(maxsize=1)
     async def query(self, offset: int, length: int) -> tuple[pa.Table, list[str]]:

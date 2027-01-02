@@ -109,6 +109,11 @@ class PaginatedResponse(TypedDict):
     num_rows_total: int
     num_rows_per_page: int
     partial: bool
+    # the rows are a slice of the `length` rows asked at `offset`, and the answer can be shorter than asked: the
+    # datasets with very long rows are read by smaller batches. Then slice_truncated is True, and the rest of the
+    # slice starts at next_offset: the client has to ask for it.
+    next_offset: int
+    slice_truncated: bool
 
 
 class DatasetItem(TypedDict):

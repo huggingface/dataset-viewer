@@ -43,6 +43,7 @@ async def test_create_response(storage_client: StorageClient) -> None:
         hf_token=None,
         pa_table=ds.data,
         offset=0,
+        length=10,
         features=ds.features,
         num_rows_total=10,
         partial=False,
@@ -55,6 +56,10 @@ async def test_create_response(storage_client: StorageClient) -> None:
     assert response["num_rows_total"] == 10
     assert response["num_rows_per_page"] == 100
     assert response["partial"] is False
+    # 10 rows were asked, and the split has more rows than that, but only two are answered: the rest of the slice
+    # is at next_offset, and the client has to ask for it
+    assert response["next_offset"] == 2
+    assert response["slice_truncated"] is True
 
 
 async def test_create_response_with_row_idx_column(storage_client: StorageClient) -> None:
@@ -69,6 +74,7 @@ async def test_create_response_with_row_idx_column(storage_client: StorageClient
         hf_token=None,
         pa_table=ds.data,
         offset=0,
+        length=2,
         features=ds.features,
         num_rows_total=10,
         partial=False,
@@ -82,6 +88,9 @@ async def test_create_response_with_row_idx_column(storage_client: StorageClient
     assert response["num_rows_total"] == 10
     assert response["num_rows_per_page"] == 100
     assert response["partial"] is False
+    # the two asked rows are all returned: the slice is complete, even if the split has more rows after it
+    assert response["next_offset"] == 2
+    assert response["slice_truncated"] is False
 
 
 async def test_create_response_with_image(image_path: str, storage_client: StorageClient) -> None:
@@ -99,6 +108,7 @@ async def test_create_response_with_image(image_path: str, storage_client: Stora
         hf_token=None,
         pa_table=ds_image.data,
         offset=0,
+        length=1,
         features=ds_image.features,
         num_rows_total=10,
         partial=False,
@@ -141,6 +151,7 @@ async def test_create_response_with_document(document_path: str, storage_client:
         hf_token=None,
         pa_table=ds_document.data,
         offset=0,
+        length=5,
         features=ds_document.features,
         num_rows_total=10,
         partial=False,

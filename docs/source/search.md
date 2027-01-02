@@ -156,6 +156,10 @@ For example, here are the `features` and the slice 150-151 of matching `rows` of
 }
 ```
 
+Like the other paginated responses, `next_offset` is the offset of the first row that was not returned: pass it as
+`offset` to get the next matching rows. The rows that match a search are never answered partially, so
+`slice_truncated` is `false`.
+
 If the result has `partial: true` it means that the search couldn't be run on the full dataset because it's too big.
 
 Indeed, the indexing for `/search` can be partial if the dataset is bigger than 5GB. In that case, it only uses the first 5GB.

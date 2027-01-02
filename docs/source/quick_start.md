@@ -384,7 +384,9 @@ The response looks like:
   ],
   "num_rows_total": 8530,
   "num_rows_per_page": 100,
-  "partial": false
+  "partial": false,
+  "next_offset": 160,
+  "slice_truncated": false
 }
 ```
 
@@ -471,7 +473,9 @@ The response looks like:
   ],
   "num_rows_total": 12,
   "num_rows_per_page": 100,
-  "partial": false
+  "partial": false,
+  "next_offset": 12,
+  "slice_truncated": false
 }
 ```
 
